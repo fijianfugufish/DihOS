@@ -3,25 +3,25 @@
 #include "process/dihos_user_loader.h"
 static void dihos_print_dec_value(uint64_t value);
 static int dihos_cmd_proc_run(dihos_shell_stage *stage){
-    if(stage->positional_count!=1){terminal_error("usage: proc:run <ARM64 ELF path>");return -1;}
+    if(stage->positional_count!=1){terminal_error("usage: process run <ARM64 ELF path>");return -1;}
     int rc=dihos_user_load_start(stage->positional[0]);
     if(rc){terminal_print_inline("proc: queue failed: ");terminal_print_inline_hex32((uint32_t)rc);terminal_print("");return rc;}
-    terminal_success("proc: ELF queued; proc:status reports loading and execution");return 0;
+    terminal_success("proc: ELF queued; process status reports loading and execution");return 0;
 }
 static int dihos_cmd_proc_run_net(dihos_shell_stage *stage){
-    if(stage->positional_count!=1){terminal_error("usage: proc:run-net <ARM64 ELF path>");return -1;}
+    if(stage->positional_count!=1){terminal_error("usage: process run-net <ARM64 ELF path>");return -1;}
     int rc=dihos_user_load_start_network(stage->positional[0]);
     if(rc){terminal_error("proc: network-granted launch failed");return rc;}
     terminal_success("proc: ELF queued with explicit network grant");return 0;
 }
 static int dihos_cmd_proc_run_ui(dihos_shell_stage *stage){
-    if(stage->positional_count!=1){terminal_error("usage: proc:run-ui <ARM64 ELF path>");return -1;}
+    if(stage->positional_count!=1){terminal_error("usage: process run-ui <ARM64 ELF path>");return -1;}
     int rc=dihos_user_load_start_window(stage->positional[0]);
     if(rc){terminal_error("proc: window-granted launch failed");return rc;}
     terminal_success("proc: ELF queued with explicit owned-window grant");return 0;
 }
 static int dihos_cmd_proc_run_web(dihos_shell_stage *stage){
-    if(stage->positional_count!=1){terminal_error("usage: proc:run-web <ARM64 ELF path>");return -1;}
+    if(stage->positional_count!=1){terminal_error("usage: process run-web <ARM64 ELF path>");return -1;}
     int rc=dihos_user_load_start_web(stage->positional[0]);
     if(rc){terminal_error("proc: browser-granted launch failed");return rc;}
     terminal_success("proc: ELF queued with explicit network and owned-window grants");return 0;
@@ -99,7 +99,7 @@ static int dihos_cmd_proc_test(dihos_shell_stage *stage)
         terminal_print_inline("proc: error=");terminal_print_inline_hex32((uint32_t)rc);terminal_print("");
         const char *reason="unknown runtime failure";
         switch(rc){
-        case -200:reason="finite probe admission failed; proc:status reports the step and error";break;
+        case -200:reason="finite probe admission failed; process status reports the step and error";break;
         case -110:reason="missing timer configuration pointer";break;
         case -111:reason="zero distributor address received by timer driver";break;
         case -112:reason="zero redistributor address received by timer driver";break;
@@ -127,7 +127,7 @@ static int dihos_cmd_proc_test(dihos_shell_stage *stage)
         if(dihos_user_spawn_fixture(kind,&handle)){dihos_user_runtime_stop_all();terminal_error("proc: fixture admission failed; stopped all test tasks");return -1;}
     }
     terminal_success("proc: loop, exit, fault and sleeping EL0 tasks started");
-    terminal_print("proc: use the desktop, then proc:status; proc:stop cancels the loop");
+    terminal_print("proc: use the desktop, then process status; process stop cancels the loop");
     return 0;
 }
 static int dihos_cmd_proc_stop(dihos_shell_stage *stage)

@@ -23,6 +23,14 @@ extern "C"
         int idx;
     } ktextbox_handle;
 
+    typedef void (*ktextbox_decorate_fn)(const char *text, uint8_t *styles, char *suffix,
+                                         uint32_t suffix_capacity, void *user);
+    void ktextbox_set_decoration(ktextbox_handle h, ktextbox_decorate_fn decorate);
+
+    typedef uint32_t (*ktextbox_on_paste_fn)(const char *text, uint32_t first,
+                                              uint32_t last, void *user);
+    void ktextbox_set_paste_callback(ktextbox_handle h, ktextbox_on_paste_fn on_paste);
+
     typedef void (*ktextbox_on_submit_fn)(ktextbox_handle textbox, const char *text, void *user);
 
     typedef struct ktextbox_style

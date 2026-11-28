@@ -153,6 +153,83 @@ extern "C"
         uint8_t b;
     } sacx_color;
 
+    enum
+    {
+        SACX_TERMINAL_ENTER = 1,
+        SACX_TERMINAL_LEAVE,
+        SACX_TERMINAL_SIZE,
+        SACX_TERMINAL_CLEAR,
+        SACX_TERMINAL_PUT,
+        SACX_TERMINAL_PRESENT,
+        SACX_TERMINAL_POLL,
+        SACX_TERMINAL_MONITOR,
+        SACX_TERMINAL_SAVE
+    };
+
+    enum
+    {
+        SACX_TERMINAL_KEY_DOWN = 1,
+        SACX_TERMINAL_KEY_UP,
+        SACX_TERMINAL_KEY_REPEAT,
+        SACX_TERMINAL_RESIZE,
+        SACX_TERMINAL_OVERFLOW
+    };
+
+    enum
+    {
+        SACX_TERMINAL_SHIFT = 1u,
+        SACX_TERMINAL_CTRL = 2u,
+        SACX_TERMINAL_ALT = 4u,
+        SACX_TERMINAL_GUI = 8u
+    };
+
+    typedef struct sacx_terminal_event
+    {
+        uint8_t type, usage, modifiers, text;
+    } sacx_terminal_event;
+
+    #define SACX_TERMINAL_TASK_CAP 32u
+    #define SACX_TERMINAL_FILE_CAP (256u * 1024u)
+    #define SACX_TERMINAL_PATH_CAP 512u
+
+    enum { SACX_TERMINAL_TASK_SACX, SACX_TERMINAL_TASK_EL0, SACX_TERMINAL_TASK_JOB };
+
+    typedef struct sacx_terminal_task
+    {
+        uint32_t id;
+        uint32_t state;
+        union { uint32_t kind; uint32_t el0; };
+        char name[88];
+    } sacx_terminal_task;
+
+    typedef struct sacx_terminal_monitor
+    {
+        uint64_t uptime_seconds, total_bytes, free_bytes;
+        uint32_t task_count;
+        sacx_terminal_task tasks[SACX_TERMINAL_TASK_CAP];
+    } sacx_terminal_monitor;
+
+    typedef struct sacx_terminal_save
+    {
+        const char *path;
+        const char *data;
+        uint32_t length;
+        uint32_t original_exists;
+        uint64_t original_hash;
+        char recovery[SACX_TERMINAL_PATH_CAP];
+    } sacx_terminal_save;
+
+    typedef struct sacx_terminal_io
+    {
+        int32_t x, y;
+        uint32_t columns, rows;
+        sacx_color foreground, background;
+        uint8_t character;
+        sacx_terminal_event event;
+        sacx_terminal_monitor *monitor; /* SACX_TERMINAL_MONITOR */
+        sacx_terminal_save *save;      /* SACX_TERMINAL_SAVE */
+    } sacx_terminal_io;
+
     typedef struct sacx_mouse_state
     {
         int32_t x;
@@ -444,6 +521,7 @@ extern "C"
                                 sacx_color fill, uint32_t visible, uint32_t *out_obj_handle);
         int (*gfx_obj_add_circle)(int32_t cx, int32_t cy, uint32_t r, int32_t z,
                                   sacx_color fill, uint32_t visible, uint32_t *out_obj_handle);
+        /* Text storage is borrowed: keep it alive until replaced or destroyed. */
         int (*gfx_obj_add_text)(const char *text, int32_t x, int32_t y, int32_t z,
                                 sacx_color color, uint8_t alpha, uint32_t scale,
                                 int32_t char_spacing, int32_t line_spacing, uint32_t align,
@@ -469,6 +547,7 @@ extern "C"
         int (*gfx_obj_set_rotation_pivot)(uint32_t obj_handle, int32_t x, int32_t y);
         int (*gfx_obj_clear_rotation_pivot)(uint32_t obj_handle);
         int (*gfx_obj_set_circle)(uint32_t obj_handle, int32_t cx, int32_t cy, uint32_t r);
+        /* Retains text; does not copy a temporary buffer. */
         int (*gfx_text_set)(uint32_t obj_handle, const char *text);
         int (*gfx_text_set_align)(uint32_t obj_handle, uint32_t align);
         int (*gfx_text_set_spacing)(uint32_t obj_handle, int32_t char_spacing, int32_t line_spacing);
@@ -726,6 +805,13 @@ extern "C"
         int (*net_response_headers_read)(uint32_t request_id,uint32_t offset,void *dst,uint32_t capacity,uint32_t *out_read);
         /* Append-only browser frontend extension; engine remains in EL0. */
         int (*browser_session)(uint32_t operation,void *payload,uint32_t bytes);
+        /* Append-only Dihcasso window and export job control. */
+        int (*window_set_fullscreen)(uint32_t window_handle,uint32_t fullscreen);
+        int (*window_fullscreen)(uint32_t window_handle);
+        int (*img_save_cancel)(uint32_t save_id);
+
+        /* Returns 1 for a queued event, 0 for success or an empty queue, and -1 on error. */
+        int (*terminal)(uint32_t operation, sacx_terminal_io *io);
     };
 
     static inline int sacx_app_set_console_visible(const sacx_api *api, uint32_t visible)

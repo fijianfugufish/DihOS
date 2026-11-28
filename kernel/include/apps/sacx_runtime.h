@@ -15,12 +15,17 @@ extern "C"
     void sacx_runtime_get_network_stats(sacx_network_stats *out);
     void sacx_runtime_update_cursor(void);
     typedef void (*sacx_runtime_console_visible_fn)(uint8_t visible, void *user);
+    struct sacx_terminal_io;
+    typedef int (*sacx_runtime_terminal_fn)(uint32_t task_id, uint32_t operation,
+                                           struct sacx_terminal_io *request, void *user);
 
     typedef struct sacx_runtime_io
     {
         sacx_runtime_print_fn print;
         sacx_runtime_console_visible_fn set_console_visible;
         void *user;
+        sacx_runtime_terminal_fn terminal;
+        uint8_t quiet_lifecycle;
     } sacx_runtime_io;
 
     enum

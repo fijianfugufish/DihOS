@@ -5,10 +5,12 @@ static void sacx_launch_enter(void *context)
     G_launch_result=-1;
     if(sacx_loader_checkpoint())return;
     sacx_copy_trunc(task->exit_message,sizeof task->exit_message,"loading: reading application");
-    terminal_print("sacx: startup reading application");
+    if (!task->io.quiet_lifecycle)
+        terminal_print("sacx: startup reading application");
     if(sacx_read_file_all(task->launch_path,&data,&size))return;
     sacx_copy_trunc(task->exit_message,sizeof task->exit_message,"loading: validating and mapping image");
-    terminal_print("sacx: startup validating and mapping image");
+    if (!task->io.quiet_lifecycle)
+        terminal_print("sacx: startup validating and mapping image");
     int rc=sacx_loader_checkpoint()?-1:sacx_load_image(task,data,size,task->friendly_path);
     pmem_free_pages(data,(size+4095u)/4096u);
     if(sacx_loader_checkpoint())rc=-1;
@@ -43,5 +45,6 @@ static void sacx_runtime_launch_poll(void)
     }
     task->state=SACX_TASK_READY;task->wake_tick=dihos_time_ticks();
     sacx_copy_trunc(task->exit_message,sizeof task->exit_message,"loaded; awaiting application entry");
-    terminal_print("sacx: startup image ready");
+    if (!task->io.quiet_lifecycle)
+        terminal_print("sacx: startup image ready");
 }

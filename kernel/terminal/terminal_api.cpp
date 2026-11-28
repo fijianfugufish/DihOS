@@ -6,7 +6,6 @@ extern "C"
 #include "kwrappers/colors.h"
 #include "kwrappers/ktext.h"
 #include "kwrappers/string.h"
-#include "system/dihos_time.h"
 #include "hyperv/hyperv_video.h"
 #include "kwrappers/kgfx.h"
 #include "memory/pmem.h"
@@ -18,174 +17,6 @@ static kfont *g_terminal_font = 0;
 static terminal_capture_sink_fn g_capture_sink = 0;
 static void *g_capture_user = 0;
 static uint8_t g_capture_mirror = 0;
-
-static uint8_t g_installfx_active = 0u;
-static uint32_t g_installfx_flags = 0u;
-static uint64_t g_installfx_start_tick = 0u;
-static uint64_t g_installfx_last_frame = 0u;
-static char g_donut_chars[8192];
-static double g_donut_z[8192];
-
-static double terminal_demo_wrap_pi(double x)
-{
-    const double pi = 3.14159265358979323846;
-    const double two_pi = 6.28318530717958647692;
-    while (x > pi)
-        x -= two_pi;
-    while (x < -pi)
-        x += two_pi;
-    return x;
-}
-
-static double terminal_demo_sin(double x)
-{
-    double x2 = 0.0;
-    x = terminal_demo_wrap_pi(x);
-    x2 = x * x;
-    return x * (1.0 - x2 / 6.0 + (x2 * x2) / 120.0 - (x2 * x2 * x2) / 5040.0);
-}
-
-static double terminal_demo_cos(double x)
-{
-    return terminal_demo_sin(x + 1.57079632679489661923);
-}
-
-static void terminal_demo_draw_donut(int32_t left, int32_t top, int32_t w, int32_t h,
-                                     double angle_a, double angle_b)
-{
-    static const char luminance[] = ".,-~:;=!*#$@";
-    int cells = w * h;
-    double sin_a = terminal_demo_sin(angle_a);
-    double cos_a = terminal_demo_cos(angle_a);
-    double sin_b = terminal_demo_sin(angle_b);
-    double cos_b = terminal_demo_cos(angle_b);
-    double k1 = 0.0;
-
-    if (w <= 0 || h <= 0 || cells <= 0 || cells > (int)(sizeof(g_donut_chars) / sizeof(g_donut_chars[0])))
-        return;
-
-    for (int i = 0; i < cells; ++i)
-    {
-        g_donut_chars[i] = ' ';
-        g_donut_z[i] = 0.0;
-    }
-
-    k1 = (double)w * 5.0 * 3.0 / (8.0 * 3.0);
-    for (double theta = 0.0; theta < 6.28318530717958647692; theta += 0.18)
-    {
-        double costheta = terminal_demo_cos(theta);
-        double sintheta = terminal_demo_sin(theta);
-        for (double phi = 0.0; phi < 6.28318530717958647692; phi += 0.08)
-        {
-            double cosphi = terminal_demo_cos(phi);
-            double sinphi = terminal_demo_sin(phi);
-            double circlex = 2.0 + costheta;
-            double circley = sintheta;
-            double ooz = 1.0 / (sinphi * circlex * sin_a + circley * cos_a + 5.0);
-            double xp = cosphi * circlex * cos_b -
-                        (sinphi * circlex * cos_a - circley * sin_a) * sin_b;
-            double yp = cosphi * circlex * sin_b +
-                        (sinphi * circlex * cos_a - circley * sin_a) * cos_b;
-            int x = (int)((double)w / 2.0 + k1 * ooz * xp);
-            int y = (int)((double)h / 2.0 - (k1 * 0.5) * ooz * yp);
-            int idx = x + y * w;
-            double lum = cosphi * costheta * sin_b -
-                         cos_a * costheta * sinphi -
-                         sin_a * sintheta +
-                         cos_b * (cos_a * sintheta - costheta * sin_a * sinphi);
-
-            if (x < 0 || y < 0 || x >= w || y >= h || lum <= 0.0 || ooz <= g_donut_z[idx])
-                continue;
-            {
-                int lum_idx = (int)(lum * 8.0);
-                if (lum_idx < 0)
-                    lum_idx = 0;
-                if (lum_idx > 11)
-                    lum_idx = 11;
-                g_donut_z[idx] = ooz;
-                g_donut_chars[idx] = luminance[lum_idx];
-            }
-        }
-    }
-
-    for (int y = 0; y < h; ++y)
-    {
-        for (int x = 0; x < w; ++x)
-        {
-            char ch = g_donut_chars[x + y * w];
-            kcolor fg = ch == ' ' ? dim_gray :
-                        ch == '@' || ch == '$' || ch == '#' ? white :
-                        ch == '!' || ch == '*' || ch == '=' ? cyan :
-                                                               light_steel_blue;
-            kcolor bg = ch == ' ' ? KCOLOR_RGB(14, 18, 24) : KCOLOR_RGB(17, 24, 31);
-            terminal_visual_put(left + x, top + y, ch, fg, bg);
-        }
-    }
-}
-
-static void terminal_demo_installfx_update(void)
-{
-    uint64_t now = dihos_time_ticks();
-    uint64_t elapsed = 0u;
-    uint32_t percent = 0u;
-    uint32_t frame = 0u;
-    int32_t cols = 0;
-    int32_t rows = 0;
-    int32_t donut_x = 0;
-    int32_t donut_y = 0;
-    int32_t donut_w = 0;
-    int32_t donut_h = 0;
-    int32_t bar_w = 0;
-
-    if (!g_installfx_active)
-        return;
-    if (now == g_installfx_last_frame)
-        return;
-    g_installfx_last_frame = now;
-    elapsed = now - g_installfx_start_tick;
-
-    if (elapsed >= 540u)
-    {
-        g_installfx_active = 0u;
-        terminal_visual_end();
-        terminal_success("CoolThing installed");
-        return;
-    }
-
-    percent = elapsed >= 480u ? 100u : (uint32_t)((elapsed * 100u) / 480u);
-    frame = (uint32_t)(elapsed / 8u);
-    cols = terminal_visual_cols();
-    rows = terminal_visual_rows();
-    if (cols <= 0 || rows <= 0)
-        return;
-
-    terminal_visual_clear();
-    terminal_visual_text((cols - 20) / 2, 0, "Installing CoolThing", green_yellow, KCOLOR_RGB(14, 18, 24));
-
-    donut_w = cols < 78 ? cols : 78;
-    donut_h = rows - 5;
-    if (donut_h > 22)
-        donut_h = 22;
-    if (donut_h < 8)
-        donut_h = rows > 3 ? rows - 3 : rows;
-    donut_x = (cols - donut_w) / 2;
-    donut_y = 2;
-    terminal_demo_draw_donut(donut_x, donut_y, donut_w, donut_h,
-                             (double)frame * 0.08, (double)frame * 0.04);
-
-    terminal_visual_spinner(0u, 1, rows - 2, frame);
-    terminal_visual_text(3, rows - 2, percent < 25u ? "resolving packages" :
-                                      percent < 55u ? "copying improbable files" :
-                                      percent < 85u ? "tuning terminal sparkle" :
-                                                      "finalizing",
-                         white, KCOLOR_RGB(14, 18, 24));
-    bar_w = cols - 4;
-    if (bar_w > 64)
-        bar_w = 64;
-    terminal_visual_progress(0u, (cols - bar_w) / 2, rows - 1, bar_w, percent,
-                             TERMINAL_VISUAL_PROGRESS_BLOCKS);
-    terminal_visual_present();
-}
 
 static void terminal_capture_feed(const char *prefix, const char *text, uint8_t append_newline)
 {
@@ -281,8 +112,6 @@ extern "C" void terminal_success(const char *s)
 
 extern "C" void terminal_update_input(void)
 {
-    terminal_demo_installfx_update();
-
     for (int i = 0; i < MAX_TERMINALS; ++i)
     {
         if (!g_terminals[i] || !g_terminals[i]->Initialized())
@@ -291,6 +120,7 @@ extern "C" void terminal_update_input(void)
         g_terminals[i]->UpdateSacx();
         g_terminals[i]->UpdateInput();
     }
+    dihos_shell_jobs_update();
 }
 
 extern "C" void terminal_toggle_quiet()
@@ -473,20 +303,6 @@ extern "C" int32_t terminal_visual_cols(void)
 extern "C" int32_t terminal_visual_rows(void)
 {
     return g_terminals[0]->VisualRows();
-}
-
-extern "C" int terminal_demo_installfx_start(uint32_t flags)
-{
-    if (!g_terminals[0]->Initialized())
-        return -1;
-
-    g_installfx_active = 1u;
-    g_installfx_flags = flags;
-    g_installfx_start_tick = dihos_time_ticks();
-    g_installfx_last_frame = 0u;
-    terminal_visual_begin_ex("Installing CoolThing", g_installfx_flags, 24u);
-    terminal_demo_installfx_update();
-    return 0;
 }
 
 static void hex_to_str64(uint64_t v, char *out)

@@ -1,61 +1,95 @@
-# DIHOS shell smoke tests. Run with: test:run
+# DIHOS shell smoke tests. Run with: test run
 title DIHOS Shell Smoke Tests
-echo DIHOS shell smoke tests
+system echo DIHOS shell smoke tests
 
 if exists /ShellTests
-  rm /ShellTests -r -f
+  files remove /ShellTests -r -f
 end
 
-mkdir /ShellTests -f
-mkdir /ShellTests/dest -f
-mkdir /ShellTests/nested -f
-write /ShellTests/source.txt "alpha\nbeta\ngamma\n" -f
+files make-folder /ShellTests -f
+files make-folder /ShellTests/dest -f
+files make-folder /ShellTests/nested -f
+files write /ShellTests/source.txt "alpha\nbeta\ngamma\n" -f
+files write "/ShellTests/with spaces.txt" quoted unsafe=yes
+test check isfile "/ShellTests/with spaces.txt"
+if %status% != 0
+  exit 1 quoted path failed
+end
 
-assert isfile /ShellTests/source.txt
+test check isfile /ShellTests/source.txt
 if %status% != 0
   exit 1 source file was not created
 end
 
-cd /ShellTests/nested
-assert isdir ./..
+files go /ShellTests/nested
+test check isdir ./..
 if %status% != 0
   exit 1 ./.. did not resolve to parent
 end
 
-assert isdir ./../dest
+test check isdir ./../dest
 if %status% != 0
   exit 1 ./../dest did not resolve from local cwd
 end
 
-cd ./..
-assert isdir ./nested
+files go ./..
+test check isdir ./nested
 if %status% != 0
   exit 1 ./ did not resolve to current directory
 end
 
-mv /ShellTests/source.txt /ShellTests/dest -f
-assert isfile /ShellTests/dest/source.txt
+files move /ShellTests/source.txt /ShellTests/dest -f
+test check isfile /ShellTests/dest/source.txt
 if %status% != 0
-  exit 1 mv into folder failed
+  exit 1 moving into folder failed
 end
 
-cat /ShellTests/dest/source.txt | grep beta | wc -l
+files read /ShellTests/dest/source.txt | text match beta | text count mode=lines
 if %status% != 0
-  exit 1 pipeline grep wc failed
+  exit 1 read match count pipeline failed
 end
 
-echo "c\nb\na\na\n" | sort | uniq | tee /ShellTests/sorted.txt -f
-assert isfile /ShellTests/sorted.txt
+system echo "c\nb\na\na\n" | text sort | text unique | text save-copy /ShellTests/sorted.txt -f
+test check isfile /ShellTests/sorted.txt
 if %status% != 0
-  exit 1 sort uniq tee failed
+  exit 1 sort unique save-copy pipeline failed
 end
 
-which test:run
+system resolve test run
 if %status% != 0
-  exit 1 fallback which failed
+  exit 1 packaged command resolution failed
 end
 
-cd /
-rm /ShellTests -r -f
-echo DIHOS shell smoke tests passed
+ls
+if %status% == 0
+  exit 1 old alias still resolves
+end
+fs:list /
+if %status% == 0
+  exit 1 old namespace spelling still resolves
+end
+
+system echo pipeline | text sort
+if %status% != 0
+  exit 1 echo pipeline did not report its own status
+end
+
+system run /OS/System/Programs/Shell/test/result.sac out=result
+system echo Checking nested script results
+if %status% != 7
+  exit 1 script status did not survive logging
+end
+test equal $result terminal-result
+if %status% != 0
+  exit 1 script output variable was not assigned
+end
+
+files remove "/ShellTests/with spaces.txt"
+if %status% == 0
+  exit 1 unapproved remove succeeded
+end
+
+files go /
+files remove /ShellTests -r -f
+system echo DIHOS shell smoke tests passed
 exit 0 ok

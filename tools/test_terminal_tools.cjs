@@ -1,0 +1,49 @@
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const path = require('node:path');
+const { spawnSync } = require('node:child_process');
+
+const root = path.resolve(__dirname, '..');
+const clang = process.env.DIHOS_TEST_CLANG || (process.platform === 'win32' &&
+  fs.existsSync('C:\\Program Files\\LLVM\\bin\\clang.exe')
+  ? 'C:\\Program Files\\LLVM\\bin\\clang.exe' : 'clang');
+const base = ['-target', 'wasm32-unknown-unknown', '-nostdlib', '-O1',
+  '-ffreestanding', '-fno-builtin', '-Iinclude', '-Ikernel/include', '-Imesart/include'];
+
+function build(flags) {
+  const run = spawnSync(clang, [...base, ...flags], { cwd: root, stdio: 'inherit' });
+  if (run.error) throw run.error;
+  assert.equal(run.status, 0, 'clang must build the test');
+}
+
+function run(name, files, flags = []) {
+  const wasm = 'build/' + name + '.wasm';
+  build([...flags, ...files,
+    '-Wl,--no-entry,--import-undefined,--export=' + name + ',-z,stack-size=2097152', '-o', wasm]);
+  const module = new WebAssembly.Module(fs.readFileSync(path.join(root, wasm)));
+  const env = Object.fromEntries(WebAssembly.Module.imports(module).map(({ name }) => [name, () => {
+    if (name === 'terminal_capture_begin' || name === 'terminal_capture_end') return;
+    if (name === 'kdir_open' || name === 'kfile_open') return -1;
+    if (name === 'dihos_shell_mode_close' || name === 'kwindow_style_default') return;
+    if (name === 'kwindow_ui_text_scale' || name === 'kwindow_ui_scale_i32') return 1;
+    if (name === 'dihos_time_ticks' || name === 'dihos_time_monotonic_ms') return 0n;
+    throw new Error('Unexpected kernel call: ' + name);
+  }]));
+  const { exports } = new WebAssembly.Instance(module, { env });
+  assert.equal(exports[name](), 0, name + ' failed at the numbered check');
+  console.log('PASS ' + name);
+}
+
+fs.mkdirSync(path.join(root, 'build'), { recursive: true });
+build(['-std=c11', '-c', 'kernel/kwrappers/kstring.c', '-o', 'build/terminal-tools-string.o']);
+run('terminal_shell_checks', ['tools/terminal_shell_tests.c', 'kernel/shell/dihos_shell.c',
+  'kernel/shell/dihos_script.c', 'kernel/filesystem/dihos_path.c', 'build/terminal-tools-string.o',
+  'third_party/BearSSL/src/hash/sha2small.c', 'third_party/BearSSL/src/codec/dec32be.c',
+  'third_party/BearSSL/src/codec/enc32be.c'],
+  ['-std=c11', '-DDIHOS_TLS_MODERN=1', '-Ithird_party/BearSSL/inc', '-Ithird_party/BearSSL/src']);
+run('terminal_apps_checks', ['tools/terminal_apps_tests.cpp'],
+  ['-std=c++17', '-fno-exceptions', '-fno-rtti', '-Isdk/sacx/include']);
+run('terminal_save_checks', ['tools/terminal_save_tests.cpp', 'build/terminal-tools-string.o'],
+  ['-std=c++17', '-fno-exceptions', '-fno-rtti', '-fno-threadsafe-statics']);
+run('terminal_input_checks', ['tools/terminal_input_tests.c', 'kernel/kwrappers/ktext.c',
+  'build/terminal-tools-string.o'], ['-std=c11']);

@@ -7,6 +7,7 @@
 #include <stdint.h>
 
 static uint8_t g_hyperv_only;
+static uint8_t g_caps_lock;
 static uint8_t g_keys_now[256];
 static uint8_t g_keys_prev[256];
 static uint8_t g_i2c_kbd_keys[256];
@@ -1857,6 +1858,9 @@ void kinput_poll(void)
     g_mouse.buttons = (uint8_t)(g_tpd_buttons | g_tpd_synth_buttons | g_usb_mouse_buttons | g_hv_mouse_buttons);
     g_tpd_synth_buttons = 0u;
 
+    if (kinput_key_pressed(KEY_CAPSLOCK))
+        g_caps_lock ^= 1u;
+
     /* debug stuff
     if (g_keys_now[KINPUT_KEY_A] != 0u && g_keys_prev[KINPUT_KEY_A] == 0u)
         tpd_debug_dump_recent();
@@ -1864,6 +1868,60 @@ void kinput_poll(void)
     if (g_keys_now[KINPUT_KEY_P] != 0u && g_keys_prev[KINPUT_KEY_P] == 0u)
         terminal_flush_log();
     */
+}
+
+char kinput_key_ascii(uint8_t usage, uint8_t shift)
+{
+    if (usage >= KEY_A && usage <= KEY_Z)
+    {
+        char ch = (char)('a' + (usage - KEY_A));
+        if ((shift ? 1u : 0u) ^ (g_caps_lock ? 1u : 0u))
+            ch = (char)(ch - ('a' - 'A'));
+        return ch;
+    }
+
+    switch (usage)
+    {
+    case KEY_1: return shift ? '!' : '1';
+    case KEY_2: return shift ? '@' : '2';
+    case KEY_3: return shift ? '#' : '3';
+    case KEY_4: return shift ? '$' : '4';
+    case KEY_5: return shift ? '%' : '5';
+    case KEY_6: return shift ? '^' : '6';
+    case KEY_7: return shift ? '&' : '7';
+    case KEY_8: return shift ? '*' : '8';
+    case KEY_9: return shift ? '(' : '9';
+    case KEY_0: return shift ? ')' : '0';
+    case KEY_SPACE: return ' ';
+    case KEY_MINUS: return shift ? '_' : '-';
+    case KEY_EQUAL: return shift ? '+' : '=';
+    case KEY_LEFTBRACE: return shift ? '{' : '[';
+    case KEY_RIGHTBRACE: return shift ? '}' : ']';
+    case KEY_BACKSLASH: return shift ? '|' : '\\';
+    case KEY_SEMICOLON: return shift ? ':' : ';';
+    case KEY_APOSTROPHE: return shift ? '"' : '\'';
+    case KEY_GRAVE: return shift ? '~' : '`';
+    case KEY_COMMA: return shift ? '<' : ',';
+    case KEY_DOT: return shift ? '>' : '.';
+    case KEY_SLASH: return shift ? '?' : '/';
+    case KEY_KP_0: return '0';
+    case KEY_KP_1: return '1';
+    case KEY_KP_2: return '2';
+    case KEY_KP_3: return '3';
+    case KEY_KP_4: return '4';
+    case KEY_KP_5: return '5';
+    case KEY_KP_6: return '6';
+    case KEY_KP_7: return '7';
+    case KEY_KP_8: return '8';
+    case KEY_KP_9: return '9';
+    case KEY_KP_DOT: return '.';
+    case KEY_KP_PLUS: return '+';
+    case KEY_KP_MINUS: return '-';
+    case KEY_KP_ASTERISK: return '*';
+    case KEY_KP_SLASH: return '/';
+    default:
+        return 0;
+    }
 }
 
 int kinput_key_down(uint8_t usage)

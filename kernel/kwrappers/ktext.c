@@ -198,29 +198,32 @@ static void draw_glyph_tight_scaled(
     const uint32_t row_bytes = (f->w + 7) >> 3;
     const uint8_t *g = f->glyphs + (uint64_t)gi * f->bytes_per_glyph;
 
-    if (scale_tenths < KTEXT_SCALE_BASE)
+    if (scale_tenths % KTEXT_SCALE_BASE)
     {
         uint32_t dst_w = ktext_scale_mul_px(tw, scale);
         uint32_t dst_h = ktext_scale_mul_px(f->h, scale);
 
         for (uint32_t dy = 0; dy < dst_h; ++dy)
         {
-            uint32_t row = (uint32_t)(((uint64_t)dy * f->h + (dst_h / 2u)) / dst_h);
-            if (row >= f->h)
-                row = f->h - 1u;
-
-            const uint8_t *rowbits = g + row * row_bytes;
             for (uint32_t dx = 0; dx < dst_w; ++dx)
             {
-                uint32_t bit = (uint32_t)(((uint64_t)dx * tw + (dst_w / 2u)) / dst_w);
-                if (bit >= tw)
-                    bit = tw - 1u;
-
-                uint32_t xcol = (uint32_t)left + bit;
-                uint8_t b = rowbits[xcol >> 3];
-                uint8_t m = (uint8_t)(1u << (7 - (xcol & 7)));
-                if (b & m)
-                    plot(x + (int)dx, y + (int)dy, col, alpha);
+                // Exact area coverage preserves thin strokes when shrinking
+                // and smooths fractional display scaling without blur passes.
+                uint32_t x0=dx*tw,x1=x0+tw,y0=dy*f->h,y1=y0+f->h;
+                uint64_t coverage=0;
+                for(uint32_t sy=y0/dst_h;sy<f->h&&sy*dst_h<y1;++sy)
+                {
+                    uint32_t top=y0>sy*dst_h?y0:sy*dst_h,bottom=y1<(sy+1)*dst_h?y1:(sy+1)*dst_h;
+                    const uint8_t *rowbits=g+sy*row_bytes;
+                    for(uint32_t sx=x0/dst_w;sx<tw&&sx*dst_w<x1;++sx)
+                    {
+                        uint32_t xcol=left+sx;if(!(rowbits[xcol>>3]&(1u<<(7-(xcol&7)))))continue;
+                        uint32_t lo=x0>sx*dst_w?x0:sx*dst_w,hi=x1<(sx+1)*dst_w?x1:(sx+1)*dst_w;
+                        coverage+=(uint64_t)(hi-lo)*(bottom-top);
+                    }
+                }
+                uint64_t area=(uint64_t)tw*f->h;uint32_t a=(uint32_t)((coverage*alpha+area/2)/area);
+                if(a)plot(x+(int)dx,y+(int)dy,col,(uint8_t)a);
             }
         }
         return;
@@ -322,6 +325,8 @@ static uint32_t ktext_glyph_index(const kfont *f, uint32_t cp)
 
 static uint32_t ktext_advance(const kfont *f, uint32_t cp, uint32_t scale)
 {
+    if (f->fixed_advance)
+        return ktext_scale_mul_px(f->w, scale);
     uint32_t gi = ktext_glyph_index(f, cp);
     uint32_t adv = f->w;
     if (gi < f->glyph_count && f->tight_width[gi]) adv = f->tight_width[gi];
@@ -699,7 +704,7 @@ void ktext_draw_str_ex(const kfont *f, int x, int y, const char *s,
         {
             draw_glyph_tight_scaled(f, gi, x, y, scale, active_col, alpha);
         }
-        else
+        else if (!f->fixed_advance)
         {
             uint32_t emoji_adv = kemoji_font_advance(cp, font_h_scaled);
             if (emoji_adv) {
@@ -712,7 +717,7 @@ void ktext_draw_str_ex(const kfont *f, int x, int y, const char *s,
         }
 
         // advance pen
-        x += (int)ktext_scale_mul_px(adv, scale);
+        x += (int)ktext_scale_mul_px(f->fixed_advance ? f->w : adv, scale);
         // inter-character spacing (between rendered chars)
         x += char_spacing;
     }
@@ -798,7 +803,7 @@ void ktext_draw_str_align(const kfont *f, int anchor_x, int y, const char *s,
             {
                 draw_glyph_tight_scaled(f, gi, x, y, scale, active_col, alpha);
             }
-            else
+            else if (!f->fixed_advance)
             {
                 uint32_t emoji_adv = kemoji_font_advance(cp, font_h_scaled);
                 if (emoji_adv) {
@@ -808,7 +813,7 @@ void ktext_draw_str_align(const kfont *f, int anchor_x, int y, const char *s,
                 }
             }
 
-            x += (int)ktext_scale_mul_px(adv, scale);
+            x += (int)ktext_scale_mul_px(f->fixed_advance ? f->w : adv, scale);
             x += char_spacing;
         }
 
@@ -925,7 +930,7 @@ void ktext_draw_str_align_outline(
             {
                 draw_glyph_tight_scaled(f, gi, x, y, scale, active_fill, fill_alpha);
             }
-            else
+            else if (!f->fixed_advance)
             {
                 uint32_t emoji_adv = kemoji_font_advance(cp, font_h_scaled);
                 if (emoji_adv) {
@@ -937,7 +942,7 @@ void ktext_draw_str_align_outline(
             // spaces/empty just advance
 
             // advance pen
-            x += (int)ktext_scale_mul_px(adv, scale);
+            x += (int)ktext_scale_mul_px(f->fixed_advance ? f->w : adv, scale);
             x += char_spacing;
         }
 

@@ -1,7 +1,7 @@
 #include "system/kclipboard.h"
 
 #ifndef KCLIPBOARD_CAP
-#define KCLIPBOARD_CAP 4096u
+#define KCLIPBOARD_CAP 16384u
 #endif
 
 static char G_clipboard[KCLIPBOARD_CAP];

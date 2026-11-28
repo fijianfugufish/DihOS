@@ -12,6 +12,7 @@ extern "C"
     {
         TERMINAL_OPEN_FLAG_NONE = 0u,
         TERMINAL_OPEN_FLAG_NO_WINDOW = 1u << 0,
+        TERMINAL_OPEN_FLAG_FOREGROUND = 1u << 1,
     };
 
     typedef void (*terminal_capture_sink_fn)(const char *text, uint32_t len, void *user);
@@ -80,7 +81,6 @@ extern "C"
     void terminal_visual_present(void);
     int32_t terminal_visual_cols(void);
     int32_t terminal_visual_rows(void);
-    int terminal_demo_installfx_start(uint32_t flags);
 
 #ifdef __cplusplus
 }

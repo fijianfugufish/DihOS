@@ -2049,6 +2049,9 @@ static void sacx_task_finish(sacx_task *task, int32_t status, const char *messag
     task->state_age = 0u;
     task->wake_tick = dihos_time_ticks();
 
+    if (task->io.quiet_lifecycle)
+        return;
+
     if (new_state == SACX_TASK_EXITED)
     {
         char line[200];
@@ -2502,6 +2505,14 @@ static int sacx_api_sleep_ticks(uint64_t ticks)
     G_current_task->sleep_requested = 1u;
     G_current_task->pending_wake_tick = dihos_time_ticks() + ticks;
     return 0;
+}
+
+static int sacx_api_terminal(uint32_t operation, sacx_terminal_io *io)
+{
+    sacx_task *task = G_current_task;
+    if (smp_current_logical_id() != 0u || !task || !task->io.terminal)
+        return -1;
+    return task->io.terminal(task->task_id, operation, io, task->io.user);
 }
 
 static int sacx_api_set_console_visible(uint32_t visible)
@@ -6037,6 +6048,7 @@ static void sacx_task_init_api(sacx_task *task)
     task->api.sched_quantum_ticks = sacx_guard_sched_quantum_ticks;
     task->api.sched_preemptions = sacx_guard_sched_preemptions;
     task->api.app_set_console_visible = sacx_guard_app_set_console_visible;
+    task->api.terminal = sacx_guard_terminal;
     task->api.app_arg_raw_path = sacx_guard_app_arg_raw_path;
     task->api.app_arg_friendly_path = sacx_guard_app_arg_friendly_path;
     task->api.dialog_open_file = sacx_guard_dialog_open_file;

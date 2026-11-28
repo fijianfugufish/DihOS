@@ -26,6 +26,7 @@
 #include "net/knet_usb.h"
 #include "net/knet_link.h"
 #include "hyperv/hyperv_diag.h"
+#include "memory/pmem.h"
 #include "system/dihos_time.h"
 #include "terminal/terminal_api.h"
 #include "usb/usb_ethernet.h"
@@ -59,7 +60,10 @@ typedef enum
     DIHOS_TOK_PIPE,
     DIHOS_TOK_AND,
     DIHOS_TOK_OR,
-    DIHOS_TOK_SEMI
+    DIHOS_TOK_SEMI,
+    DIHOS_TOK_OUT,
+    DIHOS_TOK_APPEND,
+    DIHOS_TOK_REPLAY
 } dihos_token_type;
 
 typedef struct
@@ -74,6 +78,8 @@ typedef struct
     const char *value;
 } dihos_named_arg;
 
+typedef struct dihos_row_set dihos_row_set;
+
 typedef struct dihos_shell_stage
 {
     dihos_shell_session *session;
@@ -84,6 +90,9 @@ typedef struct dihos_shell_stage
     dihos_named_arg named[DIHOS_SHELL_ARG_MAX];
     uint8_t positional_count;
     uint8_t named_count;
+    dihos_row_set *rows;
+    const dihos_replay_buffer *replayed;
+    dihos_replay_buffer *replay_out;
     uint8_t capture_only;
     uint8_t has_stdin;
 } dihos_shell_stage;
@@ -97,6 +106,7 @@ typedef struct
     const char *summary;
     uint8_t accepts_stdin;
     dihos_shell_handler_fn handler;
+    const char *example;
 } dihos_shell_command;
 
 typedef struct
@@ -186,6 +196,13 @@ static int dihos_cmd_sys_history(dihos_shell_stage *stage);
 static int dihos_cmd_sys_status(dihos_shell_stage *stage);
 static int dihos_cmd_sys_time(dihos_shell_stage *stage);
 static int dihos_cmd_sys_run(dihos_shell_stage *stage);
+static int dihos_cmd_terminal_app(dihos_shell_stage *stage);
+static int dihos_cmd_tool_mode(dihos_shell_stage *stage);
+static int dihos_cmd_rows(dihos_shell_stage *stage);
+static int dihos_cmd_file_hash(dihos_shell_stage *stage);
+static int dihos_cmd_file_compare(dihos_shell_stage *stage);
+static int dihos_cmd_text_page(dihos_shell_stage *stage);
+static int dihos_transform_replay(dihos_shell_stage *stage);
 static int dihos_cmd_sys_which(dihos_shell_stage *stage);
 static int dihos_cmd_sys_trace(dihos_shell_stage *stage);
 static int dihos_cmd_fps(dihos_shell_stage *stage);
@@ -197,7 +214,6 @@ static int dihos_cmd_wifi_current(dihos_shell_stage *stage);
 static int dihos_cmd_wifi_supplicant(dihos_shell_stage *stage);
 static int dihos_cmd_wifi_get(dihos_shell_stage *stage);
 static int dihos_cmd_wifi_rx(dihos_shell_stage *stage);
-static int dihos_cmd_wifi_group(dihos_shell_stage *stage);
 static int dihos_cmd_hv_diag(dihos_shell_stage *stage) { (void)stage; hyperv_diag_print(); return 0; }
 static int dihos_cmd_hv_trace(dihos_shell_stage *stage) {
     int enabled=stage->positional_count && strcmp(stage->positional[0],"on") == 0;
@@ -206,7 +222,6 @@ static int dihos_cmd_hv_trace(dihos_shell_stage *stage) {
 static int dihos_cmd_net_status(dihos_shell_stage *stage);
 static int dihos_cmd_net_dhcp(dihos_shell_stage *stage);
 static int dihos_cmd_net_get(dihos_shell_stage *stage);
-static int dihos_cmd_net_group(dihos_shell_stage *stage);
 static int dihos_cmd_fs_pwd(dihos_shell_stage *stage);
 static int dihos_cmd_fs_cd(dihos_shell_stage *stage);
 static int dihos_cmd_fs_list(dihos_shell_stage *stage);
@@ -224,12 +239,10 @@ static int dihos_cmd_fs_tree(dihos_shell_stage *stage);
 static int dihos_cmd_hw_acpi(dihos_shell_stage *stage);
 static int dihos_cmd_hw_touchpad(dihos_shell_stage *stage);
 static int dihos_cmd_hw_gpio(dihos_shell_stage *stage);
-static int dihos_cmd_hw_group(dihos_shell_stage *stage);
 static int dihos_cmd_text_head(dihos_shell_stage *stage);
 static int dihos_cmd_text_tail(dihos_shell_stage *stage);
 static int dihos_cmd_text_match(dihos_shell_stage *stage);
 static int dihos_cmd_text_count(dihos_shell_stage *stage);
-static int dihos_cmd_text_wc(dihos_shell_stage *stage);
 static int dihos_cmd_text_sort(dihos_shell_stage *stage);
 static int dihos_cmd_text_uniq(dihos_shell_stage *stage);
 static int dihos_cmd_text_tee(dihos_shell_stage *stage);
@@ -241,128 +254,107 @@ static int dihos_cmd_test_assert(dihos_shell_stage *stage);
 static int dihos_cmd_test_assert_eq(dihos_shell_stage *stage);
 static int dihos_cmd_test_fail(dihos_shell_stage *stage);
 static int dihos_cmd_process_selftest(dihos_shell_stage *stage);
+static int dihos_cmd_process_status(dihos_shell_stage *stage);
 static int dihos_cmd_mesart_selftest(dihos_shell_stage *stage);
 static int dihos_cmd_mesart_triangle(dihos_shell_stage *stage);
 static int dihos_cmd_gpu_render_status(dihos_shell_stage *stage);
-static int dihos_cmd_demo_installfx(dihos_shell_stage *stage);
 static int dihos_cmd_shell_fallback(dihos_shell_stage *stage);
 static int dihos_shell_fallback_available(const char *name, char *friendly, char *raw);
+
+
+
+static void dihos_table_row(const dihos_table_column *columns, uint32_t count,
+                            const char *const *values);
 
 #include "dihos_user_commands.inc"
 
 static const dihos_shell_command G_commands[] = {
-    {"proc:test", "proc:test", "Start bounded, preemptible EL0 process fixtures.", 0u, dihos_cmd_proc_test},
-    {"proc:run", "proc:run <path>", "Queue a static ARM64 user ELF image.", 0u, dihos_cmd_proc_run},
-    {"proc:run-net", "proc:run-net <path>", "Queue an ARM64 ELF with explicit network access.", 0u, dihos_cmd_proc_run_net},
-    {"proc:run-ui", "proc:run-ui <path>", "Queue an ARM64 ELF with an owned-window grant.", 0u, dihos_cmd_proc_run_ui},
-    {"proc:run-web", "proc:run-web <path>", "Queue an ARM64 ELF with window and network grants.", 0u, dihos_cmd_proc_run_web},
-    {"proc:status", "proc:status", "Show EL0 task preemption and fault state.", 0u, dihos_cmd_proc_status},
-    {"proc:stop", "proc:stop", "Cancel and clean up EL0 process fixtures.", 0u, dihos_cmd_proc_stop},
-    {"sys:help", "sys:help [command]", "Show DIHOS shell help.", 0u, dihos_cmd_sys_help},
-    {"sys:clear", "sys:clear", "Clear the terminal surface.", 0u, dihos_cmd_sys_clear},
-    {"sys:flush", "sys:flush", "Flush the terminal log to storage.", 0u, dihos_cmd_sys_flush},
-    {"sys:echo", "sys:echo [text...]", "Print text or forwarded stdin.", 1u, dihos_cmd_sys_echo},
-    {"sys:about", "sys:about", "Show DIHOS shell info.", 0u, dihos_cmd_sys_about},
-    {"sys:boot", "sys:boot", "Show boot and firmware hints.", 0u, dihos_cmd_sys_boot},
-    {"sys:history", "sys:history", "Show recent DIHOS commands.", 0u, dihos_cmd_sys_history},
-    {"sys:status", "sys:status", "Show current shell and device status.", 0u, dihos_cmd_sys_status},
-    {"sys:time", "sys:time [mode=ticks|seconds|fattime] [base=dec|hex]", "Show kernel time counters.", 0u, dihos_cmd_sys_time},
-    {"sys:run", "sys:run [path] [args...] [out=name] [window=yes|no]", "Run a .sac script or .sacx app.", 1u, dihos_cmd_sys_run},
-    {"sys:which", "sys:which [command]", "Show how a command resolves.", 0u, dihos_cmd_sys_which},
-    {"sys:trace", "sys:trace [on|off|status]", "Toggle shell execution trace output.", 0u, dihos_cmd_sys_trace},
-    {"wifi:networks", "wifi:networks [refresh=yes]", "Print WiFi networks, auto-scanning when the cache is empty.", 0u, dihos_cmd_wifi_networks},
-    {"wifi:connect", "wifi:connect ssid=NAME password=PASS [username=USER] [bssid=AA:BB:CC:DD:EE:FF] [channel=40|5200] [automate=yes|no]", "Save a WiFi connect request and optionally pin AP BSSID/channel; auth mode is chosen from scan when username is omitted.", 0u, dihos_cmd_wifi_connect},
-    {"wifi:current", "wifi:current", "Show current WiFi connect target and state.", 0u, dihos_cmd_wifi_current},
-    {"wifi:supplicant", "wifi:supplicant ready=yes|no", "Set enterprise supplicant readiness hint (does not by itself prove firmware key install).", 0u, dihos_cmd_wifi_supplicant},
-    {"wifi:get", "wifi:get [url] [max=8192]", "Fetch file:// content or use USB Ethernet for HTTP/HTTPS.", 0u, dihos_cmd_wifi_get},
-    {"wifi:rx", "wifi:rx [drain=yes|no] [max=4]", "Show WiFi RX queue state and optionally drain captured frames.", 0u, dihos_cmd_wifi_rx},
-    {"hv:diag", "hv:diag", "Show VM build, display, storage, input, network and recent input trace.", 0u, dihos_cmd_hv_diag},
-    {"hv:trace", "hv:trace on|off", "Record bounded input trace in RAM.", 0u, dihos_cmd_hv_trace},
-    {"net:status", "net:status", "Show Ethernet IPv4 status.", 0u, dihos_cmd_net_status},
-    {"net:dhcp", "net:dhcp [rounds=4]", "Run DHCP over the selected Ethernet interface.", 0u, dihos_cmd_net_dhcp},
-    {"net:get", "net:get [url] [max=8192]", "Fetch an HTTP or experimental HTTPS URL through the selected Ethernet interface.", 0u, dihos_cmd_net_get},
-    {"fs:pwd", "fs:pwd", "Print the current friendly working directory.", 0u, dihos_cmd_fs_pwd},
-    {"fs:cd", "fs:cd [path]", "Change the current working directory.", 0u, dihos_cmd_fs_cd},
-    {"fs:list", "fs:list [path] [view=long]", "List directory entries.", 0u, dihos_cmd_fs_list},
-    {"fs:read", "fs:read [path]", "Read a text file and print it.", 0u, dihos_cmd_fs_read},
-    {"fs:stat", "fs:stat [path]", "Show file or directory details.", 0u, dihos_cmd_fs_stat},
-    {"fs:make", "fs:make [path] unsafe=yes", "Create a directory.", 0u, dihos_cmd_fs_make},
-    {"fs:write", "fs:write [path] [text...] unsafe=yes", "Write stdin or text into a file.", 1u, dihos_cmd_fs_write},
-    {"fs:copy", "fs:copy [src] [dst] unsafe=yes", "Copy one file to another path.", 0u, dihos_cmd_fs_copy},
-    {"fs:move", "fs:move [src] [dst] unsafe=yes", "Rename or move a path.", 0u, dihos_cmd_fs_move},
-    {"fs:remove", "fs:remove [path] [recursive=yes] unsafe=yes", "Remove a file or directory.", 0u, dihos_cmd_fs_remove},
-    {"hw:acpi", "hw:acpi [dump|hid|i2c]", "Run ACPI inspection helpers.", 0u, dihos_cmd_hw_acpi},
-    {"hw:touchpad", "hw:touchpad [status|wake|ps0|dsm] [unsafe=yes]", "Inspect or poke HID-I2C touchpad state.", 0u, dihos_cmd_hw_touchpad},
-    {"hw:gpio", "hw:gpio [read|mode|write] ...", "Inspect or change GPIO state.", 0u, dihos_cmd_hw_gpio},
-    {"text:head", "text:head [lines=N]", "Keep the first N lines from stdin.", 1u, dihos_cmd_text_head},
-    {"text:tail", "text:tail [lines=N]", "Keep the last N lines from stdin.", 1u, dihos_cmd_text_tail},
-    {"text:match", "text:match needle=TEXT", "Filter stdin to matching lines.", 1u, dihos_cmd_text_match},
-    {"text:count", "text:count [mode=lines|words|chars]", "Count stdin units.", 1u, dihos_cmd_text_count},
-    {"help", "help [command]", "Show shell help.", 0u, dihos_cmd_sys_help},
-    {"man", "man [command]", "Show shell help for a command.", 0u, dihos_cmd_sys_help},
-    {"clear", "clear", "Clear the terminal surface.", 0u, dihos_cmd_sys_clear},
-    {"cls", "cls", "Clear the terminal surface.", 0u, dihos_cmd_sys_clear},
-    {"flush", "flush", "Flush the terminal log to storage.", 0u, dihos_cmd_sys_flush},
-    {"echo", "echo [text...]", "Print text or forwarded stdin.", 1u, dihos_cmd_sys_echo},
-    {"about", "about", "Show DIHOS shell info.", 0u, dihos_cmd_sys_about},
-    {"boot", "boot", "Show boot and firmware hints.", 0u, dihos_cmd_sys_boot},
-    {"history", "history", "Show recent commands.", 0u, dihos_cmd_sys_history},
-    {"status", "status", "Show current shell and device status.", 0u, dihos_cmd_sys_status},
-    {"date", "date [mode=ticks|seconds|fattime] [base=dec|hex]", "Show kernel time counters.", 0u, dihos_cmd_sys_time},
-    {"time", "time [mode=ticks|seconds|fattime] [base=dec|hex]", "Show kernel time counters.", 0u, dihos_cmd_sys_time},
-    {"run", "run [path] [args...] [out=name] [window=yes|no]", "Run a .sac script or .sacx app.", 1u, dihos_cmd_sys_run},
-    {"which", "which [command]", "Show how a command resolves.", 0u, dihos_cmd_sys_which},
-    {"type", "type [command]", "Show how a command resolves.", 0u, dihos_cmd_sys_which},
-    {"trace", "trace [on|off|status]", "Toggle shell execution trace output.", 0u, dihos_cmd_sys_trace},
-    {"fps", "fps [on|off|status]", "Control the desktop FPS overlay.", 0u, dihos_cmd_fps},
-    {"fps:on", "fps:on", "Show the desktop FPS overlay.", 0u, dihos_cmd_fps_on},
-    {"fps:off", "fps:off", "Hide the desktop FPS overlay.", 0u, dihos_cmd_fps_off},
-    {"pwd", "pwd", "Print the current directory.", 0u, dihos_cmd_fs_pwd},
-    {"cd", "cd [path]", "Change the current directory.", 0u, dihos_cmd_fs_cd},
-    {"ls", "ls [-l] [path]", "List directory entries.", 0u, dihos_cmd_fs_list},
-    {"dir", "dir [-l] [path]", "List directory entries.", 0u, dihos_cmd_fs_list},
-    {"cat", "cat [path]", "Read a text file and print it.", 0u, dihos_cmd_fs_read},
-    {"stat", "stat [path]", "Show file or directory details.", 0u, dihos_cmd_fs_stat},
-    {"mkdir", "mkdir [-f] [-p] [path]", "Create a directory.", 0u, dihos_cmd_fs_make},
-    {"touch", "touch [-f] [path]", "Create a file if needed.", 0u, dihos_cmd_fs_touch},
-    {"write", "write [-f] [path] [text...]", "Write stdin or text into a file.", 1u, dihos_cmd_fs_write},
-    {"append", "append [-f] [path] [text...]", "Append stdin or text to a file.", 1u, dihos_cmd_fs_append},
-    {"cp", "cp [-f] [src] [dst]", "Copy one file to another path.", 0u, dihos_cmd_fs_copy},
-    {"copy", "copy [-f] [src] [dst]", "Copy one file to another path.", 0u, dihos_cmd_fs_copy},
-    {"mv", "mv [-f] [src] [dst]", "Move or rename a path.", 0u, dihos_cmd_fs_move},
-    {"move", "move [-f] [src] [dst]", "Move or rename a path.", 0u, dihos_cmd_fs_move},
-    {"rm", "rm [-f] [-r] [path]", "Remove a file or directory.", 0u, dihos_cmd_fs_remove},
-    {"del", "del [-f] [-r] [path]", "Remove a file or directory.", 0u, dihos_cmd_fs_remove},
-    {"find", "find [path] [name=TEXT] [max=N]", "Find files and directories.", 0u, dihos_cmd_fs_find},
-    {"tree", "tree [path] [max=N]", "Print a directory tree.", 0u, dihos_cmd_fs_tree},
-    {"head", "head [-n N] [lines=N]", "Keep the first N lines from stdin.", 1u, dihos_cmd_text_head},
-    {"tail", "tail [-n N] [lines=N]", "Keep the last N lines from stdin.", 1u, dihos_cmd_text_tail},
-    {"grep", "grep [-i] [-v] needle", "Filter stdin to matching lines.", 1u, dihos_cmd_text_match},
-    {"wc", "wc [-l|-w|-c]", "Count lines, words, or chars from stdin.", 1u, dihos_cmd_text_wc},
-    {"sort", "sort", "Sort stdin lines.", 1u, dihos_cmd_text_sort},
-    {"uniq", "uniq", "Collapse adjacent duplicate stdin lines.", 1u, dihos_cmd_text_uniq},
-    {"tee", "tee [-f] [path]", "Write stdin to a file and pass it onward.", 1u, dihos_cmd_text_tee},
-    {"yes", "yes [text] [count=N]", "Print repeated text.", 0u, dihos_cmd_text_yes},
-    {"cut", "cut field=N [delim=,]", "Select a delimited field from stdin.", 1u, dihos_cmd_text_cut},
-    {"hexdump", "hexdump [path] [max=N]", "Print bytes as hex from a file or stdin.", 1u, dihos_cmd_file_hexdump},
-    {"strings", "strings [path] [min=N]", "Print printable strings from a file or stdin.", 1u, dihos_cmd_file_strings},
-    {"assert", "assert exists|isfile|isdir PATH", "Fail if a simple condition is false.", 0u, dihos_cmd_test_assert},
-    {"assert_eq", "assert_eq [lhs] [rhs]", "Fail if two values differ.", 0u, dihos_cmd_test_assert_eq},
-    {"fail", "fail [message...]", "Return failure for tests.", 0u, dihos_cmd_test_fail},
-    {"process:selftest", "process:selftest", "Run the isolated EL0 entry/exit smoke test.", 0u, dihos_cmd_process_selftest},
-    {"mesart:selftest", "mesart:selftest", "Verify, admit, and run the signed EL0 renderer stub.", 0u, dihos_cmd_mesart_selftest},
-    {"mesart:triangle", "mesart:triangle start|stop|status", "Show the signed GPU triangle without blocking the desktop.", 0u, dihos_cmd_mesart_triangle},
-    {"gpu:render-status", "gpu:render-status", "Show the driver-neutral GPU render dispatcher state.", 0u, dihos_cmd_gpu_render_status},
-    {"demo:installfx", "demo:installfx [fullscreen=yes]", "Show the terminal visual installer demo.", 0u, dihos_cmd_demo_installfx},
-    {"installfx", "installfx [fullscreen=yes]", "Show the terminal visual installer demo.", 0u, dihos_cmd_demo_installfx},
-    {"wifi", "wifi scan|current|connect|supplicant|get|rx ...", "WiFi command group.", 0u, dihos_cmd_wifi_group},
-    {"net", "net status|dhcp|get ...", "Ethernet network command group.", 0u, dihos_cmd_net_group},
-    {"eth", "eth status|dhcp|get ...", "Ethernet network command group.", 0u, dihos_cmd_net_group},
-    {"hw", "hw acpi|touchpad|gpio ...", "Hardware command group.", 0u, dihos_cmd_hw_group},
+    {"data", "data", "Open the data prompt for filtering directory rows.", 0u, dihos_cmd_tool_mode},
+    {"dite", "dite [path]", "Edit a text file in this terminal.", 0u, dihos_cmd_terminal_app},
+    {"files browse", "files browse [path]", "Browse folders and preview text.", 0u, dihos_cmd_terminal_app},
+    {"files append", "files append [-f] [path] [text...]", "Append stdin or text to a file.", 1u, dihos_cmd_fs_append},
+    {"files compare", "files compare <left> <right>", "Compare two files.", 0u, dihos_cmd_file_compare},
+    {"files copy", "files copy [src] [dst] unsafe=yes", "Copy one file to another path.", 0u, dihos_cmd_fs_copy},
+    {"files extract-text", "files extract-text [path] [min=N]", "Print printable strings from a file or stdin.", 1u, dihos_cmd_file_strings},
+    {"files find", "files find [path] [name=TEXT] [max=N]", "Find files and directories.", 0u, dihos_cmd_fs_find},
+    {"files go", "files go [path]", "Change the current working directory.", 0u, dihos_cmd_fs_cd},
+    {"files hash", "files hash <path>", "Calculate a SHA-256 digest.", 0u, dihos_cmd_file_hash},
+    {"files here", "files here", "Print the current friendly working directory.", 0u, dihos_cmd_fs_pwd},
+    {"files info", "files info [path]", "Show file or directory details.", 0u, dihos_cmd_fs_stat},
+    {"files inspect-bytes", "files inspect-bytes [path] [max=N]", "Print bytes as hex from a file or stdin.", 1u, dihos_cmd_file_hexdump},
+    {"files list", "files list [path] [view=plain|long]", "List directory entries.", 0u, dihos_cmd_fs_list, "files list /OS"},
+    {"files make-file", "files make-file [-f] [path]", "Create a file if needed.", 0u, dihos_cmd_fs_touch},
+    {"files make-folder", "files make-folder [path] unsafe=yes", "Create a directory.", 0u, dihos_cmd_fs_make},
+    {"files move", "files move [src] [dst] unsafe=yes", "Rename or move a path.", 0u, dihos_cmd_fs_move},
+    {"files pick", "files pick [path]", "Find a file and open it in Dite.", 0u, dihos_cmd_tool_mode},
+    {"files read", "files read [path]", "Read a text file and print it.", 0u, dihos_cmd_fs_read, "files read \"/My Notes.txt\""},
+    {"files remove", "files remove [path] [recursive=yes] unsafe=yes", "Remove a file or directory.", 0u, dihos_cmd_fs_remove},
+    {"files tree", "files tree [path] [max=N]", "Print a directory tree.", 0u, dihos_cmd_fs_tree},
+    {"files write", "files write [path] [text...] unsafe=yes", "Write stdin or text into a file.", 1u, dihos_cmd_fs_write},
+    {"gpu mesart-test", "gpu mesart-test", "Verify, admit, and run the signed EL0 renderer stub.", 0u, dihos_cmd_mesart_selftest},
+    {"gpu render-status", "gpu render-status", "Show the driver-neutral GPU render dispatcher state.", 0u, dihos_cmd_gpu_render_status},
+    {"gpu triangle", "gpu triangle start|stop|status", "Show the signed GPU triangle without blocking the desktop.", 0u, dihos_cmd_mesart_triangle},
+    {"hardware acpi", "hardware acpi [dump|hid|i2c]", "Run ACPI inspection helpers.", 0u, dihos_cmd_hw_acpi},
+    {"hardware gpio", "hardware gpio [read|mode|write] ...", "Inspect or change GPIO state.", 0u, dihos_cmd_hw_gpio},
+    {"hardware touchpad", "hardware touchpad [status|wake|ps0|dsm] [unsafe=yes]", "Inspect or poke HID-I2C touchpad state.", 0u, dihos_cmd_hw_touchpad},
+    {"network dhcp", "network dhcp [rounds=4]", "Run DHCP over the selected Ethernet interface.", 0u, dihos_cmd_net_dhcp},
+    {"network get", "network get [url] [max=8192]", "Fetch an HTTP or experimental HTTPS URL through the selected Ethernet interface.", 0u, dihos_cmd_net_get},
+    {"network status", "network status", "Show Ethernet IPv4 status.", 0u, dihos_cmd_net_status},
+    {"process run", "process run <path>", "Queue a static ARM64 user ELF image.", 0u, dihos_cmd_proc_run},
+    {"process run-net", "process run-net <path>", "Queue an ARM64 ELF with explicit network access.", 0u, dihos_cmd_proc_run_net},
+    {"process run-ui", "process run-ui <path>", "Queue an ARM64 ELF with an owned-window grant.", 0u, dihos_cmd_proc_run_ui},
+    {"process run-web", "process run-web <path>", "Queue an ARM64 ELF with window and network grants.", 0u, dihos_cmd_proc_run_web},
+    {"process selftest", "process selftest", "Run the isolated EL0 entry/exit smoke test.", 0u, dihos_cmd_process_selftest},
+    {"process status", "process status", "Show EL0 task preemption and fault state.", 0u, dihos_cmd_process_status},
+    {"process stop", "process stop", "Cancel and clean up EL0 process fixtures.", 0u, dihos_cmd_proc_stop},
+    {"process test", "process test", "Start bounded, preemptible EL0 process fixtures.", 0u, dihos_cmd_proc_test},
+    {"jobs", "jobs", "Open the background jobs prompt.", 0u, dihos_cmd_tool_mode},
+    {"rows where", "rows where [name=TEXT] [kind=file|dir] [min=N] [max=N]", "Filter directory rows.", 1u, dihos_cmd_rows},
+    {"rows sort", "rows sort by=name|kind|bytes [order=asc|desc]", "Sort directory rows.", 1u, dihos_cmd_rows},
+    {"rows take", "rows take count=N", "Keep the first N rows.", 1u, dihos_cmd_rows},
+    {"rows select", "rows select columns=name,bytes", "Keep and reorder named columns.", 1u, dihos_cmd_rows},
+    {"rows csv", "rows csv", "Write a table as CSV.", 1u, dihos_cmd_rows},
+    {"rows names", "rows names", "Emit file names for a text pipeline.", 1u, dihos_cmd_rows},
+    {"sac", "sac", "Enter the interactive SAC prompt.", 0u, dihos_cmd_terminal_app},
+    {"system about", "system about", "Show DIHOS shell info.", 0u, dihos_cmd_sys_about},
+    {"system boot", "system boot", "Show boot and firmware hints.", 0u, dihos_cmd_sys_boot},
+    {"system clear", "system clear", "Clear the terminal surface.", 0u, dihos_cmd_sys_clear},
+    {"system echo", "system echo [text...] [fg=RRGGBB] [bg=RRGGBB]", "Print text or forwarded stdin.", 1u, dihos_cmd_sys_echo},
+    {"system flush", "system flush", "Flush the terminal log to storage.", 0u, dihos_cmd_sys_flush},
+    {"system fps", "system fps [on|off|status]", "Control the desktop FPS overlay.", 0u, dihos_cmd_fps},
+    {"system help", "system help [group [action]]", "Show DihOS commands and usage.", 0u, dihos_cmd_sys_help},
+    {"system history", "system history", "Show recent DIHOS commands.", 0u, dihos_cmd_sys_history},
+    {"system monitor", "system monitor", "Inspect tasks, memory, and uptime.", 0u, dihos_cmd_terminal_app},
+    {"system resolve", "system resolve <group> <action>", "Show how a command resolves.", 0u, dihos_cmd_sys_which},
+    {"system run", "system run [path] [args...] [out=name] [window=yes|no] [terminal=here]", "Run a .sac script or .sacx app.", 1u, dihos_cmd_sys_run},
+    {"system status", "system status", "Show current shell and device status.", 0u, dihos_cmd_sys_status},
+    {"system time", "system time [mode=ticks|seconds|fattime] [base=dec|hex]", "Show kernel time counters.", 0u, dihos_cmd_sys_time},
+    {"system trace", "system trace [on|off|status]", "Toggle shell execution trace output.", 0u, dihos_cmd_sys_trace},
+    {"test check", "test check exists|isfile|isdir PATH", "Fail if a simple condition is false.", 0u, dihos_cmd_test_assert},
+    {"test equal", "test equal [lhs] [rhs]", "Fail if two values differ.", 0u, dihos_cmd_test_assert_eq},
+    {"test fail", "test fail [message...]", "Return failure for tests.", 0u, dihos_cmd_test_fail},
+    {"text count", "text count [mode=lines|words|chars]", "Count stdin units.", 1u, dihos_cmd_text_count},
+    {"text field", "text field field=N [delim=,]", "Select a delimited field from stdin.", 1u, dihos_cmd_text_cut},
+    {"text head", "text head [lines=N]", "Keep the first N lines from stdin.", 1u, dihos_cmd_text_head},
+    {"text match", "text match match=TEXT", "Keep matching lines or table rows.", 1u, dihos_cmd_text_match, "files read /notes.txt | text match needle=idea"},
+    {"text page", "text page [path]", "Open searchable text in this terminal.", 1u, dihos_cmd_text_page},
+    {"text repeat", "text repeat [text] [count=N]", "Print repeated text.", 0u, dihos_cmd_text_yes},
+    {"text save-copy", "text save-copy [-f] [path]", "Write stdin to a file and pass it onward.", 1u, dihos_cmd_text_tee},
+    {"text sort", "text sort", "Sort stdin lines.", 1u, dihos_cmd_text_sort},
+    {"text tail", "text tail [lines=N]", "Keep the last N lines from stdin.", 1u, dihos_cmd_text_tail},
+    {"text unique", "text unique", "Collapse adjacent duplicate stdin lines.", 1u, dihos_cmd_text_uniq},
+    {"vm diagnose", "vm diagnose", "Show VM build, display, storage, input, network and recent input trace.", 0u, dihos_cmd_hv_diag},
+    {"vm trace", "vm trace on|off", "Record bounded input trace in RAM.", 0u, dihos_cmd_hv_trace},
+    {"wifi connect", "wifi connect ssid=NAME password=PASS [username=USER] [bssid=AA:BB:CC:DD:EE:FF] [channel=40|5200] [automate=yes|no]", "Save a WiFi connect request and optionally pin AP BSSID/channel; auth mode is chosen from scan when username is omitted.", 0u, dihos_cmd_wifi_connect},
+    {"wifi current", "wifi current", "Show current WiFi connect target and state.", 0u, dihos_cmd_wifi_current},
+    {"wifi get", "wifi get [url] [max=8192]", "Fetch file:// content or use USB Ethernet for HTTP/HTTPS.", 0u, dihos_cmd_wifi_get},
+    {"wifi rx", "wifi rx [drain=yes|no] [max=4]", "Show WiFi RX queue state and optionally drain captured frames.", 0u, dihos_cmd_wifi_rx},
+    {"wifi scan", "wifi scan [refresh=yes]", "Print WiFi networks, auto-scanning when the cache is empty.", 0u, dihos_cmd_wifi_networks},
+    {"wifi supplicant", "wifi supplicant ready=yes|no", "Set enterprise supplicant readiness hint (does not by itself prove firmware key install).", 0u, dihos_cmd_wifi_supplicant},
 };
 
 static const dihos_shell_command G_fallback_command = {
-    "<shell-script>", "<namespace>:<command> [args...]", "Run /OS/System/Programs/Shell/<namespace>/<command>.sac.", 1u, dihos_cmd_shell_fallback};
+    "<shell-script>", "<group> <action> [args...]", "Run /OS/System/Programs/Shell/<group>/<action>.sac.", 1u, dihos_cmd_shell_fallback};
 
 static int dihos_is_space(char ch)
 {
@@ -688,7 +680,6 @@ static void dihos_update_prompt(void)
     ksb b;
 
     ksb_init(&b, G_shell.prompt, sizeof(G_shell.prompt));
-    ksb_puts(&b, "dihos:");
     ksb_puts(&b, G_shell.cwd[0] ? G_shell.cwd : "/");
     ksb_puts(&b, "> ");
 }
@@ -793,6 +784,100 @@ static void dihos_print_label_value(const char *label, const char *value)
     terminal_print_inline(label);
     terminal_print_inline(value ? value : "");
     terminal_print_inline("\n");
+}
+
+static void dihos_table_row(const dihos_table_column *columns, uint32_t count,
+                            const char *const *values)
+{
+    const dihos_shell_io *io = &G_shell.io;
+    const uint32_t available = io->columns ? io->columns(io->user) : 80u;
+    uint32_t required = 12u;
+    char row[512];
+    ksb builder;
+
+    for (uint32_t i = 0u; i + 1u < count; ++i)
+        required += columns[i].width + 2u;
+    if (available < required && values && !io->present_table)
+    {
+        for (uint32_t i = 0u; i < count; ++i)
+        {
+            terminal_print_inline(columns[i].label);
+            terminal_print_inline(": ");
+            terminal_print_inline(values[i] ? values[i] : "");
+            terminal_print_inline("\n");
+        }
+        terminal_print_inline("\n");
+        return;
+    }
+    if (available < required && !io->present_table)
+        return;
+
+    ksb_init(&builder, row, sizeof(row));
+    for (uint32_t i = 0u; i < count; ++i)
+    {
+        const char *value = values ? values[i] : columns[i].label;
+        if (!value)
+            value = "";
+        const uint32_t len = (uint32_t)strlen(value);
+        const uint32_t gap = columns[i].width > len ? columns[i].width - len : 0u;
+        if (columns[i].right)
+            for (uint32_t j = 0u; j < gap; ++j)
+                ksb_putc(&builder, ' ');
+        ksb_puts(&builder, value);
+        if (i + 1u < count)
+        {
+            if (!columns[i].right)
+                for (uint32_t j = 0u; j < gap; ++j)
+                    ksb_putc(&builder, ' ');
+            ksb_puts(&builder, "  ");
+        }
+    }
+    ksb_putc(&builder, '\n');
+    if (!values)
+    {
+        for (uint32_t i = 0u; i < count; ++i)
+        {
+            uint32_t width = columns[i].width;
+            if (!width)
+                width = (uint32_t)strlen(columns[i].label);
+            for (uint32_t j = 0u; j < width; ++j)
+                ksb_putc(&builder, '-');
+            ksb_puts(&builder, i + 1u < count ? "  " : "\n");
+        }
+    }
+    if (io->present_table && !G_shell.capture_sink)
+        io->present_table(row, columns, count, values, io->user);
+    else if (io->table && !G_shell.capture_sink)
+        io->table(row, !values, io->user);
+    else
+        terminal_print_inline(row);
+}
+
+static int dihos_cmd_process_status(dihos_shell_stage *stage)
+{
+    dihos_user_task_info tasks[DIHOS_USER_TASKS];
+    const uint32_t count = dihos_user_runtime_snapshot(tasks, DIHOS_USER_TASKS);
+    static const char *const states[] = {
+        "empty", "ready", "sleeping", "exited", "faulted", "stopped", "loading"
+    };
+    static const dihos_table_column columns[] = {
+        {"Slot", 4u, 1u}, {"State", 9u, 0u}, {"Slices", 12u, 1u}, {"Preemptions", 11u, 1u}
+    };
+
+    if (count)
+        dihos_table_row(columns, 4u, 0);
+    for (uint32_t i = 0; i < count; ++i)
+    {
+        const dihos_user_task_info *task = &tasks[i];
+        char slot[16], slices[24], preemptions[24];
+        dihos_u64_to_dec(task->handle.slot, slot, sizeof(slot));
+        dihos_u64_to_dec(task->slices, slices, sizeof(slices));
+        dihos_u64_to_dec(task->preemptions, preemptions, sizeof(preemptions));
+        const char *state = task->state < sizeof(states) / sizeof(states[0]) ? states[task->state] : "invalid";
+        const char *row[] = {slot, state, slices, preemptions};
+        dihos_table_row(columns, 4u, row);
+    }
+    return dihos_cmd_proc_status(stage);
 }
 
 static void dihos_print_label_hex32(const char *label, uint32_t value)
@@ -1066,6 +1151,59 @@ static const dihos_shell_command *dihos_find_command(const char *name)
     return 0;
 }
 
+static int dihos_developer_command(const char *name)
+{
+    return dihos_starts_with(name, "gpu ") || dihos_starts_with(name, "test ") ||
+           strcmp(name, "process test") == 0 || strcmp(name, "process selftest") == 0 ||
+           strcmp(name, "process stop") == 0 || strcmp(name, "vm trace") == 0 ||
+           strcmp(name, "system trace") == 0;
+}
+
+static int dihos_single_word_command(const char *name)
+{
+    return strcmp(name, "dite") == 0 || strcmp(name, "sac") == 0 ||
+           strcmp(name, "data") == 0 || strcmp(name, "jobs") == 0;
+}
+
+int dihos_shell_complete(const char *input, char *out, uint32_t cap)
+{
+    const char *match = 0;
+    uint32_t length = input ? (uint32_t)strlen(input) : 0u;
+    uint32_t shared = 0u;
+    uint32_t matches = 0u;
+
+    if (!length || !out || cap < 2u)
+        return 0;
+
+    for (uint32_t i = 0u; i < sizeof(G_commands) / sizeof(G_commands[0]); ++i)
+    {
+        const char *name = G_commands[i].name;
+        if (dihos_developer_command(name) || strncmp(name, input, length) != 0)
+            continue;
+        if (!match)
+        {
+            match = name;
+            shared = (uint32_t)strlen(name);
+        }
+        else
+        {
+            uint32_t j = length;
+            while (j < shared && match[j] == name[j])
+                ++j;
+            shared = j;
+        }
+        ++matches;
+    }
+
+    if (!match || (shared == length && matches > 1u) || shared + 2u > cap)
+        return 0;
+    memcpy(out, match, shared);
+    if (matches == 1u)
+        out[shared++] = ' ';
+    out[shared] = 0;
+    return 1;
+}
+
 static int dihos_resolve_raw_path(const char *input, char *friendly, char *raw)
 {
     return dihos_path_resolve_raw(G_shell.cwd, input,
@@ -1142,6 +1280,20 @@ static int dihos_shell_name_segment_ok(const char *text)
     return 1;
 }
 
+static int dihos_command_name(const char *group, const char *action, char name[128])
+{
+    if (!dihos_shell_name_segment_ok(group) || !dihos_shell_name_segment_ok(action) ||
+        strlen(group) >= 64u || strlen(action) >= 64u)
+        return 0;
+
+    ksb builder;
+    ksb_init(&builder, name, 128u);
+    ksb_puts(&builder, group);
+    ksb_putc(&builder, ' ');
+    ksb_puts(&builder, action);
+    return !builder.overflow;
+}
+
 static int dihos_shell_build_fallback_path(const char *name, char *friendly, uint32_t friendly_cap,
                                            char *raw, uint32_t raw_cap)
 {
@@ -1149,21 +1301,22 @@ static int dihos_shell_build_fallback_path(const char *name, char *friendly, uin
     char cmd[64];
     uint32_t ns_len = 0u;
     uint32_t cmd_len = 0u;
-    const char *colon = 0;
+    const char *separator = 0;
     ksb b;
 
     if (!name || !friendly || friendly_cap == 0u || !raw || raw_cap == 0u)
         return -1;
 
-    colon = strchr(name, ':');
-    if (!colon || colon == name || !colon[1])
+    separator = strchr(name, ' ');
+    if (!separator || separator == name || !separator[1] ||
+        (uint32_t)(separator - name) >= sizeof(ns) || strlen(separator + 1) >= sizeof(cmd))
         return -1;
 
-    for (const char *p = name; p < colon && ns_len + 1u < sizeof(ns); ++p)
+    for (const char *p = name; p < separator; ++p)
         ns[ns_len++] = *p;
     ns[ns_len] = 0;
 
-    for (const char *p = colon + 1u; *p && cmd_len + 1u < sizeof(cmd); ++p)
+    for (const char *p = separator + 1u; *p; ++p)
         cmd[cmd_len++] = *p;
     cmd[cmd_len] = 0;
 
@@ -1267,8 +1420,10 @@ static int dihos_tokenize(char *line, dihos_token *tokens, uint32_t *out_count)
             continue;
         }
 
-        if (!in_quote && (*read == ';' || *read == '|' || *read == '&'))
+        if (!in_quote && (*read == ';' || *read == '|' || *read == '&' || *read == '>'))
         {
+            const char operation = *read;
+            const uint8_t doubled = read[1] == operation;
             if (token_start)
             {
                 *write++ = 0;
@@ -1278,7 +1433,14 @@ static int dihos_tokenize(char *line, dihos_token *tokens, uint32_t *out_count)
             if (count >= DIHOS_SHELL_TOKEN_MAX)
                 return -1;
 
-            if (*read == ';')
+            if (operation == '>')
+            {
+                tokens[count++] = (dihos_token){doubled ? DIHOS_TOK_APPEND : DIHOS_TOK_OUT, 0};
+                read += doubled ? 2u : 1u;
+                continue;
+            }
+
+            if (operation == ';')
             {
                 tokens[count].type = DIHOS_TOK_SEMI;
                 tokens[count].text = 0;
@@ -1287,9 +1449,9 @@ static int dihos_tokenize(char *line, dihos_token *tokens, uint32_t *out_count)
                 continue;
             }
 
-            if (*read == '|')
+            if (operation == '|')
             {
-                if (read[1] == '|')
+                if (doubled)
                 {
                     tokens[count].type = DIHOS_TOK_OR;
                     tokens[count].text = 0;
@@ -1306,15 +1468,38 @@ static int dihos_tokenize(char *line, dihos_token *tokens, uint32_t *out_count)
                 continue;
             }
 
-            if (*read == '&')
+            if (operation == '&')
             {
-                if (read[1] != '&')
+                if (!doubled)
                     return -1;
 
                 tokens[count].type = DIHOS_TOK_AND;
                 tokens[count].text = 0;
                 ++count;
                 read += 2;
+                continue;
+            }
+        }
+
+        if (!token_start && !in_quote && *read == '^' &&
+            (!count || tokens[count - 1u].type == DIHOS_TOK_SEMI ||
+             tokens[count - 1u].type == DIHOS_TOK_AND || tokens[count - 1u].type == DIHOS_TOK_OR))
+        {
+            const char *end = read + 1;
+            if (*end == '^') ++end;
+            else while (*end >= '0' && *end <= '9') ++end;
+            if (!*end || dihos_is_space(*end))
+            {
+                if (count >= DIHOS_SHELL_TOKEN_MAX) return -1;
+                tokens[count++] = (dihos_token){DIHOS_TOK_REPLAY, write};
+                while (read < end) *write++ = *read++;
+                const int more = *end != 0;
+                *write = 0;
+                if (more)
+                {
+                    ++read;
+                    ++write;
+                }
                 continue;
             }
         }
@@ -1356,12 +1541,36 @@ static int dihos_tokenize(char *line, dihos_token *tokens, uint32_t *out_count)
     if (in_quote)
         return -1;
 
-    if (token_start)
-        *write++ = 0;
-
     *write = 0;
     *out_count = count;
     return 0;
+}
+
+int dihos_shell_parse_words(char *line, const char **words, uint32_t cap)
+{
+    dihos_token tokens[DIHOS_SHELL_TOKEN_MAX];
+    uint32_t count = 0u;
+    if (dihos_tokenize(line, tokens, &count) != 0 || count > cap)
+        return -1;
+    for (uint32_t i = 0u; i < count; ++i)
+    {
+        if (tokens[i].type != DIHOS_TOK_WORD)
+            return -1;
+        words[i] = tokens[i].text;
+    }
+    return (int)count;
+}
+
+int dihos_shell_is_echo_line(char *line)
+{
+    dihos_token tokens[DIHOS_SHELL_TOKEN_MAX];
+    uint32_t count = 0u;
+    if (dihos_tokenize(line, tokens, &count) != 0 || count < 2u)
+        return 0;
+    for (uint32_t i = 0u; i < count; ++i)
+        if (tokens[i].type != DIHOS_TOK_WORD)
+            return 0;
+    return strcmp(tokens[0].text, "system") == 0 && strcmp(tokens[1].text, "echo") == 0;
 }
 
 static int dihos_parse_pipeline(const dihos_token *tokens, uint32_t start, uint32_t end,
@@ -1404,11 +1613,18 @@ static int dihos_parse_pipeline(const dihos_token *tokens, uint32_t start, uint3
     return 0;
 }
 
+static dihos_row_set *dihos_rows_allocate(void);
+static void dihos_rows_free(dihos_row_set *rows);
+static int dihos_load_rows(dihos_row_set *rows, const char *path);
+
 static int dihos_execute_stage(dihos_token *tokens, uint32_t start, uint32_t end,
                                const char *stdin_text, uint32_t stdin_len, uint8_t stdin_present,
-                               uint8_t capture_only, char *capture_out, uint32_t capture_cap)
+                               uint8_t capture_only, char *capture_out, uint32_t capture_cap,
+                               dihos_row_set *rows, const dihos_replay_buffer *replayed,
+                               dihos_replay_buffer *replay_out)
 {
     dihos_shell_stage stage;
+    char name[128];
     const dihos_shell_command *command = 0;
     uint32_t i = 0;
     int rc = 0;
@@ -1416,15 +1632,28 @@ static int dihos_execute_stage(dihos_token *tokens, uint32_t start, uint32_t end
     if (start >= end || tokens[start].type != DIHOS_TOK_WORD)
         return -1;
 
+    const uint32_t command_words = dihos_single_word_command(tokens[start].text) ? 1u : 2u;
+    if (command_words == 1u)
+        dihos_copy_trunc(name, sizeof(name), tokens[start].text);
+    else if (start + 1u >= end || tokens[start + 1u].type != DIHOS_TOK_WORD ||
+        !dihos_command_name(tokens[start].text, tokens[start + 1u].text, name))
+    {
+        dihos_error3("expected a command group and action. See system help. Input: ", tokens[start].text, 0);
+        return -1;
+    }
+
     memset(&stage, 0, sizeof(stage));
     stage.session = dihos_current_shell();
-    stage.name = tokens[start].text;
+    stage.rows = rows;
+    stage.replayed = replayed;
+    stage.replay_out = replay_out;
+    stage.name = name;
     stage.stdin_text = stdin_text ? stdin_text : "";
     stage.stdin_len = stdin_present ? stdin_len : 0u;
     stage.capture_only = capture_only ? 1u : 0u;
     stage.has_stdin = stdin_present ? 1u : 0u;
 
-    for (i = start + 1u; i < end; ++i)
+    for (i = start + command_words; i < end; ++i)
     {
         char *word = tokens[i].text;
         char *eq = 0;
@@ -1462,7 +1691,7 @@ static int dihos_execute_stage(dihos_token *tokens, uint32_t start, uint32_t end
             command = &G_fallback_command;
         else
         {
-            dihos_error3("unknown DIHOS command ", stage.name, 0);
+            dihos_error3("unknown DihOS command. Try system help ", tokens[start].text, 0);
             return -1;
         }
     }
@@ -1484,7 +1713,7 @@ static int dihos_execute_stage(dihos_token *tokens, uint32_t start, uint32_t end
             capture.dst[0] = 0;
 
         terminal_capture_begin(0u, dihos_capture_sink, &capture);
-        rc = command->handler(&stage);
+        rc = replayed ? dihos_transform_replay(&stage) : command->handler(&stage);
         terminal_capture_end();
 
         if (capture.truncated)
@@ -1509,7 +1738,7 @@ static int dihos_execute_stage(dihos_token *tokens, uint32_t start, uint32_t end
             terminal_print_inline(stage.name);
             terminal_print_inline(command == &G_fallback_command ? " -> shell script\n" : " -> builtin\n");
         }
-        rc = command->handler(&stage);
+        rc = replayed ? dihos_transform_replay(&stage) : command->handler(&stage);
         if (G_shell_trace && !capture_only)
         {
             terminal_print_inline("trace: status ");
@@ -1524,29 +1753,106 @@ static int dihos_execute_stage(dihos_token *tokens, uint32_t start, uint32_t end
     return rc;
 }
 
+static int dihos_row_stage(const dihos_token *tokens, uint32_t start)
+{
+    return strcmp(tokens[start].text, "rows") == 0;
+}
+
+static int dihos_replay_plain(const dihos_replay_buffer *records, char *output, uint32_t cap,
+                               uint32_t *length, int allow_tables);
+static int dihos_redirect_output(const char *path, int append, const char *text, uint32_t length);
+
 static int dihos_execute_pipeline(dihos_token *tokens, uint32_t *cmd_starts,
-                                  uint32_t *cmd_ends, uint32_t stage_count)
+                                  uint32_t *cmd_ends, uint32_t stage_count, uint32_t selector,
+                                  const char *redirect, int append)
 {
     const char *stdin_text = 0;
     uint32_t stdin_len = 0;
-    uint8_t stdin_present = 0u;
-    uint32_t i = 0;
-    int rc = 0;
-
-    for (i = 0; i < stage_count; ++i)
+    uint8_t stdin_present = selector != 0u;
+    dihos_row_set *rows = 0;
+    dihos_replay_buffer records[2] = {{0}};
+    dihos_replay_buffer *input = 0;
+    const uint32_t record_pages = DIHOS_SHELL_CAPTURE_CAP / 4096u;
+    int structured = !selector && stage_count > 1u && cmd_ends[0] - cmd_starts[0] >= 2u &&
+                     strcmp(tokens[cmd_starts[0]].text, "files") == 0 &&
+                     strcmp(tokens[cmd_starts[0] + 1u].text, "list") == 0 &&
+                     dihos_row_stage(tokens, cmd_starts[1]);
+    int rc = -1;
+    if (selector)
     {
-        uint8_t capture_only = (i + 1u < stage_count) ? 1u : 0u;
+        if (!G_shell.io.replay || !G_shell.terminal_command)
+        {
+            terminal_error("output references need an interactive terminal");
+            goto cleanup;
+        }
+        records[0].data = (char *)pmem_alloc_pages(record_pages);
+        records[0].capacity = DIHOS_SHELL_CAPTURE_CAP;
+        if (!records[0].data) goto no_memory;
+        if (G_shell.io.replay(selector, &records[0], G_shell.io.user))
+        {
+            terminal_error("referenced output is missing or too large");
+            goto cleanup;
+        }
+        input = &records[0];
+    }
+    if (structured)
+    {
+        rows = dihos_rows_allocate();
+        if (!rows) goto no_memory;
+    }
+
+    for (uint32_t i = 0; i < stage_count; ++i)
+    {
+        const uint32_t start = cmd_starts[i];
+        const char *group = tokens[start].text;
+        const char *action = cmd_ends[i] - start >= 2u ? tokens[start + 1u].text : "";
+        if (structured && i && !dihos_row_stage(tokens, start))
+        {
+            terminal_error("use rows names or rows csv before passing a table to a text command");
+            rc = -1;
+            goto cleanup;
+        }
+        const int converts = dihos_row_stage(tokens, start) &&
+                             (!strcmp(action, "names") || !strcmp(action, "csv"));
+        const int selects = dihos_row_stage(tokens, start) && strcmp(action, "select") == 0;
+        const int matches = strcmp(group, "text") == 0 && strcmp(action, "match") == 0;
+        const int pages = strcmp(group, "text") == 0 && strcmp(action, "page") == 0;
+        const int next = i + 1u < stage_count;
+        const int capture_only = next || redirect != 0;
+        dihos_replay_buffer *out = 0;
         char *capture_dst = capture_only ? G_shell.pipe_buffers[i & 1u] : 0;
 
-        if (capture_only && capture_dst)
-            capture_dst[0] = 0;
+        if (input && !converts && !selects && !matches)
+        {
+            char *plain = G_shell.pipe_buffers[(i & 1u) ^ 1u];
+            if (dihos_replay_plain(input, plain, DIHOS_SHELL_CAPTURE_CAP, &stdin_len, pages))
+            {
+                terminal_error("use rows names or rows csv to convert table input to text");
+                rc = -1;
+                goto cleanup;
+            }
+            stdin_text = plain;
+            input = 0;
+        }
 
-        rc = dihos_execute_stage(tokens, cmd_starts[i], cmd_ends[i],
-                                 stdin_text, stdin_len, stdin_present,
-                                 capture_only, capture_dst, DIHOS_SHELL_CAPTURE_CAP);
-        if (rc != 0)
-            return rc;
-
+        if (next && ((input && (matches || selects)) || (structured && selects)))
+        {
+            out = input == &records[0] ? &records[1] : &records[0];
+            if (!out->data)
+            {
+                out->data = (char *)pmem_alloc_pages(record_pages);
+                out->capacity = DIHOS_SHELL_CAPTURE_CAP;
+                if (!out->data) goto no_memory;
+            }
+            out->length = 0;
+        }
+        if (capture_dst) capture_dst[0] = 0;
+        rc = dihos_execute_stage(tokens, start, cmd_ends[i], stdin_text, stdin_len, stdin_present,
+                                 (uint8_t)capture_only, capture_dst, DIHOS_SHELL_CAPTURE_CAP,
+                                 structured ? rows : 0, input, out);
+        if (rc != 0) goto cleanup;
+        input = out;
+        if (converts || selects) structured = 0;
         if (capture_only)
         {
             stdin_text = capture_dst;
@@ -1554,8 +1860,17 @@ static int dihos_execute_pipeline(dihos_token *tokens, uint32_t *cmd_starts,
             stdin_present = 1u;
         }
     }
-
-    return 0;
+    if (redirect)
+        rc = dihos_redirect_output(redirect, append, stdin_text, stdin_len);
+    goto cleanup;
+no_memory:
+    terminal_error("could not allocate pipeline input");
+    rc = -1;
+cleanup:
+    if (rows) dihos_rows_free(rows);
+    for (uint32_t i = 0; i < 2u; ++i)
+        if (records[i].data) pmem_free_pages(records[i].data, record_pages);
+    return rc;
 }
 
 static int dihos_execute_tokens(dihos_token *tokens, uint32_t count)
@@ -1581,8 +1896,30 @@ static int dihos_execute_tokens(dihos_token *tokens, uint32_t count)
             ++range_end;
         }
 
-        if (dihos_parse_pipeline(tokens, index, range_end,
-                                 cmd_starts, cmd_ends, &stage_count) != 0)
+        uint32_t selector = 0u, first = index, last = range_end;
+        const char *redirect = 0;
+        int append = 0;
+        if (first < last && tokens[first].type == DIHOS_TOK_REPLAY)
+        {
+            const char *word = tokens[first++].text + 1;
+            if (*word == '^') selector = DIHOS_REPLAY_ALL;
+            else if (!*word) selector = 1u;
+            else if (dihos_parse_u32(word, &selector) || !selector || selector == DIHOS_REPLAY_ALL)
+            {
+                terminal_error("invalid output reference");
+                return -1;
+            }
+        }
+        if (first + 2u <= last &&
+            (tokens[last - 2u].type == DIHOS_TOK_OUT || tokens[last - 2u].type == DIHOS_TOK_APPEND) &&
+            tokens[last - 1u].type == DIHOS_TOK_WORD)
+        {
+            append = tokens[last - 2u].type == DIHOS_TOK_APPEND;
+            redirect = tokens[last - 1u].text;
+            last -= 2u;
+        }
+        if (first == last || dihos_parse_pipeline(tokens, first, last,
+                                                  cmd_starts, cmd_ends, &stage_count) != 0)
         {
             terminal_error("DIHOS syntax error");
             return -1;
@@ -1594,7 +1931,7 @@ static int dihos_execute_tokens(dihos_token *tokens, uint32_t count)
             should_run = 0;
 
         if (should_run)
-            last_status = dihos_execute_pipeline(tokens, cmd_starts, cmd_ends, stage_count);
+            last_status = dihos_execute_pipeline(tokens, cmd_starts, cmd_ends, stage_count, selector, redirect, append);
 
         if (range_end >= count)
             break;
@@ -1723,52 +2060,136 @@ static int dihos_require_stdin(const dihos_shell_stage *stage, const char *label
     return -1;
 }
 
+static void dihos_help_table(const char *label, const char *const entries[][2], uint32_t count)
+{
+    const dihos_table_column columns[] = {{label, 24u, 0u}, {"Description", 0u, 0u}};
+    dihos_table_row(columns, 2u, 0);
+    for (uint32_t i = 0u; i < count; ++i)
+        dihos_table_row(columns, 2u, entries[i]);
+}
+
+static dihos_shell_session *dihos_shell_enter(dihos_shell_session *session);
+static void dihos_shell_leave(dihos_shell_session *previous);
+
+void dihos_shell_sac_help(dihos_shell_session *session)
+{
+    static const char *const entries[][2] = {
+        {"run <path> [args...]", "Run a SAC script."},
+        {"status", "Show the last exit status."},
+        {"Ctrl+Enter", "Expand the input or run the expanded draft."},
+        {"Enter in a draft", "Insert a new line."},
+        {"Escape", "Return to the prompt and keep the draft."},
+        {":begin / :submit", "Collect lines or run the collected snippet."},
+        {":cancel / Ctrl+C", "Discard collected lines or stop a running script."},
+        {"quit", "Return to the main shell."}
+    };
+    dihos_shell_session *previous = dihos_shell_enter(session);
+    dihos_help_table("Command or key", entries, sizeof(entries) / sizeof(entries[0]));
+    dihos_shell_leave(previous);
+}
+
 static int dihos_cmd_sys_help(dihos_shell_stage *stage)
 {
-    uint32_t i = 0;
-
-    if (stage->positional_count > 0)
+    static const char *const overview[][2] = {
+        {"files", "Browse, inspect, edit, and manage files."},
+        {"text", "Read and process text streams."},
+        {"rows", "Filter, sort, and export tables."},
+        {"network", "Inspect Ethernet and fetch content."},
+        {"wifi", "Scan and connect to wireless networks."},
+        {"hardware", "Inspect devices and firmware."},
+        {"vm", "Inspect the virtual machine."},
+        {"process", "Run and inspect user processes."},
+        {"system", "Use shell, launch, and system tools."},
+        {"dite", "Edit a text file."},
+        {"data", "Work with directory rows in a subshell."},
+        {"jobs", "Manage background copies in a subshell."},
+        {"sac", "Run and edit scripts in a subshell."},
+        {"syntax", "Command notation and operators."},
+        {"developer", "Diagnostics and test fixtures."}
+    };
+    static const char *const syntax[][2] = {
+        {"\"text with spaces\"", "Keep a value together. Backslash escapes the next character."},
+        {"key=value", "Set a named option."},
+        {"|", "Pass a result to the next command."},
+        {";", "Run the next command after the first finishes."},
+        {"&& / ||", "Run the next command on success or failure."},
+        {"^ / ^N", "Use the last result or the Nth most recent result."},
+        {"^^", "Use retained output from this terminal."},
+        {"> / >>", "Write plain output to a new file or append it to a file."}
+    };
+    if (stage->positional_count == 0u)
     {
-        const dihos_shell_command *cmd = dihos_find_command(stage->positional[0]);
-        if (!cmd)
-        {
-            char friendly[DIHOS_SHELL_PATH_CAP];
-            char raw[DIHOS_SHELL_PATH_CAP];
-
-            if (dihos_shell_fallback_available(stage->positional[0], friendly, raw))
-            {
-                dihos_print_label_value("name: ", stage->positional[0]);
-                dihos_print_label_value("usage: ", G_fallback_command.usage);
-                dihos_print_label_value("about: ", G_fallback_command.summary);
-                dihos_print_label_value("script: ", friendly);
-                terminal_print("stdin: yes");
-                return 0;
-            }
-
-            terminal_error("no help for unknown command");
-            return -1;
-        }
-
-        terminal_print_inline("\n");
-
-        dihos_print_label_value("name: ", cmd->name);
-        dihos_print_label_value("usage: ", cmd->usage);
-        dihos_print_label_value("about: ", cmd->summary);
-        terminal_print_inline("stdin: ");
-        terminal_print_inline(cmd->accepts_stdin ? "yes\n" : "no\n");
+        dihos_help_table("Group or mode", overview, sizeof(overview) / sizeof(overview[0]));
         return 0;
     }
+    if (stage->positional_count > 2u)
+        return -1;
 
-    terminal_print("DIHOS commands:");
-    for (i = 0; i < (uint32_t)(sizeof(G_commands) / sizeof(G_commands[0])); ++i)
+    const char *group = stage->positional[0];
+    if (stage->positional_count == 1u && strcmp(group, "syntax") == 0)
     {
-        dihos_print_label_value("  ", G_commands[i].usage);
+        dihos_help_table("Notation", syntax, sizeof(syntax) / sizeof(syntax[0]));
+        return 0;
     }
-    terminal_print("operators: ;  &&  ||  |");
-    terminal_print("flags: -f/--force authorizes unsafe fs writes, -r recursive, -l long, -i ignore-case");
-    terminal_print("paths: / is root, ./ is the current directory, ../ walks upward, 0:/ is raw disk root");
-    terminal_print("fallback: unknown ns:cmd runs /OS/System/Programs/Shell/ns/cmd.sac when present");
-    return 0;
+    if (stage->positional_count == 2u || dihos_single_word_command(group))
+    {
+        char name[128];
+        if (stage->positional_count == 2u)
+        {
+            if (!dihos_command_name(group, stage->positional[1], name))
+                return -1;
+        }
+        else
+            dihos_copy_trunc(name, sizeof(name), group);
+        const dihos_shell_command *command = dihos_find_command(name);
+        if (command)
+        {
+            const char *entries[][2] = {
+                {"Usage", command->usage}, {"Description", command->summary},
+                {"Accepts input", command->accepts_stdin ? "Yes" : "No"}
+            };
+            dihos_help_table("Field", entries, 3u);
+            return 0;
+        }
+
+        char friendly[DIHOS_SHELL_PATH_CAP], raw[DIHOS_SHELL_PATH_CAP];
+        if (dihos_shell_fallback_available(name, friendly, raw))
+        {
+            const char *entries[][2] = {
+                {"Command", name}, {"Script", friendly}, {"Accepts input", "Yes"}
+            };
+            dihos_help_table("Field", entries, 3u);
+            return 0;
+        }
+        terminal_error("no help for that command");
+        return -1;
+    }
+
+    const int developer = strcmp(group, "developer") == 0;
+    const uint32_t length = (uint32_t)strlen(group);
+    const dihos_table_column columns[] = {{"Command", 24u, 0u}, {"Description", 0u, 0u}};
+    int found = 0;
+    for (uint32_t i = 0u; i < sizeof(G_commands) / sizeof(G_commands[0]); ++i)
+    {
+        const dihos_shell_command *command = &G_commands[i];
+        const int dev = dihos_developer_command(command->name);
+        if (developer ? !dev : dev ||
+            strncmp(command->name, group, length) || command->name[length] != ' ')
+            continue;
+        const char *values[] = {command->name, command->summary};
+        if (!found) dihos_table_row(columns, 2u, 0);
+        found = 1;
+        dihos_table_row(columns, 2u, values);
+    }
+    if (developer)
+    {
+        const char *values[] = {"test run", "Run the packaged shell checks."};
+        if (!found) dihos_table_row(columns, 2u, 0);
+        dihos_table_row(columns, 2u, values);
+        found = 1;
+    }
+    if (!found) terminal_error("unknown command group");
+    return found ? 0 : -1;
 }
 
 static int dihos_cmd_sys_clear(dihos_shell_stage *stage)
@@ -1777,7 +2198,7 @@ static int dihos_cmd_sys_clear(dihos_shell_stage *stage)
 
     if (stage->capture_only)
     {
-        terminal_error("sys:clear cannot run inside a pipe");
+        terminal_error("system clear cannot run inside a pipe");
         return -1;
     }
 
@@ -1794,31 +2215,50 @@ static int dihos_cmd_sys_flush(dihos_shell_stage *stage)
     return 0;
 }
 
+static int dihos_echo_color(const char *value, uint32_t *rgb)
+{
+    *rgb = 0x1000000u;
+    if (!value) return 0;
+    if (strlen(value) != 6u) return -1;
+    *rgb = 0u;
+    for (uint32_t i = 0u; i < 6u; ++i)
+    {
+        const char c = dihos_lower_ascii(value[i]);
+        if (c >= '0' && c <= '9') *rgb = (*rgb << 4) | (uint32_t)(c - '0');
+        else if (c >= 'a' && c <= 'f') *rgb = (*rgb << 4) | (uint32_t)(10 + c - 'a');
+        else return -1;
+    }
+    return 0;
+}
+
 static int dihos_cmd_sys_echo(dihos_shell_stage *stage)
 {
     char joined[1024];
-
-    if (stage->positional_count > 0)
+    uint32_t fg, bg;
+    if (dihos_echo_color(dihos_stage_named(stage, "fg"), &fg) != 0 ||
+        dihos_echo_color(dihos_stage_named(stage, "bg"), &bg) != 0)
+    {
+        terminal_error("echo colors need six hexadecimal digits");
+        return -1;
+    }
+    const char *output = stage->has_stdin ? stage->stdin_text : "";
+    if (stage->positional_count)
     {
         if (dihos_join_positionals(stage, 0u, joined, sizeof(joined)) != 0)
         {
             terminal_error("echo text is too long");
             return -1;
         }
-
-        terminal_print(joined);
-        return 0;
+        output = joined;
     }
-
-    if (stage->has_stdin)
-    {
-        terminal_print_inline(stage->stdin_text);
-        if (stage->stdin_len > 0u && stage->stdin_text[stage->stdin_len - 1u] != '\n')
-            terminal_print_inline("\n");
-        return 0;
-    }
-
-    terminal_print("");
+    const uint32_t len = (uint32_t)strlen(output);
+    if (!stage->capture_only && !G_shell.capture_sink && G_shell.io.colored &&
+        (fg < 0x1000000u || bg < 0x1000000u))
+        G_shell.io.colored(output, fg, bg, G_shell.io.user);
+    else if (len && output[len - 1u] == '\n')
+        terminal_print_inline(output);
+    else if (len || !stage->has_stdin)
+        terminal_print(output);
     return 0;
 }
 
@@ -1900,16 +2340,19 @@ static int dihos_cmd_sys_status(dihos_shell_stage *stage)
     const hidi2c_device *tpd = i2c1_hidi2c_touchpad();
     (void)stage;
 
-    dihos_print_label_value("cwd: ", G_shell.cwd);
-    terminal_print_inline("history_count: ");
-    dihos_print_dec_value(G_shell.history_count);
-    terminal_print_inline("\n");
-    terminal_print_inline("acpi_rsdp_present: ");
-    terminal_print_inline((k_bootinfo_ptr && k_bootinfo_ptr->acpi_rsdp) ? "yes\n" : "no\n");
-    terminal_print_inline("keyboard_online: ");
-    terminal_print_inline((kbd && kbd->online) ? "yes\n" : "no\n");
-    terminal_print_inline("touchpad_online: ");
-    terminal_print_inline((tpd && tpd->online) ? "yes\n" : "no\n");
+    char history[16];
+    dihos_u64_to_dec(G_shell.history_count, history, sizeof(history));
+    static const dihos_table_column columns[] = {{"Setting", 18u, 0u}, {"Value", 0u, 0u}};
+    const char *rows[][2] = {
+        {"Directory", G_shell.cwd},
+        {"History entries", history},
+        {"ACPI RSDP", (k_bootinfo_ptr && k_bootinfo_ptr->acpi_rsdp) ? "present" : "absent"},
+        {"I2C keyboard", (kbd && kbd->online) ? "online" : "offline"},
+        {"I2C touchpad", (tpd && tpd->online) ? "online" : "offline"}
+    };
+    dihos_table_row(columns, 2u, 0);
+    for (uint32_t i = 0u; i < sizeof(rows) / sizeof(rows[0]); ++i)
+        dihos_table_row(columns, 2u, rows[i]);
     return 0;
 }
 
@@ -1927,7 +2370,7 @@ static int dihos_cmd_sys_time(dihos_shell_stage *stage)
         value = (uint64_t)dihos_time_fattime();
     else
     {
-        terminal_error("sys:time mode must be ticks, seconds, or fattime");
+        terminal_error("system time mode must be ticks, seconds, or fattime");
         return -1;
     }
 
@@ -1948,16 +2391,20 @@ static int dihos_cmd_sys_time(dihos_shell_stage *stage)
 static int dihos_cmd_sys_which(dihos_shell_stage *stage)
 {
     const dihos_shell_command *cmd = 0;
+    char name[128];
     char friendly[DIHOS_SHELL_PATH_CAP];
     char raw[DIHOS_SHELL_PATH_CAP];
 
-    if (stage->positional_count == 0u)
+    if (stage->positional_count == 1u && dihos_single_word_command(stage->positional[0]))
+        dihos_copy_trunc(name, sizeof(name), stage->positional[0]);
+    else if (stage->positional_count != 2u ||
+        !dihos_command_name(stage->positional[0], stage->positional[1], name))
     {
-        terminal_error("which needs a command name");
+        terminal_error("usage: system resolve <group> <action>");
         return -1;
     }
 
-    cmd = dihos_find_command(stage->positional[0]);
+    cmd = dihos_find_command(name);
     if (cmd)
     {
         dihos_print_label_value("command: ", cmd->name);
@@ -1966,9 +2413,9 @@ static int dihos_cmd_sys_which(dihos_shell_stage *stage)
         return 0;
     }
 
-    if (dihos_shell_fallback_available(stage->positional[0], friendly, raw))
+    if (dihos_shell_fallback_available(name, friendly, raw))
     {
-        dihos_print_label_value("command: ", stage->positional[0]);
+        dihos_print_label_value("command: ", name);
         terminal_print("type: shell script fallback");
         dihos_print_label_value("script: ", friendly);
         dihos_print_label_value("raw: ", raw);
@@ -2042,6 +2489,7 @@ static int dihos_cmd_fps(dihos_shell_stage *stage)
     return 0;
 }
 
+
 static int dihos_cmd_wifi_networks(dihos_shell_stage *stage)
 {
     const char *refresh_text = dihos_stage_named(stage, "refresh");
@@ -2097,20 +2545,16 @@ static int dihos_cmd_wifi_networks(dihos_shell_stage *stage)
         return 0;
     }
 
+    static const dihos_table_column columns[] = {{"#", 4u, 1u}, {"Auth", 16u, 0u}, {"Network", 0u, 0u}};
+    dihos_table_row(columns, 3u, 0);
     for (uint32_t i = 0u; i < count; ++i)
     {
         const char *name = kwifi_network_name(i);
-
-        terminal_print_inline("  #");
-        dihos_print_dec_value(i + 1u);
-        terminal_print_inline(": ");
-        if (kwifi_network_hidden(i) || !name || name[0] == 0)
-            terminal_print_inline("<hidden>");
-        else
-            terminal_print_inline(name);
-        terminal_print_inline("  auth=");
-        terminal_print_inline(kwifi_network_auth_mode(i));
-        terminal_print_inline("\n");
+        char index[16];
+        dihos_u64_to_dec(i + 1u, index, sizeof(index));
+        const char *values[] = {index, kwifi_network_auth_mode(i),
+                                kwifi_network_hidden(i) || !name || !*name ? "<hidden>" : name};
+        dihos_table_row(columns, 3u, values);
     }
 
     return 0;
@@ -2134,13 +2578,13 @@ static int dihos_cmd_wifi_connect(dihos_shell_stage *stage)
 
     if (!ssid || !ssid[0])
     {
-        terminal_error("wifi:connect needs ssid=NAME");
+        terminal_error("wifi connect needs ssid=NAME");
         return -1;
     }
 
     if (!password || !password[0])
     {
-        terminal_error("wifi:connect needs password=PASS");
+        terminal_error("wifi connect needs password=PASS");
         return -1;
     }
 
@@ -2157,8 +2601,6 @@ static int dihos_cmd_wifi_connect(dihos_shell_stage *stage)
 
         if (kwifi_current_connected())
             terminal_success("wifi link reports connected");
-        else if (username && username[0])
-            terminal_warn("enterprise EAPOL engine started; PEAP/TLS/MSCHAPv2 still required");
         else
             terminal_warn(kwifi_current_status());
     }
@@ -2213,18 +2655,18 @@ static int dihos_cmd_wifi_supplicant(dihos_shell_stage *stage)
 
     if (!ready_text || !ready_text[0])
     {
-        terminal_error("wifi:supplicant needs ready=yes|no");
+        terminal_error("wifi supplicant needs ready=yes|no");
         return -1;
     }
 
     ready = dihos_is_yes(ready_text) ? 1u : 0u;
     if (!kwifi_set_supplicant_ready(ready))
     {
-        terminal_error("wifi:supplicant update rejected (enterprise connect not active)");
+        terminal_error("wifi supplicant update rejected (enterprise connect not active)");
         return -1;
     }
 
-    terminal_success(ready ? "enterprise supplicant readiness hint set to ready" : "enterprise supplicant readiness hint set to not-ready");
+    terminal_print(kwifi_current_status());
     return 0;
 }
 
@@ -2239,7 +2681,7 @@ static int dihos_cmd_wifi_get(dihos_shell_stage *stage)
 
     if (!url || !url[0])
     {
-        terminal_error("wifi:get needs a URL");
+        terminal_error("wifi get needs a URL");
         return -1;
     }
 
@@ -2247,7 +2689,7 @@ static int dihos_cmd_wifi_get(dihos_shell_stage *stage)
     {
         if (dihos_parse_u32(max_text, &max_bytes) != 0)
         {
-            terminal_error("wifi:get max must be an integer");
+            terminal_error("wifi get max must be an integer");
             return -1;
         }
 
@@ -2261,10 +2703,10 @@ static int dihos_cmd_wifi_get(dihos_shell_stage *stage)
     {
         if (dihos_starts_with(url, "http://") || dihos_starts_with(url, "https://"))
         {
-            terminal_warn("wifi:get: WiFi not connected; trying USB Ethernet");
+            terminal_warn("wifi get: WiFi not connected; trying USB Ethernet");
             return knet_usb_get_url(url, max_bytes);
         }
-        terminal_error("wifi:get requires an active WiFi connection");
+        terminal_error("wifi get requires an active WiFi connection");
         return -1;
     }
 
@@ -2282,7 +2724,7 @@ static int dihos_cmd_wifi_get(dihos_shell_stage *stage)
 
         if (!path || !path[0])
         {
-            terminal_error("wifi:get file:// URL is missing a path");
+            terminal_error("wifi get file:// URL is missing a path");
             return -1;
         }
 
@@ -2292,7 +2734,7 @@ static int dihos_cmd_wifi_get(dihos_shell_stage *stage)
         {
             if (dihos_resolve_raw_path(path, friendly, raw) != 0)
             {
-                terminal_error("wifi:get file:// path is invalid");
+                terminal_error("wifi get file:// path is invalid");
                 return -1;
             }
             open_path = raw;
@@ -2300,7 +2742,7 @@ static int dihos_cmd_wifi_get(dihos_shell_stage *stage)
 
         if (kfile_open(&file, open_path, KFILE_READ) != 0)
         {
-            terminal_error("wifi:get cannot open file URL target");
+            terminal_error("wifi get cannot open file URL target");
             return -1;
         }
 
@@ -2330,18 +2772,18 @@ static int dihos_cmd_wifi_get(dihos_shell_stage *stage)
             terminal_print_inline("\n");
 
         if (total >= max_bytes)
-            terminal_warn("wifi:get output truncated by max= limit");
+            terminal_warn("wifi get output truncated by max= limit");
 
         return 0;
     }
 
     if (dihos_starts_with(url, "http://") || dihos_starts_with(url, "https://"))
     {
-        terminal_warn("wifi:get: using USB Ethernet HTTP transport");
+        terminal_warn("wifi get: using USB Ethernet HTTP transport");
         return knet_usb_get_url(url, max_bytes);
     }
 
-    terminal_error("wifi:get supports file://, http://, or https:// URLs");
+    terminal_error("wifi get supports file://, http://, or https:// URLs");
     return -1;
 }
 
@@ -2419,7 +2861,7 @@ static int dihos_cmd_net_dhcp(dihos_shell_stage *stage)
     {
         if (dihos_parse_u32(rounds_text, &rounds) != 0)
         {
-            terminal_error("net:dhcp rounds must be an integer");
+            terminal_error("network dhcp rounds must be an integer");
             return -1;
         }
     }
@@ -2436,20 +2878,20 @@ static int dihos_cmd_net_get(dihos_shell_stage *stage)
         url = stage->positional[0];
     if (!url || !url[0])
     {
-        terminal_error("net:get needs a URL");
+        terminal_error("network get needs a URL");
         return -1;
     }
     if (max_text && max_text[0])
     {
         if (dihos_parse_u32(max_text, &max_bytes) != 0)
         {
-            terminal_error("net:get max must be an integer");
+            terminal_error("network get max must be an integer");
             return -1;
         }
     }
     if (dihos_starts_with(url, "http://") || dihos_starts_with(url, "https://"))
         return knet_usb_get_url(url, max_bytes);
-    terminal_error("net:get supports http:// or https:// URLs");
+    terminal_error("network get supports http:// or https:// URLs");
     return -1;
 }
 
@@ -2468,7 +2910,7 @@ static int dihos_cmd_wifi_rx(dihos_shell_stage *stage)
     {
         if (dihos_parse_u32(max_text, &max_frames) != 0)
         {
-            terminal_error("wifi:rx max must be an integer");
+            terminal_error("wifi rx max must be an integer");
             return -1;
         }
         if (max_frames == 0u)
@@ -2592,61 +3034,48 @@ static int dihos_cmd_wifi_rx(dihos_shell_stage *stage)
     return 0;
 }
 
-static void dihos_stage_shift_positionals(dihos_shell_stage *dst, const dihos_shell_stage *src, uint32_t shift)
+static int dihos_foreground(dihos_shell_stage *stage, const char *raw, const char *friendly,
+                            const char *arg_raw, const char *arg_friendly)
 {
-    if (!dst || !src)
-        return;
-
-    *dst = *src;
-    dst->positional_count = 0u;
-    for (uint32_t i = shift; i < src->positional_count && dst->positional_count < DIHOS_SHELL_ARG_MAX; ++i)
-        dst->positional[dst->positional_count++] = src->positional[i];
-}
-
-static int dihos_cmd_wifi_group(dihos_shell_stage *stage)
-{
-    dihos_shell_stage sub;
-    const char *mode = stage->positional_count > 0u ? stage->positional[0] : "scan";
-
-    dihos_stage_shift_positionals(&sub, stage, 1u);
-
-    if (strcmp(mode, "scan") == 0 || strcmp(mode, "networks") == 0 || strcmp(mode, "list") == 0)
+    if (!stage->session->interactive || stage->capture_only || stage->has_stdin ||
+        !stage->session->io.foreground)
     {
-        if (strcmp(mode, "scan") == 0)
-            (void)dihos_stage_add_named(&sub, "refresh", "yes");
-        return dihos_cmd_wifi_networks(&sub);
+        terminal_error("this command needs a standalone interactive terminal");
+        return -1;
     }
-    if (strcmp(mode, "current") == 0 || strcmp(mode, "status") == 0)
-        return dihos_cmd_wifi_current(&sub);
-    if (strcmp(mode, "connect") == 0)
-        return dihos_cmd_wifi_connect(&sub);
-    if (strcmp(mode, "supplicant") == 0)
-        return dihos_cmd_wifi_supplicant(&sub);
-    if (strcmp(mode, "get") == 0)
-        return dihos_cmd_wifi_get(&sub);
-    if (strcmp(mode, "rx") == 0)
-        return dihos_cmd_wifi_rx(&sub);
-
-    terminal_error("wifi needs scan, current, connect, supplicant, get, or rx");
+    if (stage->session->io.foreground(raw, friendly, arg_raw, arg_friendly,
+                                      stage->session->io.user) == 0)
+        return 0;
+    terminal_error("unable to start the terminal app");
     return -1;
 }
 
-static int dihos_cmd_net_group(dihos_shell_stage *stage)
+static int dihos_cmd_terminal_app(dihos_shell_stage *stage)
 {
-    dihos_shell_stage sub;
-    const char *mode = stage->positional_count > 0u ? stage->positional[0] : "status";
-
-    dihos_stage_shift_positionals(&sub, stage, 1u);
-
-    if (strcmp(mode, "status") == 0 || strcmp(mode, "current") == 0)
-        return dihos_cmd_net_status(&sub);
-    if (strcmp(mode, "dhcp") == 0 || strcmp(mode, "up") == 0 || strcmp(mode, "online") == 0)
-        return dihos_cmd_net_dhcp(&sub);
-    if (strcmp(mode, "get") == 0 || strcmp(mode, "url") == 0)
-        return dihos_cmd_net_get(&sub);
-
-    terminal_error("net needs status, dhcp, or get");
-    return -1;
+    const char *program = 0;
+    const char *arg = stage->positional_count ? stage->positional[0] : 0;
+    char raw[DIHOS_SHELL_PATH_CAP], friendly[DIHOS_SHELL_PATH_CAP];
+    if (strcmp(stage->name, "sac") == 0)
+        return stage->positional_count ? -1 : dihos_foreground(stage, 0, 0, 0, 0);
+    if (strcmp(stage->name, "system monitor") == 0)
+    {
+        if (arg) return -1;
+        program = "0:/OS/System/Programs/terminal_monitor.sacx";
+    }
+    else if (strcmp(stage->name, "files browse") == 0)
+    {
+        program = "0:/OS/System/Programs/terminal_browser.sacx";
+        if (!arg) arg = stage->session->cwd;
+    }
+    else
+    {
+        program = "0:/OS/System/Programs/dite.sacx";
+        if (!arg) arg = stage->session->cwd;
+    }
+    if (stage->positional_count > 1u ||
+        (arg && dihos_resolve_raw_path(arg, friendly, raw) != 0))
+        return -1;
+    return dihos_foreground(stage, program, program + 2, arg ? raw : 0, arg ? friendly : 0);
 }
 
 static int dihos_cmd_sys_run(dihos_shell_stage *stage)
@@ -2664,14 +3093,14 @@ static int dihos_cmd_sys_run(dihos_shell_stage *stage)
     uint8_t hide_window = 0u;
     char stdin_line[DIHOS_SCRIPT_VAR_VALUE_CAP];
     const char *window_mode = 0;
-    dihos_script_runner runner;
+    dihos_script_runner *runner = 0;
     int rc = 0;
 
     G_shell.run_status_text[0] = 0;
 
     if (stage->positional_count == 0u)
     {
-        terminal_error("sys:run needs a script/app path");
+        terminal_error("system run needs a script/app path");
         return -1;
     }
 
@@ -2683,6 +3112,18 @@ static int dihos_cmd_sys_run(dihos_shell_stage *stage)
 
     if (dihos_has_sacx_extension(friendly))
     {
+        const char *terminal = dihos_stage_named(stage, "terminal");
+        if (terminal)
+        {
+            char arg_raw[DIHOS_SHELL_PATH_CAP], arg_friendly[DIHOS_SHELL_PATH_CAP];
+            const char *arg = stage->positional_count > 1u ? stage->positional[1] : 0;
+            if (strcmp(terminal, "here") != 0 || stage->positional_count > 2u ||
+                dihos_stage_named(stage, "window") || dihos_stage_named(stage, "hidden") ||
+                dihos_stage_named(stage, "no_window") ||
+                (arg && dihos_resolve_raw_path(arg, arg_friendly, arg_raw) != 0))
+                return -1;
+            return dihos_foreground(stage, raw, friendly, arg ? arg_raw : 0, arg ? arg_friendly : 0);
+        }
         window_mode = dihos_stage_named(stage, "window");
         if (window_mode && dihos_is_no(window_mode))
             hide_window = 1u;
@@ -2693,7 +3134,7 @@ static int dihos_cmd_sys_run(dihos_shell_stage *stage)
             launch_flags |= TERMINAL_OPEN_FLAG_NO_WINDOW;
 
         if (stage->positional_count > 1u)
-            terminal_warn("sys:run .sacx currently ignores extra args/stdin");
+            terminal_warn("system run .sacx currently ignores extra args/stdin");
 
         if (terminal_open_program_ex(raw, friendly, launch_flags) != 0)
         {
@@ -2710,13 +3151,13 @@ static int dihos_cmd_sys_run(dihos_shell_stage *stage)
 
     if (!dihos_has_sac_extension(friendly))
     {
-        terminal_error("sys:run supports .sac and .sacx files");
+        terminal_error("system run supports .sac and .sacx files");
         return -1;
     }
 
     if (stage->positional_count > 1u + DIHOS_SCRIPT_MAX_ARGS)
     {
-        terminal_error("sys:run supports up to 16 script args");
+        terminal_error("system run supports up to 16 script args");
         return -1;
     }
 
@@ -2775,18 +3216,33 @@ static int dihos_cmd_sys_run(dihos_shell_stage *stage)
         stdin_len = 0u;
     }
 
-    if (dihos_script_load_file_with_args(&runner, &G_shell, raw, friendly, stdin_text, script_args, arg_count) != 0)
+    const uint64_t runner_pages = (sizeof(*runner) + 4095u) / 4096u;
+    runner = (dihos_script_runner *)pmem_alloc_pages(runner_pages);
+    if (!runner)
+    {
+        terminal_error("system run could not allocate script state");
         return -1;
+    }
+
+    if (dihos_script_load_file_with_args(runner, &G_shell, raw, friendly, stdin_text, script_args, arg_count) != 0)
+    {
+        rc = -1;
+        goto release_runner;
+    }
 
     for (;;)
     {
-        rc = dihos_script_step(&runner, DIHOS_SCRIPT_STEP_BUDGET);
+        const uint8_t interactive = G_shell.interactive, terminal_command = G_shell.terminal_command;
+        G_shell.interactive = G_shell.terminal_command = 0u;
+        rc = dihos_script_step(runner, DIHOS_SCRIPT_STEP_BUDGET);
+        G_shell.interactive = interactive;
+        G_shell.terminal_command = terminal_command;
         if (rc < 0)
-            return -1;
+            goto release_runner;
         if (rc > 0)
             break;
 
-        if (dihos_script_waiting_input(&runner))
+        if (dihos_script_waiting_input(runner))
         {
             if (have_stdin)
             {
@@ -2817,25 +3273,31 @@ static int dihos_cmd_sys_run(dihos_shell_stage *stage)
 
                 if (have_line)
                 {
-                    if (dihos_script_submit_input(&runner, stdin_line) != 0)
+                    if (dihos_script_submit_input(runner, stdin_line) != 0)
                     {
                         terminal_error("failed to feed script input");
-                        return -1;
+                        rc = -1;
+                        goto release_runner;
                     }
                     continue;
                 }
 
-                terminal_error("sys:run stdin exhausted while script requested input");
-                return -1;
+                terminal_error("system run stdin exhausted while script requested input");
+                rc = -1;
+                goto release_runner;
             }
 
-            terminal_error("sys:run requires piped stdin for input");
-            return -1;
+            terminal_error("system run requires piped stdin for input");
+            rc = -1;
+            goto release_runner;
         }
     }
 
-    dihos_copy_trunc(G_shell.run_status_text, sizeof(G_shell.run_status_text), dihos_script_exit_text(&runner));
-    return dihos_script_exit_status(&runner);
+    dihos_copy_trunc(G_shell.run_status_text, sizeof(G_shell.run_status_text), dihos_script_exit_text(runner));
+    rc = dihos_script_exit_status(runner);
+release_runner:
+    pmem_free_pages(runner, runner_pages);
+    return rc;
 }
 
 static int dihos_cmd_shell_fallback(dihos_shell_stage *stage)
@@ -2864,7 +3326,7 @@ static int dihos_cmd_shell_fallback(dihos_shell_stage *stage)
 
     memset(&run_stage, 0, sizeof(run_stage));
     run_stage.session = stage->session;
-    run_stage.name = "sys:run";
+    run_stage.name = "system run";
     run_stage.stdin_text = stage->stdin_text;
     run_stage.stdin_len = stage->stdin_len;
     run_stage.capture_only = stage->capture_only;
@@ -3011,11 +3473,24 @@ static int dihos_cmd_fs_cd(dihos_shell_stage *stage)
 
 static int dihos_cmd_fs_list(dihos_shell_stage *stage)
 {
+    if (stage->rows)
+    {
+        if (stage->positional_count > 1u || stage->named_count)
+        {
+            terminal_error("use files list [path] when piping directory rows");
+            return -1;
+        }
+        return dihos_load_rows(stage->rows, stage->positional_count ? stage->positional[0] : G_shell.cwd);
+    }
+
     char friendly[DIHOS_SHELL_PATH_CAP];
     char raw[DIHOS_SHELL_PATH_CAP];
     KDir dir;
     kdirent ent;
     const char *view = dihos_stage_named(stage, "view");
+    const int table = !stage->capture_only && !G_shell.capture_sink &&
+                      (!view || strcmp(view, "long") == 0);
+    static const dihos_table_column columns[] = {{"Type", 6u, 0u}, {"Bytes", 10u, 1u}, {"Name", 0u, 0u}};
 
     if (dihos_resolve_path_or_cwd(stage->positional_count > 0 ? stage->positional[0] : G_shell.cwd,
                                   friendly, raw) != 0)
@@ -3027,8 +3502,18 @@ static int dihos_cmd_fs_list(dihos_shell_stage *stage)
         return -1;
     }
 
+    if (table)
+        dihos_table_row(columns, 3u, 0);
     while (kdir_next(&dir, &ent) > 0)
     {
+        if (table)
+        {
+            char size[24];
+            dihos_u64_to_dec(ent.size, size, sizeof(size));
+            const char *values[] = {ent.is_dir ? "Dir" : "File", ent.is_dir ? "-" : size, ent.name};
+            dihos_table_row(columns, 3u, values);
+            continue;
+        }
         if (view && strcmp(view, "long") == 0)
         {
             terminal_print_inline(ent.is_dir ? "[dir] " : "[file] ");
@@ -3059,7 +3544,7 @@ static int dihos_cmd_fs_read(dihos_shell_stage *stage)
 
     if (stage->positional_count == 0)
     {
-        terminal_error("fs:read needs a path");
+        terminal_error("files read needs a path");
         return -1;
     }
 
@@ -3135,11 +3620,11 @@ static int dihos_cmd_fs_make(dihos_shell_stage *stage)
 
     if (stage->positional_count == 0)
     {
-        terminal_error("fs:make needs a path");
+        terminal_error("files make-folder needs a path");
         return -1;
     }
 
-    if (dihos_require_unsafe(stage, "fs:make") != 0)
+    if (dihos_require_unsafe(stage, "files make-folder") != 0)
         return -1;
 
     if (dihos_resolve_raw_path(stage->positional[0], friendly, raw) != 0)
@@ -3180,11 +3665,11 @@ static int dihos_cmd_fs_write(dihos_shell_stage *stage)
 
     if (stage->positional_count == 0)
     {
-        terminal_error("fs:write needs a path");
+        terminal_error("files write needs a path");
         return -1;
     }
 
-    if (dihos_require_unsafe(stage, "fs:write") != 0)
+    if (dihos_require_unsafe(stage, "files write") != 0)
         return -1;
 
     if (stage->has_stdin)
@@ -3380,11 +3865,11 @@ static int dihos_cmd_fs_copy(dihos_shell_stage *stage)
 
     if (stage->positional_count < 2u)
     {
-        terminal_error("fs:copy needs src and dst");
+        terminal_error("files copy needs src and dst");
         return -1;
     }
 
-    if (dihos_require_unsafe(stage, "fs:copy") != 0)
+    if (dihos_require_unsafe(stage, "files copy") != 0)
         return -1;
 
     if (dihos_resolve_raw_path(stage->positional[0], src_friendly, src_raw) != 0 ||
@@ -3446,11 +3931,11 @@ static int dihos_cmd_fs_move(dihos_shell_stage *stage)
 
     if (stage->positional_count < 2u)
     {
-        terminal_error("fs:move needs src and dst");
+        terminal_error("files move needs src and dst");
         return -1;
     }
 
-    if (dihos_require_unsafe(stage, "fs:move") != 0)
+    if (dihos_require_unsafe(stage, "files move") != 0)
         return -1;
 
     if (dihos_resolve_raw_path(stage->positional[0], src_friendly, src_raw) != 0 ||
@@ -3515,11 +4000,11 @@ static int dihos_cmd_fs_remove(dihos_shell_stage *stage)
 
     if (stage->positional_count == 0u)
     {
-        terminal_error("fs:remove needs a path");
+        terminal_error("files remove needs a path");
         return -1;
     }
 
-    if (dihos_require_unsafe(stage, "fs:remove") != 0)
+    if (dihos_require_unsafe(stage, "files remove") != 0)
         return -1;
 
     if (dihos_resolve_raw_path(stage->positional[0], friendly, raw) != 0)
@@ -3689,7 +4174,7 @@ static int dihos_cmd_hw_acpi(dihos_shell_stage *stage)
 
     if (stage->positional_count == 0u)
     {
-        terminal_error("hw:acpi needs dump, hid, or i2c");
+        terminal_error("hardware acpi needs dump, hid, or i2c");
         return -1;
     }
 
@@ -3715,7 +4200,7 @@ static int dihos_cmd_hw_acpi(dihos_shell_stage *stage)
         return 0;
     }
 
-    terminal_error("unknown hw:acpi mode");
+    terminal_error("unknown hardware acpi mode");
     return -1;
 }
 
@@ -3727,7 +4212,7 @@ static int dihos_cmd_hw_touchpad(dihos_shell_stage *stage)
 
     if (stage->positional_count == 0u)
     {
-        terminal_error("hw:touchpad needs status, wake, ps0, or dsm");
+        terminal_error("hardware touchpad needs status, wake, ps0, or dsm");
         return -1;
     }
 
@@ -3767,7 +4252,7 @@ static int dihos_cmd_hw_touchpad(dihos_shell_stage *stage)
         return -1;
     }
 
-    if (dihos_require_unsafe(stage, "hw:touchpad") != 0)
+    if (dihos_require_unsafe(stage, "hardware touchpad") != 0)
         return -1;
 
     if (strcmp(stage->positional[0], "wake") == 0)
@@ -3777,7 +4262,7 @@ static int dihos_cmd_hw_touchpad(dihos_shell_stage *stage)
     if (strcmp(stage->positional[0], "dsm") == 0)
         return touchpad_run_dsm(rsdp);
 
-    terminal_error("unknown hw:touchpad mode");
+    terminal_error("unknown hardware touchpad mode");
     return -1;
 }
 
@@ -3788,13 +4273,13 @@ static int dihos_cmd_hw_gpio(dihos_shell_stage *stage)
 
     if (stage->positional_count == 0u)
     {
-        terminal_error("hw:gpio needs read, mode, or write");
+        terminal_error("hardware gpio needs read, mode, or write");
         return -1;
     }
 
     if (!pin_text || dihos_parse_u32(pin_text, &pin) != 0)
     {
-        terminal_error("hw:gpio needs pin=VALUE");
+        terminal_error("hardware gpio needs pin=VALUE");
         return -1;
     }
 
@@ -3812,7 +4297,7 @@ static int dihos_cmd_hw_gpio(dihos_shell_stage *stage)
         return 0;
     }
 
-    if (dihos_require_unsafe(stage, "hw:gpio") != 0)
+    if (dihos_require_unsafe(stage, "hardware gpio") != 0)
         return -1;
 
     if (strcmp(stage->positional[0], "mode") == 0)
@@ -3822,7 +4307,7 @@ static int dihos_cmd_hw_gpio(dihos_shell_stage *stage)
 
         if (!dir)
         {
-            terminal_error("hw:gpio mode needs dir=in or dir=out");
+            terminal_error("hardware gpio mode needs dir=in or dir=out");
             return -1;
         }
 
@@ -3850,7 +4335,7 @@ static int dihos_cmd_hw_gpio(dihos_shell_stage *stage)
 
         if (!value_text)
         {
-            terminal_error("hw:gpio write needs value=0 or value=1");
+            terminal_error("hardware gpio write needs value=0 or value=1");
             return -1;
         }
 
@@ -3874,30 +4359,7 @@ static int dihos_cmd_hw_gpio(dihos_shell_stage *stage)
         return 0;
     }
 
-    terminal_error("unknown hw:gpio mode");
-    return -1;
-}
-
-static int dihos_cmd_hw_group(dihos_shell_stage *stage)
-{
-    dihos_shell_stage sub;
-    const char *mode = stage->positional_count > 0u ? stage->positional[0] : "";
-
-    if (!mode[0])
-    {
-        terminal_error("hw needs acpi, touchpad, or gpio");
-        return -1;
-    }
-
-    dihos_stage_shift_positionals(&sub, stage, 1u);
-    if (strcmp(mode, "acpi") == 0)
-        return dihos_cmd_hw_acpi(&sub);
-    if (strcmp(mode, "touchpad") == 0)
-        return dihos_cmd_hw_touchpad(&sub);
-    if (strcmp(mode, "gpio") == 0)
-        return dihos_cmd_hw_gpio(&sub);
-
-    terminal_error("hw needs acpi, touchpad, or gpio");
+    terminal_error("unknown hardware gpio mode");
     return -1;
 }
 
@@ -3963,7 +4425,7 @@ static int dihos_cmd_text_head(dihos_shell_stage *stage)
     uint32_t i = 0u;
     uint32_t printed = 0u;
 
-    if (dihos_require_stdin(stage, "text:head needs piped stdin") != 0)
+    if (dihos_require_stdin(stage, "text head needs piped stdin") != 0)
         return -1;
 
     if (dihos_text_resolve_lines(stage, &lines) != 0)
@@ -3998,7 +4460,7 @@ static int dihos_cmd_text_tail(dihos_shell_stage *stage)
     uint32_t i = 0u;
     uint32_t begin = 0u;
 
-    if (dihos_require_stdin(stage, "text:tail needs piped stdin") != 0)
+    if (dihos_require_stdin(stage, "text tail needs piped stdin") != 0)
         return -1;
 
     if (dihos_text_resolve_lines(stage, &lines) != 0)
@@ -4048,6 +4510,7 @@ static int dihos_cmd_text_tail(dihos_shell_stage *stage)
 static int dihos_cmd_text_match(dihos_shell_stage *stage)
 {
     const char *needle = dihos_stage_named(stage, "needle");
+    if (!needle) needle = dihos_stage_named(stage, "match");
     uint32_t start = 0u;
     uint32_t i = 0u;
     uint32_t line_no = 1u;
@@ -4055,7 +4518,7 @@ static int dihos_cmd_text_match(dihos_shell_stage *stage)
     uint8_t invert = dihos_is_yes(dihos_stage_named(stage, "invert"));
     uint8_t number = dihos_is_yes(dihos_stage_named(stage, "number"));
 
-    if (dihos_require_stdin(stage, "text:match needs piped stdin") != 0)
+    if (dihos_require_stdin(stage, "text match needs piped stdin") != 0)
         return -1;
 
     if (!needle && stage->positional_count > 0u)
@@ -4063,11 +4526,11 @@ static int dihos_cmd_text_match(dihos_shell_stage *stage)
 
     if (!needle || !needle[0])
     {
-        terminal_error("text:match needs needle=TEXT");
+        terminal_error("text match needs match=TEXT");
         return -1;
     }
 
-    for (i = 0u; i <= stage->stdin_len; ++i)
+    for (i = 0u; i <= stage->stdin_len && start < stage->stdin_len; ++i)
     {
         if (i != stage->stdin_len && stage->stdin_text[i] != '\n')
             continue;
@@ -4110,7 +4573,7 @@ static int dihos_cmd_text_count(dihos_shell_stage *stage)
     uint32_t i = 0u;
     uint8_t in_word = 0u;
 
-    if (dihos_require_stdin(stage, "text:count needs piped stdin") != 0)
+    if (dihos_require_stdin(stage, "text count needs piped stdin") != 0)
         return -1;
 
     if (!mode || strcmp(mode, "lines") == 0)
@@ -4181,49 +4644,6 @@ static void dihos_count_text_units(const char *text, uint32_t len, uint64_t *lin
         (*lines)++;
 }
 
-static int dihos_cmd_text_wc(dihos_shell_stage *stage)
-{
-    const char *mode = dihos_stage_named(stage, "mode");
-    uint64_t lines = 0u;
-    uint64_t words = 0u;
-    uint64_t chars = 0u;
-
-    if (dihos_require_stdin(stage, "wc needs piped stdin") != 0)
-        return -1;
-
-    dihos_count_text_units(stage->stdin_text, stage->stdin_len, &lines, &words, &chars);
-
-    if (!mode && dihos_is_yes(dihos_stage_named(stage, "long")))
-        mode = "lines";
-    if (!mode && dihos_stage_named(stage, "lines"))
-        mode = "lines";
-
-    if (!mode)
-    {
-        dihos_print_dec_value(lines);
-        terminal_print_inline(" ");
-        dihos_print_dec_value(words);
-        terminal_print_inline(" ");
-        dihos_print_dec_value(chars);
-        terminal_print_inline("\n");
-        return 0;
-    }
-
-    if (strcmp(mode, "lines") == 0)
-        dihos_print_dec_value(lines);
-    else if (strcmp(mode, "words") == 0)
-        dihos_print_dec_value(words);
-    else if (strcmp(mode, "chars") == 0)
-        dihos_print_dec_value(chars);
-    else
-    {
-        terminal_error("wc mode must be lines, words, or chars");
-        return -1;
-    }
-    terminal_print_inline("\n");
-    return 0;
-}
-
 static int dihos_line_compare(const char *a, const char *b)
 {
     return strcmp(a ? a : "", b ? b : "");
@@ -4238,7 +4658,7 @@ static int dihos_cmd_text_sort(dihos_shell_stage *stage)
     if (dihos_require_stdin(stage, "sort needs piped stdin") != 0)
         return -1;
 
-    for (uint32_t i = 0u; i <= stage->stdin_len && line_count < 96u; ++i)
+    for (uint32_t i = 0u; i <= stage->stdin_len && start < stage->stdin_len && line_count < 96u; ++i)
     {
         if (i != stage->stdin_len && stage->stdin_text[i] != '\n')
             continue;
@@ -4285,7 +4705,7 @@ static int dihos_cmd_text_uniq(dihos_shell_stage *stage)
         return -1;
 
     prev[0] = 0;
-    for (uint32_t i = 0u; i <= stage->stdin_len; ++i)
+    for (uint32_t i = 0u; i <= stage->stdin_len && start < stage->stdin_len; ++i)
     {
         if (i != stage->stdin_len && stage->stdin_text[i] != '\n')
             continue;
@@ -4411,7 +4831,7 @@ static int dihos_cmd_text_cut(dihos_shell_stage *stage)
     if (delim_text && delim_text[0])
         delim = delim_text[0];
 
-    for (uint32_t i = 0u; i <= stage->stdin_len; ++i)
+    for (uint32_t i = 0u; i <= stage->stdin_len && start < stage->stdin_len; ++i)
     {
         if (i != stage->stdin_len && stage->stdin_text[i] != '\n')
             continue;
@@ -4646,17 +5066,17 @@ static int dihos_cmd_test_assert_eq(dihos_shell_stage *stage)
 {
     if (stage->positional_count < 2u)
     {
-        terminal_error("assert_eq needs lhs and rhs");
+        terminal_error("test equal needs two values");
         return -1;
     }
 
     if (strcmp(stage->positional[0], stage->positional[1]) != 0)
     {
-        terminal_error("assert_eq failed");
+        terminal_error("test equal failed");
         return -1;
     }
 
-    terminal_success("assert_eq passed");
+    terminal_success("test equal passed");
     return 0;
 }
 
@@ -4836,7 +5256,7 @@ static int dihos_cmd_mesart_triangle(dihos_shell_stage *stage)
     }
     if (strcmp(mode, "start") != 0)
     {
-        terminal_error("usage: mesart:triangle start|stop|status");
+        terminal_error("usage: gpu triangle start|stop|status");
         terminal_flush_log();
         return -1;
     }
@@ -4848,7 +5268,7 @@ static int dihos_cmd_mesart_triangle(dihos_shell_stage *stage)
     }
     if (G_mesart_selftest_consumed)
     {
-        terminal_error("Mesart triangle must be the first renderer use after boot; reboot, then run mesart:triangle start");
+        terminal_error("Mesart triangle must be the first renderer use after boot; reboot, then run gpu triangle start");
         terminal_flush_log();
         return -1;
     }
@@ -4888,7 +5308,7 @@ static int dihos_cmd_mesart_triangle(dihos_shell_stage *stage)
     /* The visual path consumes only the verified MIR3/MPIP assets.  Do not
      * enter the Mesart stub or run its blocking CP write witness here: the
      * real render is submitted after this shell turn and completed by the
-     * once-per-frame fence poll. `mesart:selftest` retains the full EL0 and
+     * once-per-frame fence poll. `gpu mesart-test` retains the full EL0 and
      * syscall witness when that diagnostic is explicitly requested. */
     if (mesart_renderer_prepare_graphics_pipeline(
             &service, &(mesart_renderer_graphics_request){
@@ -4946,7 +5366,7 @@ static int dihos_cmd_mesart_selftest(dihos_shell_stage *stage)
 
     if (dihos_stage_named(stage, "show"))
     {
-        terminal_warn("mesart:selftest show mode was removed; it used a blocking diagnostic loop");
+        terminal_warn("gpu mesart-test show mode was removed; it used a blocking diagnostic loop");
         terminal_flush_log();
         return -1;
     }
@@ -5115,24 +5535,6 @@ static int dihos_cmd_mesart_selftest(dihos_shell_stage *stage)
 #endif
 }
 
-static int dihos_cmd_demo_installfx(dihos_shell_stage *stage)
-{
-    uint32_t flags = 0u;
-
-    if (dihos_is_yes(dihos_stage_named(stage, "fullscreen")) ||
-        (stage->positional_count > 0u && strcmp(stage->positional[0], "fullscreen") == 0))
-    {
-        flags |= TERMINAL_VISUAL_FLAG_FULLSCREEN;
-    }
-
-    if (terminal_demo_installfx_start(flags) != 0)
-    {
-        terminal_error("installfx demo could not start");
-        return -1;
-    }
-    return 0;
-}
-
 static dihos_shell_session *dihos_shell_enter(dihos_shell_session *session)
 {
     dihos_shell_session *previous = G_active_shell;
@@ -5234,6 +5636,28 @@ static int dihos_shell_execute_line_current(const char *line)
     rc = dihos_execute_tokens(tokens, count);
     dihos_update_prompt();
     return rc;
+}
+
+int dihos_shell_execute_interactive(dihos_shell_session *session, const char *line)
+{
+    char scratch[DIHOS_SHELL_LINE_CAP];
+    dihos_token tokens[DIHOS_SHELL_TOKEN_MAX];
+    uint32_t count = 0u;
+    int standalone = 0;
+    dihos_copy_trunc(scratch, sizeof(scratch), line);
+    if (dihos_tokenize(scratch, tokens, &count) == 0 && count)
+    {
+        standalone = 1;
+        for (uint32_t i = 0; i < count; ++i)
+            if (tokens[i].type != DIHOS_TOK_WORD)
+                standalone = 0;
+    }
+    session->interactive = (uint8_t)standalone;
+    session->terminal_command = 1u;
+    int result = dihos_shell_session_execute_line(session, line);
+    session->terminal_command = 0u;
+    session->interactive = 0u;
+    return result;
 }
 
 int dihos_shell_session_execute_line(dihos_shell_session *session, const char *line)
@@ -5371,3 +5795,7 @@ void dihos_shell_session_set_title(dihos_shell_session *session, const char *tit
     if (session->io.set_title)
         session->io.set_title(title ? title : "", session->io.user);
 }
+
+#include "dihos_shell_tools.inc"
+
+#include "dihos_shell_replay.inc"

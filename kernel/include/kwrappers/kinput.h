@@ -196,6 +196,7 @@ extern "C"
     int kinput_key_down(uint8_t usage);
     int kinput_key_pressed(uint8_t usage);
     int kinput_key_released(uint8_t usage);
+    char kinput_key_ascii(uint8_t usage, uint8_t shift);
 
     int32_t kinput_mouse_dx(void);
     int32_t kinput_mouse_dy(void);

@@ -411,6 +411,25 @@ if (!$ArmOnly) {
 
 if ($KernelOnly) { return }
 
+$terminalTools = @(
+  @{ Name = 'dite'; Mode = 1 },
+  @{ Name = 'terminal_browser'; Mode = 2 },
+  @{ Name = 'terminal_monitor'; Mode = 3 }
+)
+foreach ($tool in $terminalTools) {
+  $terminalToolBuild = @{
+    ProjectRoot = $ProjectRoot
+    Source = 'sdk\sacx\apps\terminal_tools\main.cpp'
+    OutSacx = "OS\System\Programs\$($tool.Name).sacx"
+    OutElfAA64 = "build\sacx\$($tool.Name)_aa64.elf"
+    OutElfX64 = "build\sacx\$($tool.Name)_x64.elf"
+    Define = @("TERMINAL_TOOL=$($tool.Mode)")
+    BuildX64 = !$ArmOnly
+    Config = $Config
+  }
+  & (Join-Path $ProjectRoot 'build_sacx_app.ps1') @terminalToolBuild
+}
+
 # ---- IMAGE EDITOR SACX (fat AA64 + x64 package) ----
 $imageEditorBuild = Join-Path $ProjectRoot "build_sacx_app.ps1"
 $imageEditorSources = @(
@@ -482,6 +501,15 @@ if ($DeployUsb -and (Test-Path $UsbRoot)) {
     Remove-Item -LiteralPath (Join-Path $destAA64 "KERNEL.CRASHMAP") -Force -ErrorAction SilentlyContinue
   }
   Copy-Item -Force $imageEditorOut    (Join-Path $destImageEditor "image_viewer.sacx")
+  $destPrograms = Join-Path $UsbRoot 'OS\System\Programs'
+  foreach ($tool in $terminalTools) {
+    Copy-Item -Force -LiteralPath (Join-Path $ProjectRoot "OS\System\Programs\$($tool.Name).sacx") -Destination $destPrograms
+  }
+  $destShellTests = Join-Path $destPrograms 'Shell\test'
+  New-Item -Force -ItemType Directory -Path $destShellTests | Out-Null
+  foreach ($fixture in @('run.sac', 'result.sac')) {
+    Copy-Item -Force -LiteralPath (Join-Path $ProjectRoot "OS\System\Programs\Shell\test\$fixture") -Destination $destShellTests
+  }
   Copy-DihosFirmware -Destination $destFirmware
   Copy-DihosMesaRuntime -Destination $destMesaRuntime
   if (!$ArmOnly) {

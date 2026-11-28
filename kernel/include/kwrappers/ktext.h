@@ -8,6 +8,8 @@
 //   \x1F<RRGGBB>  -> set current text fill color
 //   \x1F.         -> reset to the base fill color passed to draw call
 #define KTEXT_INLINE_COLOR_CTRL ((char)0x1F)
+#define KTEXT_INLINE_COLOR(rgb) "\x1f<" rgb ">"
+#define KTEXT_INLINE_COLOR_RESET "\x1f."
 #define KTEXT_SCALE_FP_FLAG 0x80000000u
 #define KTEXT_SCALE_FP_ONE 1024u
 #define KTEXT_SCALE_FP_MASK 0x7FFFFFFFu
@@ -38,6 +40,7 @@ extern "C"
         /* Optional PSF Unicode table, mapping Unicode scalar values to glyphs. */
         const struct ktext_unicode_map_entry *unicode_map;
         uint32_t unicode_map_count;
+        uint8_t fixed_advance;
     } kfont;
 
     /* --- Drawing API (uses ktext_align from kui_types.h) --- */

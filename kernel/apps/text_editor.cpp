@@ -15,6 +15,9 @@ extern "C"
 #include "kwrappers/kwindow.h"
 #include "kwrappers/string.h"
 #include "system/kclipboard.h"
+#include "shell/sac_edit.h"
+#include "system/dihos_time.h"
+#include "kwrappers/ktext_timing.h"
 }
 
 namespace
@@ -139,19 +142,6 @@ namespace
         case KEY_KP_SLASH: return '/';
         default:
             return 0;
-        }
-    }
-
-    static char paired_right_char(char ch)
-    {
-        switch (ch)
-        {
-        case '(': return ')';
-        case '[': return ']';
-        case '{': return '}';
-        case '"': return '"';
-        case '\'': return '\'';
-        default: return 0;
         }
     }
 
@@ -285,28 +275,6 @@ namespace
             *out_insert_end = insert_end;
     }
 
-    static int sac_keyword_token(const char *token, uint32_t token_len)
-    {
-        static const char *kKeywords[] = {
-            "if", "else", "while", "for", "from", "to", "step", "fn", "end",
-            "continue", "break", "return", "let", "unset",
-            "goto", "call", "exit", "input", "wait", "list", "title", "help", "in",
-            "add", "sub", "mul", "div", "pow", "mod",
-            "rand", "seed", "pick",
-            "and", "nand", "or", "xor", "nor", "not",
-            "band", "bnand", "bor", "bxor", "bnor", "bnot", "shl", "shr", "rol", "ror",
-            "cmp", "eq", "neq", "lt", "lte", "gt", "gte", "abs",
-            "exists", "isfile", "isdir", "true", "false", "void"};
-
-        for (uint32_t i = 0u; i < sizeof(kKeywords) / sizeof(kKeywords[0]); ++i)
-        {
-            if (token_equals_ci(token, token_len, kKeywords[i]))
-                return 1;
-        }
-
-        return 0;
-    }
-
     static int token_has_known_namespace(const char *token, uint32_t token_len)
     {
         static const char *kNamespaces[] = {"sys", "fs", "hw", "wifi", "net", "text"};
@@ -330,26 +298,6 @@ namespace
         for (uint32_t i = 0u; i < sizeof(kNamespaces) / sizeof(kNamespaces[0]); ++i)
         {
             if (token_equals_ci(token, colon, kNamespaces[i]))
-                return 1;
-        }
-
-        return 0;
-    }
-
-    static int sac_keyword_assigns_first_arg(const char *token, uint32_t token_len)
-    {
-        static const char *kAssigningKeywords[] = {
-            "let", "unset", "list",
-            "add", "sub", "mul", "div", "pow", "mod",
-            "rand",
-            "and", "nand", "or", "xor", "nor", "not",
-            "band", "bnand", "bor", "bxor", "bnor", "bnot",
-            "shl", "shr", "rol", "ror",
-            "cmp", "eq", "neq", "lt", "lte", "gt", "gte", "abs"};
-
-        for (uint32_t i = 0u; i < sizeof(kAssigningKeywords) / sizeof(kAssigningKeywords[0]); ++i)
-        {
-            if (token_equals_ci(token, token_len, kAssigningKeywords[i]))
                 return 1;
         }
 
@@ -747,7 +695,7 @@ namespace
                         fn_arg_context = 0u;
                         call_arg_context = 0u;
                     }
-                    else if (assigns_first_arg)
+                    else if (assigns_first_arg && !is_input && !is_pick)
                     {
                         assign_target_context = 1u;
                         fn_arg_context = 0u;
@@ -918,9 +866,6 @@ namespace
             LINE_RENDER_CAP = 1024,
             STATUS_CAP = 256,
             PATH_CAP = DIHOS_PATH_CAP + 16,
-            CARET_BLINK_FRAMES = 30u,
-            KEY_REPEAT_DELAY = 30u,
-            KEY_REPEAT_INTERVAL = 3u,
             SCROLL_LINES_PER_WHEEL = 3
         };
 
@@ -1036,8 +981,9 @@ namespace
         uint8_t caps_lock_;
         uint8_t prev_mouse_buttons_;
         uint8_t repeat_usage_;
-        uint32_t repeat_frames_;
-        uint32_t caret_blink_tick_;
+        uint64_t repeat_at_ms_;
+        uint64_t caret_reset_ms_;
+        uint8_t caret_phase_;
         uint32_t approx_char_px_;
         PendingDialogAction pending_dialog_action_;
         const kfont *font_;
@@ -1137,8 +1083,9 @@ namespace
         caps_lock_ = 0u;
         prev_mouse_buttons_ = 0u;
         repeat_usage_ = 0u;
-        repeat_frames_ = 0u;
-        caret_blink_tick_ = 0u;
+        repeat_at_ms_ = 0u;
+        caret_reset_ms_ = dihos_time_monotonic_ms();
+        caret_phase_ = 0u;
         approx_char_px_ = 8u;
         pending_dialog_action_ = PENDING_DIALOG_NONE;
         font_ = font;
@@ -1558,12 +1505,13 @@ namespace
     void TextEditor::ResetRepeat()
     {
         repeat_usage_ = 0u;
-        repeat_frames_ = 0u;
+        repeat_at_ms_ = 0u;
     }
 
     void TextEditor::ResetCaretBlink()
     {
-        caret_blink_tick_ = 0u;
+        caret_reset_ms_ = dihos_time_monotonic_ms();
+        caret_phase_ = 0u;
     }
 
     void TextEditor::SnapshotFromCurrent(char *dst_buf, uint32_t *dst_len, uint32_t *dst_cursor,
@@ -1664,7 +1612,7 @@ namespace
     {
         if (!focused_)
             return 0u;
-        return ((caret_blink_tick_ / CARET_BLINK_FRAMES) & 1u) == 0u ? 1u : 0u;
+        return ktext_caret_phase(dihos_time_monotonic_ms(), caret_reset_ms_) == 0u ? 1u : 0u;
     }
 
     uint8_t TextEditor::HasSelection() const
@@ -1828,27 +1776,9 @@ namespace
 
     uint8_t TextEditor::KeyRepeatTrigger(uint8_t usage)
     {
-        if (kinput_key_pressed(usage))
-        {
-            repeat_usage_ = usage;
-            repeat_frames_ = 0u;
-            return 1u;
-        }
-
-        if (repeat_usage_ != usage)
-            return 0u;
-
-        if (!kinput_key_down(usage))
-        {
-            ResetRepeat();
-            return 0u;
-        }
-
-        ++repeat_frames_;
-        if (repeat_frames_ < KEY_REPEAT_DELAY)
-            return 0u;
-
-        return ((repeat_frames_ - KEY_REPEAT_DELAY) % KEY_REPEAT_INTERVAL) == 0u ? 1u : 0u;
+        return ktext_repeat_trigger(usage, kinput_key_pressed(usage),
+            kinput_key_down(usage), dihos_time_monotonic_ms(),
+            &repeat_usage_, &repeat_at_ms_);
     }
 
     uint32_t TextEditor::MeasureCharPx(char ch) const
@@ -3228,7 +3158,7 @@ namespace
                     char ch = usage_to_char(usage, shift, caps_lock_);
                     if (ch)
                     {
-                        char pair_right = paired_right_char(ch);
+                        char pair_right = sac_edit_pair(ch);
 
                         if (closing_pair_char(ch) && cursor_ < len_ && buffer_[cursor_] == ch && !HasSelection())
                         {
@@ -3637,9 +3567,10 @@ namespace
             layout_dirty_ = 1u;
         }
 
-        ++caret_blink_tick_;
-        if (focused_ && (caret_blink_tick_ % CARET_BLINK_FRAMES) == 0u)
+        uint8_t phase = ktext_caret_phase(dihos_time_monotonic_ms(), caret_reset_ms_);
+        if (focused_ && phase != caret_phase_)
             view_dirty_ = 1u;
+        caret_phase_ = phase;
 
         if (layout_dirty_)
             Layout();

@@ -3,17 +3,16 @@
 #include "kwrappers/kmouse.h"
 #include "kwrappers/kwindow.h"
 #include "system/kclipboard.h"
+#include "system/dihos_time.h"
+#include "kwrappers/ktext_timing.h"
 
 #ifndef KTEXTBOX_MAX
-#define KTEXTBOX_MAX 32
+#define KTEXTBOX_MAX 128
 #endif
 
 #define KTEXTBOX_TEXT_CAP 256
 #define KTEXTBOX_DISPLAY_CAP (KTEXTBOX_TEXT_CAP + 2)
 #define KTEXTBOX_MOUSE_LEFT 0x01u
-#define KTEXTBOX_CARET_BLINK_FRAMES 30u
-#define KTEXTBOX_KEY_REPEAT_DELAY 30u
-#define KTEXTBOX_KEY_REPEAT_INTERVAL 3u
 #define KTEXTBOX_UNDO_DEPTH 8u
 
 typedef struct
@@ -50,6 +49,7 @@ typedef struct
     kgfx_obj_handle root;
     kgfx_obj_handle selection_obj;
     kgfx_obj_handle text_obj;
+    kgfx_obj_handle caret_obj;
     const kfont *font;
     ktextbox_style style;
     ktextbox_on_submit_fn on_submit;
@@ -63,6 +63,12 @@ typedef struct
     uint16_t view_start;
     char text[KTEXTBOX_TEXT_CAP];
     char display[KTEXTBOX_DISPLAY_CAP];
+    char decorated[KTEXTBOX_DISPLAY_CAP * sizeof(KTEXT_INLINE_COLOR("FFFFFF"))];
+    char suggestion[KTEXTBOX_TEXT_CAP];
+    uint32_t dismissed_hash, decoration_hash;
+    uint8_t dismissed;
+    ktextbox_decorate_fn decorate;
+    ktextbox_on_paste_fn on_paste;
     ktextbox_snapshot undo[KTEXTBOX_UNDO_DEPTH];
     ktextbox_snapshot redo[KTEXTBOX_UNDO_DEPTH];
     uint8_t undo_count;
@@ -73,10 +79,10 @@ static ktextbox_slot G_boxes[KTEXTBOX_MAX];
 static uint8_t G_prev_buttons = 0;
 static int G_focused_idx = -1;
 static int G_selecting_idx = -1;
-static uint8_t G_caps_lock = 0;
-static uint32_t G_caret_blink_tick = 0;
+static uint64_t G_caret_reset_ms;
+static uint8_t G_caret_phase;
 static uint8_t G_repeat_usage = 0;
-static uint32_t G_repeat_frames = 0;
+static uint64_t G_repeat_at_ms;
 
 static const uint8_t G_printable_usages[] = {
     KEY_A, KEY_B, KEY_C, KEY_D, KEY_E, KEY_F, KEY_G, KEY_H, KEY_I, KEY_J, KEY_K, KEY_L, KEY_M,
@@ -435,7 +441,12 @@ static void ktextbox_backspace(ktextbox_slot *slot)
     ktextbox_delete_range(slot, (uint16_t)(slot->caret - 1u), slot->caret);
 }
 
-static void ktextbox_delete(ktextbox_slot *slot)
+static uint8_t ktextbox_word_space(char ch)
+{
+    return ch == ' ' || ch == '\t' || ch == '\n' || ch == '\r';
+}
+
+static void ktextbox_delete(ktextbox_slot *slot, uint8_t whole_word)
 {
     if (!slot)
         return;
@@ -450,8 +461,22 @@ static void ktextbox_delete(ktextbox_slot *slot)
     if (slot->caret >= slot->len)
         return;
 
-    ktextbox_record_undo(slot);
-    ktextbox_delete_range(slot, slot->caret, (uint16_t)(slot->caret + 1u));
+    uint16_t first = slot->caret;
+    uint16_t last = first + 1u;
+    if (whole_word)
+    {
+        if (ktextbox_word_space(slot->text[first]))
+            while (first < slot->len && ktextbox_word_space(slot->text[first])) ++first;
+        else
+            while (first && !ktextbox_word_space(slot->text[first - 1u])) --first;
+        last = first;
+        while (last < slot->len && !ktextbox_word_space(slot->text[last])) ++last;
+    }
+    if (first != last)
+    {
+        ktextbox_record_undo(slot);
+        ktextbox_delete_range(slot, first, last);
+    }
 }
 
 static uint32_t ktextbox_char_width(const ktextbox_slot *slot, char ch)
@@ -488,6 +513,8 @@ static uint32_t ktextbox_caret_width(const ktextbox_slot *slot)
 
     if (!slot || !slot->font || !slot->focused)
         return 0u;
+    if (slot->caret_obj.idx >= 0)
+        return 2u;
 
     scale = slot->style.text_scale ? slot->style.text_scale : 1u;
     return ktext_measure_line_px(slot->font, "|", scale, 1);
@@ -500,43 +527,26 @@ static uint8_t ktextbox_caret_visible(const ktextbox_slot *slot)
     if (ktextbox_has_selection(slot))
         return 0u;
 
-    return ((G_caret_blink_tick / KTEXTBOX_CARET_BLINK_FRAMES) & 1u) == 0u ? 1u : 0u;
+    return ktext_caret_phase(dihos_time_monotonic_ms(), G_caret_reset_ms) == 0u ? 1u : 0u;
 }
 
 static void ktextbox_reset_caret_blink(void)
 {
-    G_caret_blink_tick = 0;
+    G_caret_reset_ms = dihos_time_monotonic_ms();
+    G_caret_phase = 0u;
 }
 
 static void ktextbox_clear_repeat_state(void)
 {
     G_repeat_usage = 0;
-    G_repeat_frames = 0;
+    G_repeat_at_ms = 0u;
 }
 
 static uint8_t ktextbox_key_repeat_trigger(uint8_t usage)
 {
-    if (kinput_key_pressed(usage))
-    {
-        G_repeat_usage = usage;
-        G_repeat_frames = 0;
-        return 1u;
-    }
-
-    if (G_repeat_usage != usage)
-        return 0u;
-
-    if (!kinput_key_down(usage))
-    {
-        ktextbox_clear_repeat_state();
-        return 0u;
-    }
-
-    G_repeat_frames++;
-    if (G_repeat_frames < KTEXTBOX_KEY_REPEAT_DELAY)
-        return 0u;
-
-    return ((G_repeat_frames - KTEXTBOX_KEY_REPEAT_DELAY) % KTEXTBOX_KEY_REPEAT_INTERVAL) == 0u ? 1u : 0u;
+    return ktext_repeat_trigger(usage, kinput_key_pressed(usage),
+        kinput_key_down(usage), dihos_time_monotonic_ms(),
+        &G_repeat_usage, &G_repeat_at_ms);
 }
 
 static uint8_t ktextbox_shift_down(void)
@@ -547,60 +557,6 @@ static uint8_t ktextbox_shift_down(void)
 static uint8_t ktextbox_ctrl_down(void)
 {
     return (kinput_key_down(KEY_LCTRL) || kinput_key_down(KEY_RCTRL)) ? 1u : 0u;
-}
-
-static char ktextbox_usage_to_char(uint8_t usage, uint8_t shift, uint8_t caps_lock)
-{
-    if (usage >= KEY_A && usage <= KEY_Z)
-    {
-        char ch = (char)('a' + (usage - KEY_A));
-        if ((shift ? 1u : 0u) ^ (caps_lock ? 1u : 0u))
-            ch = (char)(ch - ('a' - 'A'));
-        return ch;
-    }
-
-    switch (usage)
-    {
-    case KEY_1: return shift ? '!' : '1';
-    case KEY_2: return shift ? '@' : '2';
-    case KEY_3: return shift ? '#' : '3';
-    case KEY_4: return shift ? '$' : '4';
-    case KEY_5: return shift ? '%' : '5';
-    case KEY_6: return shift ? '^' : '6';
-    case KEY_7: return shift ? '&' : '7';
-    case KEY_8: return shift ? '*' : '8';
-    case KEY_9: return shift ? '(' : '9';
-    case KEY_0: return shift ? ')' : '0';
-    case KEY_SPACE: return ' ';
-    case KEY_MINUS: return shift ? '_' : '-';
-    case KEY_EQUAL: return shift ? '+' : '=';
-    case KEY_LEFTBRACE: return shift ? '{' : '[';
-    case KEY_RIGHTBRACE: return shift ? '}' : ']';
-    case KEY_BACKSLASH: return shift ? '|' : '\\';
-    case KEY_SEMICOLON: return shift ? ':' : ';';
-    case KEY_APOSTROPHE: return shift ? '"' : '\'';
-    case KEY_GRAVE: return shift ? '~' : '`';
-    case KEY_COMMA: return shift ? '<' : ',';
-    case KEY_DOT: return shift ? '>' : '.';
-    case KEY_SLASH: return shift ? '?' : '/';
-    case KEY_KP_0: return '0';
-    case KEY_KP_1: return '1';
-    case KEY_KP_2: return '2';
-    case KEY_KP_3: return '3';
-    case KEY_KP_4: return '4';
-    case KEY_KP_5: return '5';
-    case KEY_KP_6: return '6';
-    case KEY_KP_7: return '7';
-    case KEY_KP_8: return '8';
-    case KEY_KP_9: return '9';
-    case KEY_KP_DOT: return '.';
-    case KEY_KP_PLUS: return '+';
-    case KEY_KP_MINUS: return '-';
-    case KEY_KP_ASTERISK: return '*';
-    case KEY_KP_SLASH: return '/';
-    default:
-        return 0;
-    }
 }
 
 static void ktextbox_apply_visual(ktextbox_slot *slot)
@@ -656,7 +612,7 @@ static void ktextbox_apply_visual(ktextbox_slot *slot)
     }
 
     text->u.text.font = slot->font;
-    text->u.text.text = slot->display;
+    text->u.text.text = slot->decorate ? slot->decorated : slot->display;
     text->u.text.x = (int32_t)slot->style.padding_x;
     text->u.text.scale = slot->style.text_scale ? slot->style.text_scale : 1u;
     text->u.text.char_spacing = 1;
@@ -729,6 +685,56 @@ static void ktextbox_apply_visual(ktextbox_slot *slot)
     }
 }
 
+static void ktextbox_decorate_display(ktextbox_slot *slot, uint16_t start, uint32_t available)
+{
+    static const char *const colors[] = {
+        KTEXT_INLINE_COLOR_RESET, KTEXT_INLINE_COLOR("82DCCC"),
+        KTEXT_INLINE_COLOR("C4A8F0"), KTEXT_INLINE_COLOR("E6C484"),
+        KTEXT_INLINE_COLOR("8DBAF3"), KTEXT_INLINE_COLOR("84909D")
+    };
+    uint8_t styles[KTEXTBOX_TEXT_CAP] = {0};
+    slot->suggestion[0] = 0;
+    slot->decorate(slot->text, styles, slot->suggestion, sizeof(slot->suggestion), slot->user);
+    uint32_t hash = 2166136261u;
+    for (uint16_t i = 0; i < slot->len; ++i)
+        hash = (hash ^ (uint8_t)slot->text[i]) * 16777619u;
+    slot->decoration_hash = hash;
+    if (!slot->focused || slot->caret != slot->len || ktextbox_has_selection(slot) ||
+        (slot->dismissed && slot->dismissed_hash == hash))
+        slot->suggestion[0] = 0;
+    if (slot->dismissed && slot->dismissed_hash != hash)
+        slot->dismissed = 0u;
+
+    uint32_t used = 0u, px = 0u;
+    uint8_t previous = 0u;
+    for (uint16_t i = 0; slot->display[i]; ++i)
+    {
+        const uint8_t style = start + i < KTEXTBOX_TEXT_CAP ? styles[start + i] : 0u;
+        if (style != previous)
+        {
+            const char *tag = colors[style < 5u ? style : 0u];
+            while (*tag) slot->decorated[used++] = *tag++;
+            previous = style;
+        }
+        slot->decorated[used++] = slot->display[i];
+        px += ktextbox_char_width(slot, slot->display[i]) + 1u;
+    }
+    if (slot->suggestion[0])
+    {
+        const char *tag = colors[5];
+        while (*tag) slot->decorated[used++] = *tag++;
+        for (uint16_t i = 0; slot->suggestion[i]; ++i)
+        {
+            const uint32_t width = ktextbox_char_width(slot, slot->suggestion[i]) + 1u;
+            if (px + width > available || used + 1u >= sizeof(slot->decorated))
+                break;
+            slot->decorated[used++] = slot->suggestion[i];
+            px += width;
+        }
+    }
+    slot->decorated[used] = 0;
+}
+
 static void ktextbox_sync_display(ktextbox_slot *slot)
 {
     kgfx_obj *root = 0;
@@ -779,7 +785,8 @@ static void ktextbox_sync_display(ktextbox_slot *slot)
 
     for (;;)
     {
-        if (caret_visible && !caret_drawn && src == slot->caret && out_len < KTEXTBOX_DISPLAY_CAP - 1)
+        if (slot->caret_obj.idx < 0 && caret_visible && !caret_drawn &&
+            src == slot->caret && out_len < KTEXTBOX_DISPLAY_CAP - 1)
         {
             if (available_px > 0u && out_len > 0 && used_px + caret_px > available_px)
                 break;
@@ -805,14 +812,28 @@ static void ktextbox_sync_display(ktextbox_slot *slot)
         slot->display[out_len++] = slot->text[src++];
     }
 
-    if (caret_visible && !caret_drawn && out_len < KTEXTBOX_DISPLAY_CAP - 1)
+    if (slot->caret_obj.idx < 0 && caret_visible && !caret_drawn && out_len < KTEXTBOX_DISPLAY_CAP - 1)
     {
         if (available_px == 0u || out_len == 0 || used_px + caret_px <= available_px)
             slot->display[out_len++] = '|';
     }
 
     slot->display[out_len] = 0;
+    if (slot->decorate)
+        ktextbox_decorate_display(slot, start, available_px);
     ktextbox_apply_visual(slot);
+    if (slot->caret_obj.idx >= 0)
+    {
+        kgfx_obj *caret = kgfx_obj_ref(slot->caret_obj);
+        if (caret)
+        {
+            const uint32_t column = ktextbox_text_width_range(slot, start, slot->caret);
+            caret->u.rect.x = (int32_t)(slot->style.padding_x + column);
+            caret->u.rect.y = slot->style.padding_y;
+            caret->u.rect.h = ktext_line_height(slot->font, slot->style.text_scale, 0);
+            caret->visible = root->visible && caret_visible && column < available_px;
+        }
+    }
 }
 
 static void ktextbox_place_caret_from_mouse(ktextbox_slot *slot, const ktextbox_resolved_rect *resolved,
@@ -848,7 +869,7 @@ static void ktextbox_place_caret_from_mouse(ktextbox_slot *slot, const ktextbox_
     idx = slot->view_start;
     for (;;)
     {
-        if (slot->focused && idx == slot->caret && caret_px > 0u)
+        if (slot->caret_obj.idx < 0 && slot->focused && idx == slot->caret && caret_px > 0u)
         {
             int32_t caret_boundary = advance_x + (int32_t)(caret_px / 2u);
 
@@ -976,6 +997,11 @@ static uint32_t ktextbox_paste_slot(ktextbox_slot *slot)
     if (!slot)
         return 0u;
 
+    if (slot->on_paste)
+    {
+        const uint32_t pasted = slot->on_paste(slot->text, slot->sel_start, slot->sel_end, slot->user);
+        if (pasted) return pasted;
+    }
     clip_len = kclipboard_copy_text(clip, sizeof(clip));
     if (clip_len == 0u)
         return 0u;
@@ -1025,8 +1051,8 @@ void ktextbox_init(void)
     G_prev_buttons = 0;
     G_focused_idx = -1;
     G_selecting_idx = -1;
-    G_caps_lock = 0;
-    G_caret_blink_tick = 0;
+    G_caret_reset_ms = dihos_time_monotonic_ms();
+    G_caret_phase = 0u;
     ktextbox_clear_repeat_state();
 }
 
@@ -1040,6 +1066,7 @@ ktextbox_handle ktextbox_add_rect(int32_t x, int32_t y, uint32_t w, uint32_t h,
     kgfx_obj_handle root = {-1};
     kgfx_obj_handle selection = {-1};
     kgfx_obj_handle text = {-1};
+    kgfx_obj_handle caret = {-1};
 
     if (!font)
         return hnd;
@@ -1088,6 +1115,15 @@ ktextbox_handle ktextbox_add_rect(int32_t x, int32_t y, uint32_t w, uint32_t h,
         kgfx_obj_set_parent(selection, root);
         kgfx_obj_set_clip_to_parent(selection, 1);
         kgfx_obj_set_parent(text, root);
+        if (font->fixed_advance)
+        {
+            caret = kgfx_obj_add_rect(0, 0, 2, 1, 2, resolved_style.text_color, 0);
+            if (caret.idx >= 0)
+            {
+                kgfx_obj_set_parent(caret, root);
+                kgfx_obj_set_clip_to_parent(caret, 1);
+            }
+        }
 
         G_boxes[i] = (ktextbox_slot){0};
         G_boxes[i].used = 1;
@@ -1095,6 +1131,7 @@ ktextbox_handle ktextbox_add_rect(int32_t x, int32_t y, uint32_t w, uint32_t h,
         G_boxes[i].root = root;
         G_boxes[i].selection_obj = selection;
         G_boxes[i].text_obj = text;
+        G_boxes[i].caret_obj = caret;
         G_boxes[i].font = font;
         G_boxes[i].style = resolved_style;
         G_boxes[i].on_submit = on_submit;
@@ -1128,6 +1165,8 @@ int ktextbox_destroy(ktextbox_handle h)
 
     if (G_boxes[h.idx].text_obj.idx >= 0)
         kgfx_obj_destroy(G_boxes[h.idx].text_obj);
+    if (G_boxes[h.idx].caret_obj.idx >= 0)
+        kgfx_obj_destroy(G_boxes[h.idx].caret_obj);
     if (G_boxes[h.idx].selection_obj.idx >= 0)
         kgfx_obj_destroy(G_boxes[h.idx].selection_obj);
     if (G_boxes[h.idx].root.idx >= 0)
@@ -1151,12 +1190,10 @@ void ktextbox_update_all(void)
     kmouse_get_state(&mouse);
     if (G_repeat_usage && kinput_key_released(G_repeat_usage))
         ktextbox_clear_repeat_state();
-    G_caret_blink_tick++;
-    if (G_focused_idx >= 0)
-        needs_blink_refresh = (G_caret_blink_tick % KTEXTBOX_CARET_BLINK_FRAMES) == 0u;
+    uint8_t phase = ktext_caret_phase(dihos_time_monotonic_ms(), G_caret_reset_ms);
+    needs_blink_refresh = phase != G_caret_phase;
+    G_caret_phase = phase;
 
-    if (kinput_key_pressed(KEY_CAPSLOCK))
-        G_caps_lock = G_caps_lock ? 0u : 1u;
 
     left_now = (mouse.buttons & KTEXTBOX_MOUSE_LEFT) ? 1u : 0u;
     left_pressed = left_now && !(G_prev_buttons & KTEXTBOX_MOUSE_LEFT);
@@ -1221,9 +1258,28 @@ void ktextbox_update_all(void)
         uint8_t shift = ktextbox_shift_down();
         uint8_t ctrl = ktextbox_ctrl_down();
 
-        if (kinput_key_pressed(KEY_ESCAPE))
+        if (kinput_key_pressed(KEY_TAB) && slot->decorate && slot->suggestion[0])
         {
-            ktextbox_focus_slot(-1);
+            uint32_t len = 0u;
+            while (slot->suggestion[len]) ++len;
+            if (slot->len + len <= slot->max_len)
+            {
+                ktextbox_record_undo(slot);
+                ktextbox_insert_text(slot, slot->suggestion, len);
+                ktextbox_reset_caret_blink();
+                ktextbox_sync_display(slot);
+            }
+        }
+        else if (kinput_key_pressed(KEY_ESCAPE))
+        {
+            if (slot->decorate && slot->suggestion[0])
+            {
+                slot->dismissed = 1u;
+                slot->dismissed_hash = slot->decoration_hash;
+                ktextbox_sync_display(slot);
+            }
+            else
+                ktextbox_focus_slot(-1);
         }
         else
         {
@@ -1252,7 +1308,7 @@ void ktextbox_update_all(void)
                 }
                 if (ktextbox_key_repeat_trigger(KEY_DELETE))
                 {
-                    ktextbox_delete(slot);
+                    ktextbox_delete(slot, shift);
                     ktextbox_reset_caret_blink();
                 }
 
@@ -1299,7 +1355,7 @@ void ktextbox_update_all(void)
                         if (!ktextbox_key_repeat_trigger(usage))
                             continue;
 
-                        ch = ktextbox_usage_to_char(usage, shift, G_caps_lock);
+                        ch = kinput_key_ascii(usage, shift);
                         if (ch)
                         {
                             ktextbox_insert_char(slot, ch);
@@ -1419,6 +1475,21 @@ void ktextbox_set_font(ktextbox_handle h, const kfont *font)
         return;
 
     G_boxes[h.idx].font = font;
+    ktextbox_sync_display(&G_boxes[h.idx]);
+}
+
+void ktextbox_set_paste_callback(ktextbox_handle h, ktextbox_on_paste_fn on_paste)
+{
+    if (h.idx < 0 || h.idx >= KTEXTBOX_MAX || !G_boxes[h.idx].used)
+        return;
+    G_boxes[h.idx].on_paste = on_paste;
+}
+
+void ktextbox_set_decoration(ktextbox_handle h, ktextbox_decorate_fn decorate)
+{
+    if (h.idx < 0 || h.idx >= KTEXTBOX_MAX || !G_boxes[h.idx].used)
+        return;
+    G_boxes[h.idx].decorate = decorate;
     ktextbox_sync_display(&G_boxes[h.idx]);
 }
 

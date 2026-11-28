@@ -9,6 +9,7 @@ extern "C"
 #include "kwrappers/ktextbox.h"
 #include "kwrappers/kwindow.h"
 #include "shell/dihos_shell.h"
+#include "apps/sacx_api.h"
 }
 
 class Terminal
@@ -60,6 +61,12 @@ public:
     void VisualPresent();
     int VisualCols() const;
     int VisualRows() const;
+    int GridColumns() const;
+    int LaunchForeground(const char *raw, const char *friendly, const char *arg_raw, const char *arg_friendly);
+    void PrintTable(const char *text, bool header);
+    void PrintColored(const char *text, uint32_t fg, uint32_t bg);
+    void DecorateInput(const char *text, uint8_t *styles, char *suggestion, uint32_t cap);
+    int AppTerminal(uint32_t task_id, uint32_t operation, sacx_terminal_io *request);
 
 private:
     static const int LINE_TEXT_CAP = 512;
@@ -70,10 +77,22 @@ private:
     static const int VISUAL_MAX_ROWS = 64;
     static const int VISUAL_TITLE_CAP = 96;
 
+    struct TableRecord;
+    struct TablePage;
     struct TerminalLine
     {
         uint16_t len;
+        uint16_t cells;
+        uint32_t row;
+        uint32_t result;
+        TableRecord *table;
+        TableRecord *record;
+        TableRecord *echo_style;
+        bool replay_excluded;
         kcolor color;
+        uint8_t continued;
+        uint8_t table_style;
+        kcolor background;
         char text[LINE_TEXT_CAP];
     };
 
@@ -90,13 +109,86 @@ private:
     int SyncLayoutFromWindow();
     int VisibleLineCapacity() const;
     int HistoryVisibleCapacity() const;
-    void LayoutInputBox(int placeholder_y);
+    const char *InputPrompt();
+    const char *ScriptInputTail() const;
+    uint32_t InputMode() const;
+    dihos_mode_history *ActiveModeHistory();
+    void CompleteSubshell(const char *text, char *suffix, uint32_t cap) const;
+    const char *HistoryEntry(uint32_t index);
+    const char *HistoryScript(const char *entry) const;
+    void RememberModeLine(const char *line, bool script = false);
+    void OpenInlineDraft(const char *text, bool wait_for_enter);
+    void ReplaceDraft(uint32_t first, uint32_t last, const char *text, uint32_t length);
+    void PasteDraft(uint32_t first, uint32_t last);
+    uint32_t PasteIntoSacPrompt(const char *text, uint32_t first, uint32_t last);
+    void IndentDraft(uint32_t first, uint32_t last, bool unindent);
+    void InsertDraftNewline(uint32_t first, uint32_t last);
+    void LayoutInputBox(int prompt_y, const char *prompt);
+    const char *GridPrompt(const char *prompt);
+    void ReflowRows(int first);
+    int LineAtRow(int row) const;
+    void UpdateAppKeys();
+    void QueueAppEvent(sacx_terminal_event event);
+    void EndAppTerminal();
+    void HandleSacInput(const char *text);
+    void ExitSacMode();
+    int InlineRows() const;
+    void DrawInlineEditor(int slot, int rows);
+    void CompleteDraftLine(uint32_t start, uint32_t end, char *suffix, uint32_t capacity) const;
+    void UpdateInlineEditor();
+    struct SacSession;
+    SacSession *sac;
+    dihos_shell_mode tool_mode;
+    dihos_mode_history subshell_history[3];
+    char *history_scripts[DIHOS_MODE_HISTORY_CAP];
+    kgfx_obj_handle draft_cursor;
+    struct Picker;
+    Picker *picker;
+    struct Pager;
+    Pager *pager;
+    int OpenPage(const char *path, const char *text, uint32_t length);
+    void ClosePage();
+    void DrawPage();
+    void UpdatePage(bool resized);
+    int OpenToolMode(uint32_t kind, const char *path);
+    int OpenPicker(bool history, const char *path);
+    void ClosePicker();
+    void UpdatePicker(bool resized);
+    const char *PickerChoice(uint32_t position);
+    uint32_t PickerCount();
+    void DrawPicker();
+    void PresentTable(const char *text, const dihos_table_column *columns, uint32_t count,
+                      const char *const *values);
+    int ReplayOutput(uint32_t selector, dihos_replay_buffer *out) const;
+    TableRecord *AllocateRecord();
+    void ReleaseRecord(TableRecord *record);
+    void ClearRecords();
+    const TableRecord *StickyHeader(int line_index) const;
+    void FormatHeader(const TableRecord *table, char *text, uint32_t capacity) const;
+    TablePage *table_pages;
+    TableRecord *active_table, *pending_record;
+    uint32_t last_result, current_result, oldest_line;
+    bool replay_excluded, presenting_table;
+    bool foreground_app;
+    uint8_t table_style;
+    kcolor output_background;
+    kgfx_obj_handle row_backgrounds[MAX_VISIBLE_LINES];
     int MaxTopLine() const;
     int IsAtBottom() const;
     int EnsureEditableLine(kcolor color);
     int EnsureVisibleHandle(int slot_idx);
     void DropOldestLine();
-    void WriteStyledText(const char *text, kcolor color, int force_new_line);
+    void WriteStyledText(const char *text, kcolor color, int force_new_line,
+                         const uint8_t *styles = nullptr, uint32_t prompt_bytes = 0, bool numbered = false);
+    void PrintInputEcho(const char *prompt, const char *text, bool numbered = false);
+    void BeginOutputBatch();
+    void EndOutputBatch();
+    bool output_batch, output_changed;
+    int batch_columns;
+    TerminalLine &Line(int position);
+    const TerminalLine &Line(int position) const;
+    uint32_t LineRow(int position) const;
+    uint32_t row_origin;
     void VisualResetState();
     void VisualHideNormalObjects();
     void VisualRestoreNormalObjects();
@@ -128,21 +220,26 @@ private:
     int content_width;
     int content_height;
     int view_top_line;
+    bool follow_output;
     int line_open;
 
     int line_count;
+    int transcript_rows;
     int visible_handle_count;
     int last_root_w;
     int last_root_h;
     int prev_mouse_buttons;
 
     kfont *font_ptr;
+    kfont grid_font;
+    char grid_prompt[DIHOS_SHELL_PROMPT_CAP];
     kwindow_style window_style;
 
     kwindow_handle window;
     ktextbox_handle input_box;
 
     TerminalLine lines[LINE_HISTORY_MAX];
+    char visible_text[MAX_VISIBLE_LINES][LINE_TEXT_CAP * 7];
     kgfx_obj_handle visible_handles[MAX_VISIBLE_LINES];
     uint8_t visual_active;
     uint8_t visual_dirty;
@@ -169,4 +266,12 @@ private:
     uint8_t sacx_done_reported;
     uint8_t program_window_expected_visible;
     uint32_t sacx_task_id;
+    static const uint32_t APP_EVENT_CAP = 64u;
+    sacx_terminal_event app_events[APP_EVENT_CAP];
+    uint32_t app_event_head, app_event_count;
+    uint8_t app_terminal, app_event_overflow, app_keyboard_focused, app_repeat_key;
+    uint8_t app_resize_pending;
+    uint8_t app_held_keys[32];
+    int app_columns, app_rows;
+    uint64_t app_repeat_at;
 };

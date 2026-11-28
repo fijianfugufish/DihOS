@@ -38,6 +38,58 @@ extern "C"
     typedef void (*dihos_shell_capture_sink_fn)(const char *text, uint32_t len, void *user);
     typedef int (*dihos_shell_console_text_fn)(char *out, uint32_t out_cap, void *user);
     typedef void (*dihos_shell_title_fn)(const char *title, void *user);
+    typedef uint32_t (*dihos_shell_columns_fn)(void *user);
+
+    enum { DIHOS_MODE_NONE, DIHOS_MODE_DATA, DIHOS_MODE_JOBS, DIHOS_MODE_PICK_FILES, DIHOS_MODE_SAC };
+
+    enum { DIHOS_MODE_HISTORY_CAP = 64, DIHOS_MODE_HISTORY_LINE_CAP = 256 };
+    typedef struct dihos_mode_history
+    {
+        char entries[DIHOS_MODE_HISTORY_CAP][DIHOS_MODE_HISTORY_LINE_CAP];
+        char draft[DIHOS_MODE_HISTORY_LINE_CAP];
+        uint32_t start, count, back;
+    } dihos_mode_history;
+
+    typedef struct dihos_shell_mode
+    {
+        uint32_t kind, watched_job;
+        uint64_t next_report_ms;
+        void *rows;
+    } dihos_shell_mode;
+
+    typedef struct dihos_job_info
+    {
+        uint32_t id, state;
+        uint64_t copied, total;
+        char destination[88];
+    } dihos_job_info;
+
+    enum { DIHOS_JOB_COPYING = 1, DIHOS_JOB_DONE, DIHOS_JOB_FAILED, DIHOS_JOB_CANCELLED };
+
+    #define DIHOS_TABLE_COLS 8u
+    #define DIHOS_REPLAY_ALL UINT32_MAX
+    typedef struct dihos_table_column
+    {
+        const char *label;
+        uint16_t width;
+        uint8_t right;
+    } dihos_table_column;
+
+    enum { DIHOS_REPLAY_TEXT = 1, DIHOS_REPLAY_HEADER, DIHOS_REPLAY_ROW };
+    typedef struct dihos_replay_header
+    {
+        uint16_t bytes;
+        uint8_t kind, columns;
+        uint8_t widths[DIHOS_TABLE_COLS];
+        uint8_t right;
+        uint8_t continued;
+    } dihos_replay_header;
+
+    typedef struct dihos_replay_buffer
+    {
+        char *data;
+        uint32_t capacity, length;
+    } dihos_replay_buffer;
 
     typedef struct dihos_shell_io
     {
@@ -50,6 +102,16 @@ extern "C"
         dihos_shell_console_text_fn console_text;
         dihos_shell_title_fn set_title;
         void *user;
+        dihos_shell_columns_fn columns;
+        int (*foreground)(const char *raw, const char *friendly, const char *arg_raw,
+                          const char *arg_friendly, void *user);
+        void (*table)(const char *text, uint8_t header, void *user);
+        void (*present_table)(const char *text, const dihos_table_column *columns,
+                              uint32_t count, const char *const *cells, void *user);
+        int (*replay)(uint32_t selector, dihos_replay_buffer *out, void *user);
+        int (*page)(const char *path, const char *text, uint32_t length, void *user);
+        int (*mode)(uint32_t kind, const char *arg, void *user);
+        void (*colored)(const char *text, uint32_t fg, uint32_t bg, void *user);
     } dihos_shell_io;
 
     typedef struct dihos_shell_session
@@ -64,6 +126,7 @@ extern "C"
         dihos_shell_capture_sink_fn capture_sink;
         void *capture_user;
         uint8_t capture_mirror;
+        uint8_t interactive, terminal_command;
         char pipe_buffers[2][DIHOS_SHELL_CAPTURE_CAP];
         char run_status_text[DIHOS_SCRIPT_VAR_VALUE_CAP];
     } dihos_shell_session;
@@ -163,6 +226,25 @@ extern "C"
     void dihos_shell_mesart_visual_submit_after_cpu(void);
     int dihos_shell_history_prev(const char *current_text, char *out, uint32_t out_cap);
     int dihos_shell_history_next(const char *current_text, char *out, uint32_t out_cap);
+    int dihos_shell_complete(const char *input, char *out, uint32_t cap);
+    int dihos_shell_is_echo_line(char *line);
+    int dihos_shell_parse_words(char *line, const char **words, uint32_t cap);
+    int dihos_shell_mode_complete(uint32_t kind, const char *input, char *out, uint32_t cap);
+    int dihos_mode_history_push(dihos_mode_history *history, const char *line);
+    int dihos_mode_history_append(dihos_mode_history *history, const char *line, int deduplicate);
+    const char *dihos_mode_history_at(const dihos_mode_history *history, uint32_t index);
+    const char *dihos_mode_history_move(dihos_mode_history *history, int direction, const char *current);
+    int dihos_shell_mode_execute(dihos_shell_session *session, dihos_shell_mode *mode, const char *line);
+    int dihos_replay_append(dihos_replay_buffer *out, const dihos_replay_header *header,
+                            const char *payload);
+    void dihos_shell_sac_help(dihos_shell_session *session);
+    void dihos_shell_mode_close(dihos_shell_mode *mode);
+    void dihos_shell_mode_update(dihos_shell_session *session, dihos_shell_mode *mode);
+    void dihos_shell_jobs_update(void);
+    uint32_t dihos_shell_jobs_snapshot(dihos_job_info *out, uint32_t capacity);
+    int dihos_shell_execute_interactive(dihos_shell_session *session, const char *line);
+    int dihos_script_load_text(dihos_script_runner *runner, dihos_shell_session *session,
+                               const char *text, const dihos_script_var *vars, uint32_t count);
 
     void dihos_shell_session_init(dihos_shell_session *session, const dihos_shell_io *io);
     int dihos_shell_session_execute_line(dihos_shell_session *session, const char *line);

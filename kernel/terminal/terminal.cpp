@@ -2,11 +2,14 @@
 #include "terminal/terminal_api.h"
 #include "shell/dihos_shell.h"
 #include "apps/sacx_runtime.h"
+#include "filesystem/dihos_path.h"
+#include "shell/sac_edit.h"
 
 extern "C"
 {
 #include "kwrappers/kgfx.h"
 #include "kwrappers/ktext.h"
+#include "kwrappers/ktext_timing.h"
 #include "kwrappers/colors.h"
 #include "kwrappers/kfile.h"
 #include "kwrappers/kinput.h"
@@ -14,6 +17,9 @@ extern "C"
 #include "kwrappers/kwindow.h"
 #include "kwrappers/kmouse.h"
 #include "memory/pmem.h"
+#include "process/dihos_user_runtime.h"
+#include "system/dihos_time.h"
+#include "system/kclipboard.h"
 }
 
 static char g_log_line[16384];
@@ -23,7 +29,73 @@ static int g_log_line_open = 0;
 static char g_log_pending[262144];
 static int g_log_pending_len = 0;
 
+struct Terminal::SacSession
+{
+    dihos_shell_session session;
+    dihos_script_var vars[DIHOS_SCRIPT_MAX_VARS];
+    char snippet[16384];
+    uint32_t var_count, snippet_length, run_result;
+    int status;
+    bool collecting, interactive_run, editing, wait_enter_release;
+    char draft[16384], draft_scratch[16384];
+    uint8_t draft_styles[16384];
+    uint32_t draft_length, draft_caret, draft_anchor, draft_goal;
+    uint64_t draft_blink;
+    int draft_top, draft_left;
+};
+
+struct Terminal::TableRecord
+{
+    dihos_replay_header header;
+    uint32_t refs, first_line;
+    char payload[LINE_TEXT_CAP];
+};
+
+struct Terminal::TablePage
+{
+    TablePage *next;
+    uint8_t used;
+    TableRecord records[7];
+};
+
+struct Terminal::Pager
+{
+    uint64_t pages;
+    uint32_t length, top, left, query_length;
+    char query[96], previous_query[96];
+    bool searching, missing;
+    char *Text() { return reinterpret_cast<char *>(this + 1); }
+};
+
+struct Terminal::Picker
+{
+    static constexpr uint32_t capacity = 512u;
+    kdirent files[capacity];
+    char directory[DIHOS_SHELL_PATH_CAP];
+    char query[96];
+    uint32_t count, selection, top, query_length;
+    bool history, limited;
+};
+
+static char picker_fold(char ch)
+{
+    return ch >= 'A' && ch <= 'Z' ? (char)(ch + ('a' - 'A')) : ch;
+}
+
+static bool picker_matches(const char *value, const char *query)
+{
+    for (; *value && *query; ++value)
+        if (picker_fold(*value) == picker_fold(*query)) ++query;
+    return !*query;
+}
+
 static int terminal_quiet = 0;
+
+static int terminal_session_app_terminal(uint32_t task_id, uint32_t operation,
+                                        sacx_terminal_io *request, void *user)
+{
+    return static_cast<Terminal *>(user)->AppTerminal(task_id, operation, request);
+}
 
 static char lower_ascii(char ch)
 {
@@ -97,7 +169,7 @@ static void log_pending_append_raw(const char *text, int len)
 
 static void log_commit_open_line(void)
 {
-    if (!g_log_line_open || g_log_line_len <= 0)
+    if (!g_log_line_open)
         return;
 
     log_pending_append_raw(g_log_line, g_log_line_len);
@@ -105,9 +177,9 @@ static void log_commit_open_line(void)
     log_line_clear();
 }
 
-static void terminal_log_write_text(const char *prefix, const char *text, int force_new_line)
+static void terminal_log_write_text(const char *prefix, const char *text, int newline)
 {
-    if (force_new_line)
+    if (prefix && *prefix)
         log_commit_open_line();
 
     if (!text)
@@ -117,6 +189,7 @@ static void terminal_log_write_text(const char *prefix, const char *text, int fo
     {
         if (*text == '\n')
         {
+            g_log_line_open = 1;
             log_commit_open_line();
             ++text;
             continue;
@@ -129,8 +202,12 @@ static void terminal_log_write_text(const char *prefix, const char *text, int fo
             g_log_line_open = 1;
         }
 
-        log_line_append_char(*text++);
+        if (*text != '\r' || text[1] != '\n')
+            log_line_append_char(*text);
+        ++text;
     }
+    if (newline && g_log_line_open)
+        log_commit_open_line();
 }
 
 static void terminal_log_flush_pending(void)
@@ -289,9 +366,16 @@ static kcolor rgb(uint8_t r, uint8_t g, uint8_t b)
 
 Terminal::Terminal()
 {
+    sac = nullptr;
+    picker = nullptr;
+    tool_mode = {};
     visual_argb = 0;
     visual_argb_pages = 0u;
     visual_image.idx = -1;
+    table_pages = nullptr;
+    memset(history_scripts, 0, sizeof(history_scripts));
+    draft_cursor.idx = -1;
+    pager = nullptr;
     ResetState();
 }
 
@@ -314,6 +398,27 @@ void Terminal::ResetState()
         visual_argb_pages = 0u;
     }
 
+    if (pager) ClosePage();
+    ClearRecords();
+    for (auto &source : history_scripts)
+    {
+        if (source) pmem_free_pages(source, (strlen(source) + 4096u) / 4096u);
+        source = nullptr;
+    }
+    if (draft_cursor.idx >= 0) kgfx_obj_destroy(draft_cursor);
+    draft_cursor.idx = -1;
+    memset(subshell_history, 0, sizeof(subshell_history));
+    last_result = current_result = row_origin = 0;
+    output_batch = output_changed = false;
+    batch_columns = 0;
+    replay_excluded = presenting_table = false;
+    ExitSacMode();
+    dihos_shell_mode_close(&tool_mode);
+    foreground_app = false;
+    table_style = 0u;
+    output_background = black;
+    for (int i = 0; i < MAX_VISIBLE_LINES; ++i)
+        row_backgrounds[i].idx = -1;
     initialized = 0;
     slot_index = 0;
     x = 1000;
@@ -337,8 +442,10 @@ void Terminal::ResetState()
     content_width = 1;
     content_height = 1;
     view_top_line = 0;
+    follow_output = true;
     line_open = 0;
     line_count = 0;
+    transcript_rows = 0;
     visible_handle_count = 0;
     last_root_w = 0;
     last_root_h = 0;
@@ -368,14 +475,22 @@ void Terminal::ResetState()
     sacx_done_reported = 0u;
     program_window_expected_visible = 0u;
     sacx_task_id = 0u;
+    app_terminal = 0u;
+    app_keyboard_focused = 0u;
+    app_event_head = app_event_count = 0u;
+    app_event_overflow = app_repeat_key = 0u;
+    app_resize_pending = 0u;
+    app_columns = app_rows = 0;
+    memset(app_held_keys, 0, sizeof(app_held_keys));
+    app_repeat_at = 0u;
     memset(&shell, 0, sizeof(shell));
     memset(&script, 0, sizeof(script));
 
     for (int i = 0; i < LINE_HISTORY_MAX; ++i)
     {
-        lines[i].len = 0;
-        lines[i].color = white;
-        lines[i].text[0] = 0;
+        Line(i).len = 0;
+        Line(i).color = white;
+        Line(i).text[0] = 0;
     }
 
     for (int i = 0; i < MAX_VISIBLE_LINES; ++i)
@@ -403,7 +518,9 @@ int Terminal::VisibleLineCapacity() const
 
 int Terminal::HistoryVisibleCapacity() const
 {
-    int capacity = VisibleLineCapacity() - 1;
+    const bool accepts_input = !sacx_active && (!script_active || dihos_script_waiting_input(&script));
+    const int editor_rows = InlineRows();
+    int capacity = VisibleLineCapacity() - (editor_rows ? editor_rows : accepts_input ? 1 : 0);
 
     if (capacity < 0)
         capacity = 0;
@@ -414,25 +531,197 @@ int Terminal::MaxTopLine() const
 {
     int capacity = HistoryVisibleCapacity();
 
-    if (line_count <= capacity)
+    if (transcript_rows <= capacity)
         return 0;
-    return line_count - capacity;
+    return transcript_rows - capacity;
 }
 
 int Terminal::IsAtBottom() const
 {
-    return view_top_line >= MaxTopLine();
+    return follow_output;
 }
 
 void Terminal::ScrollToBottom()
 {
+    follow_output = true;
     view_top_line = MaxTopLine();
 }
 
-void Terminal::LayoutInputBox(int placeholder_y)
+const char *Terminal::InputPrompt()
+{
+    if (sacx_active)
+        return nullptr;
+    if (script_active)
+        return dihos_script_waiting_input(&script) ? ScriptInputTail() : nullptr;
+    if (sac)
+        return sac->collecting ? "...> " : "sac> ";
+    if (tool_mode.kind != DIHOS_MODE_NONE)
+        return tool_mode.kind == DIHOS_MODE_DATA ? "data> " : "jobs> ";
+    return dihos_shell_session_prompt(&shell);
+}
+
+const char *Terminal::ScriptInputTail() const
+{
+    const char *prompt = dihos_script_input_prompt(&script);
+    while (const char *newline = strchr(prompt, '\n')) prompt = newline + 1;
+    return prompt;
+}
+
+uint32_t Terminal::InputMode() const
+{
+    return sac ? (uint32_t)DIHOS_MODE_SAC : tool_mode.kind;
+}
+
+dihos_mode_history *Terminal::ActiveModeHistory()
+{
+    switch (InputMode())
+    {
+    case DIHOS_MODE_SAC: return &subshell_history[0];
+    case DIHOS_MODE_DATA: return &subshell_history[1];
+    case DIHOS_MODE_JOBS: return &subshell_history[2];
+    default: return nullptr;
+    }
+}
+
+const char *Terminal::HistoryEntry(uint32_t index)
+{
+    if (const auto *history = ActiveModeHistory()) return dihos_mode_history_at(history, index);
+    return shell.history[index];
+}
+
+const char *Terminal::HistoryScript(const char *entry) const
+{
+    if (!sac || !entry) return nullptr;
+    const auto &history = subshell_history[0];
+    for (uint32_t i = 0; i < history.count; ++i)
+    {
+        const uint32_t index = (history.start + i) % DIHOS_MODE_HISTORY_CAP;
+        if (history.entries[index] == entry) return history_scripts[index];
+    }
+    return nullptr;
+}
+
+void Terminal::RememberModeLine(const char *line, bool multiline)
+{
+    auto *history = ActiveModeHistory();
+    if (!history) return;
+    char preview[DIHOS_MODE_HISTORY_LINE_CAP];
+    const char *const newest = sac && history->count ?
+        history_scripts[(history->start + history->count - 1u) % DIHOS_MODE_HISTORY_CAP] : nullptr;
+    if (multiline)
+    {
+        if (newest && !strcmp(newest, line)) { history->back = 0; return; }
+        uint32_t i = 0;
+        while (line[i] && line[i] != '\n' && i < sizeof(preview) - 5u)
+        {
+            preview[i] = line[i];
+            ++i;
+        }
+        memcpy(preview + i, " ...", 5u);
+    }
+    char *source = nullptr;
+    if (multiline)
+    {
+        const size_t length = strlen(line);
+        source = static_cast<char *>(pmem_alloc_pages((length + 4096u) / 4096u));
+        if (!source) { Warn("Could not keep this script in history."); return; }
+        memcpy(source, line, length + 1u);
+    }
+    const int index = dihos_mode_history_append(history, multiline ? preview : line, !multiline && !newest);
+    if (index < 0)
+    {
+        if (source) pmem_free_pages(source, (strlen(source) + 4096u) / 4096u);
+        return;
+    }
+    if (sac)
+    {
+        auto &old = history_scripts[index];
+        if (old) pmem_free_pages(old, (strlen(old) + 4096u) / 4096u);
+        old = source;
+    }
+}
+
+void Terminal::CompleteSubshell(const char *text, char *suffix, uint32_t cap) const
+{
+    if (!cap) return;
+    while (*text == ' ' || *text == '\t') ++text;
+    if (sac && sac->collecting && *text != ':') return;
+    char complete[DIHOS_SHELL_LINE_CAP];
+    if (dihos_shell_mode_complete(InputMode(), text, complete, sizeof(complete)))
+    {
+        strncpy(suffix, complete + strlen(text), cap - 1u);
+        suffix[cap - 1u] = 0;
+    }
+}
+
+int Terminal::GridColumns() const
+{
+    uint32_t step = font_ptr ? ktext_measure_line_px(font_ptr, "M", scale, 1) + 1u : 1u;
+    int cols = content_width / (int)step;
+    return cols > 0 ? cols : 1;
+}
+
+Terminal::TerminalLine &Terminal::Line(int position)
+{
+    return lines[(oldest_line + (uint32_t)position) % LINE_HISTORY_MAX];
+}
+
+const Terminal::TerminalLine &Terminal::Line(int position) const
+{
+    return lines[(oldest_line + (uint32_t)position) % LINE_HISTORY_MAX];
+}
+
+uint32_t Terminal::LineRow(int position) const
+{
+    return Line(position).row - row_origin;
+}
+
+void Terminal::ReflowRows(int first)
+{
+    const uint32_t columns = (uint32_t)(output_batch ? batch_columns : GridColumns());
+    const auto rows = [columns](const TerminalLine &line) {
+        return line.cells ? (line.cells + columns - 1u) / columns : 1u;
+    };
+    uint32_t next = first > 0 ? Line(first - 1).row + rows(Line(first - 1)) : row_origin;
+    for (int i = first; i < line_count; ++i)
+    {
+        Line(i).row = next;
+        next += rows(Line(i));
+    }
+    transcript_rows = (int)(next - row_origin);
+}
+
+int Terminal::LineAtRow(int row) const
+{
+    int first = 0, last = line_count;
+    while (first < last)
+    {
+        const int middle = first + (last - first) / 2;
+        if ((int)LineRow(middle) <= row)
+            first = middle + 1;
+        else
+            last = middle;
+    }
+    return first - 1;
+}
+
+const char *Terminal::GridPrompt(const char *prompt)
+{
+    uint32_t limit = (uint32_t)GridColumns() / 2u;
+    uint32_t length = (uint32_t)strlen(prompt);
+    if (length <= limit)
+        return prompt;
+    if (limit < 5u)
+        return "> ";
+    memcpy(grid_prompt, "...", 3u);
+    memcpy(grid_prompt + 3u, prompt + length - (limit - 3u), limit - 3u);
+    grid_prompt[limit] = 0;
+    return grid_prompt;
+}
+
+void Terminal::LayoutInputBox(int placeholder_y, const char *prompt)
 {
     kgfx_obj *root = 0;
-    const char *prompt = 0;
     uint32_t prompt_px = 0u;
     uint32_t input_w = 1u;
     uint32_t input_h = 1u;
@@ -445,23 +734,8 @@ void Terminal::LayoutInputBox(int placeholder_y)
     if (!root || root->kind != KGFX_OBJ_RECT)
         return;
 
-    if (sacx_active)
-    {
-        prompt = "sacx> ";
-    }
-    else if (script_active)
-    {
-        if (dihos_script_waiting_input(&script))
-            prompt = dihos_script_input_prompt(&script);
-        else
-            prompt = "";
-    }
-    else
-    {
-        prompt = dihos_shell_session_prompt(&shell);
-    }
     if (prompt && prompt[0])
-        prompt_px = ktext_measure_line_px(font_ptr, prompt, scale, 1);
+        prompt_px = ktext_measure_line_px(font_ptr, prompt, scale, 1) + 1u;
 
     if (root->u.rect.w > (uint32_t)(padding_x * 2) + prompt_px)
         input_w = root->u.rect.w - (uint32_t)(padding_x * 2) - prompt_px;
@@ -476,9 +750,11 @@ int Terminal::SyncLayoutFromWindow()
 {
     kgfx_obj *root = 0;
     int changed = 0;
-    int old_history_capacity = HistoryVisibleCapacity();
-    int old_visible_count = line_count - view_top_line;
-    int old_bottom_line = -1;
+    int was_at_bottom = IsAtBottom();
+    const int old_columns = GridColumns();
+    const int anchor_line = LineAtRow(view_top_line);
+    const int anchor_cell = anchor_line >= 0 ?
+        (view_top_line - (int)LineRow(anchor_line)) * old_columns : 0;
     int new_root_w = 0;
     int new_root_h = 0;
     int new_line_height = 1;
@@ -491,13 +767,6 @@ int Terminal::SyncLayoutFromWindow()
     root = kgfx_obj_ref(kwindow_root(window));
     if (!root || root->kind != KGFX_OBJ_RECT)
         return 0;
-
-    if (old_visible_count < 0)
-        old_visible_count = 0;
-    if (old_visible_count > old_history_capacity)
-        old_visible_count = old_history_capacity;
-    if (old_visible_count > 0)
-        old_bottom_line = view_top_line + old_visible_count - 1;
 
     new_root_w = (int)root->u.rect.w;
     new_root_h = (int)root->u.rect.h;
@@ -534,26 +803,15 @@ int Terminal::SyncLayoutFromWindow()
 
     if (changed)
     {
-        if (old_bottom_line >= 0)
-        {
-            int history_capacity = HistoryVisibleCapacity();
-            int new_top = 0;
-
-            if (history_capacity > 0)
-                new_top = old_bottom_line - history_capacity + 1;
-            else
-                new_top = line_count;
-
-            if (new_top < 0)
-                new_top = 0;
-            if (new_top > MaxTopLine())
-                new_top = MaxTopLine();
-            view_top_line = new_top;
-        }
-        else if (view_top_line > MaxTopLine())
-        {
+        const int new_columns = GridColumns();
+        if (old_columns != new_columns)
+            ReflowRows(0);
+        if (was_at_bottom)
+            ScrollToBottom();
+        else if (anchor_line >= 0)
+            view_top_line = (int)LineRow(anchor_line) + anchor_cell / new_columns;
+        if (view_top_line > MaxTopLine())
             view_top_line = MaxTopLine();
-        }
     }
     else if (view_top_line > MaxTopLine())
     {
@@ -568,16 +826,16 @@ void Terminal::DropOldestLine()
     if (line_count <= 0)
         return;
 
-    for (int i = 1; i < line_count; ++i)
-        lines[i - 1] = lines[i];
+    ReleaseRecord(Line(0).record);
+    ReleaseRecord(Line(0).table);
+    ReleaseRecord(Line(0).echo_style);
+    const int removed_rows = line_count > 1 ? (int)LineRow(1) : transcript_rows;
 
     --line_count;
-    lines[line_count].len = 0;
-    lines[line_count].color = white;
-    lines[line_count].text[0] = 0;
-
-    if (view_top_line > 0)
-        --view_top_line;
+    ++oldest_line;
+    row_origin += (uint32_t)removed_rows;
+    transcript_rows -= removed_rows;
+    view_top_line = view_top_line > removed_rows ? view_top_line - removed_rows : 0;
 
     if (visual_start_line > 0)
         --visual_start_line;
@@ -601,8 +859,20 @@ int Terminal::EnsureEditableLine(kcolor color)
     if (line_count >= LINE_HISTORY_MAX)
         return -1;
 
-    line = &lines[line_count++];
+    line = &Line(line_count++);
     line->len = 0;
+    line->cells = 0;
+    line->continued = 0u;
+    line->table_style = table_style;
+    line->result = current_result;
+    line->replay_excluded = replay_excluded;
+    line->table = presenting_table ? active_table : nullptr;
+    if (line->table) ++line->table->refs;
+    line->record = pending_record;
+    line->echo_style = nullptr;
+    pending_record = nullptr;
+    line->background = output_background;
+    line->row = row_origin + (uint32_t)transcript_rows++;
     line->color = color;
     line->text[0] = 0;
     line_open = 1;
@@ -617,7 +887,7 @@ int Terminal::EnsureVisibleHandle(int slot_idx)
         kgfx_obj *obj = 0;
 
         handle = kgfx_obj_add_text(font_ptr, "",
-                                   content_x, content_y, 0,
+                                   content_x, content_y, 1,
                                    white, 255,
                                    scale,
                                    1, 0,
@@ -647,13 +917,13 @@ void Terminal::RefreshVisibleLines()
     int history_capacity = 0;
     int visible_count = 0;
     int placeholder_slot = 0;
-    int first_history_slot = 0;
     int base_y = 0;
     int placeholder_y = 0;
 
     if (!font_ptr)
         return;
 
+    if (auto *cursor = kgfx_obj_ref(draft_cursor)) cursor->visible = 0;
     (void)SyncLayoutFromWindow();
     if (visual_active && visual_fullscreen)
     {
@@ -662,33 +932,9 @@ void Terminal::RefreshVisibleLines()
         return;
     }
 
-    if (sacx_active)
-    {
-        prompt = "sacx> ";
-    }
-    else if (script_active)
-    {
-        if (dihos_script_waiting_input(&script))
-            prompt = dihos_script_input_prompt(&script);
-        else
-            prompt = "";
-    }
-    else
-    {
-        prompt = dihos_shell_session_prompt(&shell);
-    }
-
-    if (input_box.idx >= 0)
-    {
-        uint8_t allow_input = ((!script_active || dihos_script_waiting_input(&script)) && !sacx_active) ? 1u : 0u;
-        ktextbox_set_enabled(input_box, allow_input);
-        if (!allow_input)
-        {
-            ktextbox_clear(input_box);
-            if (ktextbox_focused(input_box))
-                ktextbox_set_focus(input_box, 0u);
-        }
-    }
+    prompt = InputPrompt();
+    if (follow_output)
+        ScrollToBottom();
 
     if (view_top_line < 0)
         view_top_line = 0;
@@ -696,32 +942,60 @@ void Terminal::RefreshVisibleLines()
         view_top_line = MaxTopLine();
 
     total_slots = VisibleLineCapacity();
-    history_capacity = HistoryVisibleCapacity();
-    placeholder_slot = total_slots - 1;
-    base_y = content_y + content_height - (total_slots * line_height_px);
-    placeholder_y = base_y + (placeholder_slot * line_height_px);
-    visible_count = line_count - view_top_line;
+    const int editor_rows = InlineRows();
+    const bool show_prompt = !editor_rows && IsAtBottom() && prompt;
+    history_capacity = total_slots - (editor_rows ? editor_rows : show_prompt ? 1 : 0);
+    base_y = content_y;
+    visible_count = transcript_rows - view_top_line;
     if (visible_count < 0)
         visible_count = 0;
     if (visible_count > history_capacity)
         visible_count = history_capacity;
-    first_history_slot = placeholder_slot - visible_count;
-
-    if (placeholder_slot >= 0)
-        (void)EnsureVisibleHandle(placeholder_slot);
+    int line_index = LineAtRow(view_top_line);
+    const TableRecord *sticky = history_capacity >= 2 ? StickyHeader(line_index) : nullptr;
+    const bool pin_uses_history_row = sticky && visible_count == history_capacity;
+    if (sticky && !pin_uses_history_row) ++visible_count;
+    TerminalLine pinned_header = {};
+    if (sticky)
+    {
+        FormatHeader(sticky, pinned_header.text, sizeof(pinned_header.text));
+        pinned_header.len = (uint16_t)strlen(pinned_header.text);
+        pinned_header.table_style = 2u;
+        pinned_header.background = rgb(31, 57, 64);
+        pinned_header.color = rgb(160, 232, 221);
+    }
+    placeholder_slot = show_prompt ? visible_count : -1;
+    placeholder_y = base_y + (visible_count * line_height_px);
+    if (input_box.idx >= 0)
+    {
+        uint8_t allow_input = show_prompt && !sacx_active &&
+                              (!script_active || dihos_script_waiting_input(&script));
+        ktextbox_set_enabled(input_box, allow_input);
+        kgfx_obj *input_root = kgfx_obj_ref(ktextbox_root(input_box));
+        if (input_root)
+            input_root->visible = allow_input && active;
+        if (allow_input && kwindow_focused(window))
+            ktextbox_set_focus(input_box, 1u);
+    }
 
     for (int i = 0; i < visible_handle_count; ++i)
     {
+        if (row_backgrounds[i].idx >= 0)
+        {
+            kgfx_obj *background = kgfx_obj_ref(row_backgrounds[i]);
+            if (background) background->visible = 0;
+        }
         kgfx_obj *obj = kgfx_obj_ref(visible_handles[i]);
         if (obj)
             obj->visible = 0;
     }
 
+    const int columns = GridColumns();
     for (int i = 0; i < visible_count; ++i)
     {
         kgfx_obj *obj = 0;
         TerminalLine *line = 0;
-        int slot_idx = first_history_slot + i;
+        int slot_idx = i;
 
         if (!EnsureVisibleHandle(slot_idx))
             break;
@@ -730,9 +1004,63 @@ void Terminal::RefreshVisibleLines()
         if (!obj || obj->kind != KGFX_OBJ_TEXT)
             break;
 
-        line = &lines[view_top_line + i];
+        const bool pinned = i == 0 && sticky;
+        const int row = view_top_line + i - (sticky && !(follow_output && pin_uses_history_row));
+        if (!pinned)
+            while (line_index + 1 < line_count && (int)LineRow(line_index + 1) <= row)
+                ++line_index;
+        line = pinned ? &pinned_header : &Line(line_index);
+        const int start = pinned ? 0 : (row - (int)LineRow(line_index)) * columns;
+        int cell = 0, used = 0, shown = 0;
+        static const char *const tags[] = {
+            KTEXT_INLINE_COLOR_RESET, KTEXT_INLINE_COLOR("82DCCC"), KTEXT_INLINE_COLOR("C4A8F0"),
+            KTEXT_INLINE_COLOR("E6C484"), KTEXT_INLINE_COLOR("8DBAF3"), KTEXT_INLINE_COLOR("84909D")
+        };
+        uint8_t previous_style = 0u;
+        auto emit = [&](char ch, uint8_t style) {
+            if (cell++ < start || shown >= columns ||
+                (size_t)used + sizeof(KTEXT_INLINE_COLOR("FFFFFF")) >= sizeof(visible_text[i])) return;
+            if (style != previous_style)
+            {
+                const size_t bytes = strlen(tags[style]);
+                memcpy(visible_text[i] + used, tags[style], bytes);
+                used += (int)bytes;
+                previous_style = style;
+            }
+            ++shown;
+            visible_text[i][used++] = ch;
+        };
+        const TableRecord *echo = line->echo_style;
+        const uint32_t number = echo ? echo->first_line : 0u;
+        bool numeric_field = false;
+        for (uint16_t byte = 0; byte <= line->len && shown < columns; ++byte)
+        {
+            if (number && byte == echo->header.widths[0])
+            {
+                if (number != 1u)
+                    for (unsigned gap = 0; gap < 5u; ++gap) emit(' ', 5u);
+                int place = 10000;
+                int padding = 7;
+                while ((uint32_t)place > number) place /= 10;
+                for (; place; place /= 10, --padding) emit((char)('0' + (number / (uint32_t)place) % 10u), 5u);
+                while (padding--) emit(' ', 5u);
+            }
+            if (byte == line->len) break;
+            const uint8_t ch = (uint8_t)line->text[byte];
+            if ((ch & 0xc0u) == 0x80u) continue;
+            uint8_t style = echo ? (uint8_t)echo->payload[byte] : 0u;
+            if (line->table_style == 1u)
+            {
+                if (ch == ' ') numeric_field = false;
+                if (ch >= '0' && ch <= '9' && (!byte || line->text[byte - 1u] == ' '))
+                    numeric_field = true;
+                if (numeric_field) style = 3u;
+            }
+            emit(ch >= ' ' && ch <= '~' ? (char)ch : ch == '\t' ? ' ' : '?', style);
+        }
+        visible_text[i][used] = 0;
         obj->u.text.font = font_ptr;
-        obj->u.text.text = line->text;
+        obj->u.text.text = visible_text[i];
         obj->u.text.x = content_x;
         obj->u.text.y = base_y + (slot_idx * line_height_px);
         obj->u.text.scale = scale;
@@ -740,6 +1068,26 @@ void Terminal::RefreshVisibleLines()
         obj->u.text.line_spacing = 0;
         obj->u.text.align = KTEXT_ALIGN_LEFT;
         obj->fill = line->color;
+        if (line->table_style == 2u)
+        {
+            if (row_backgrounds[i].idx < 0)
+            {
+                row_backgrounds[i] = kgfx_obj_add_rect(content_x, obj->u.text.y, content_width,
+                                                      line_height_px, 0, line->background, 0);
+                kgfx_obj_set_parent(row_backgrounds[i], kwindow_root(window));
+                kgfx_obj_set_clip_to_parent(row_backgrounds[i], 1);
+            }
+            kgfx_obj *background = kgfx_obj_ref(row_backgrounds[i]);
+            if (background)
+            {
+                background->fill = line->background;
+                background->u.rect.x = content_x;
+                background->u.rect.y = obj->u.text.y;
+                background->u.rect.w = content_width;
+                background->u.rect.h = line_height_px;
+                background->visible = active ? 1u : 0u;
+            }
+        }
         obj->alpha = 255;
         obj->visible = active ? 1u : 0u;
         obj->clip_to_parent = 1;
@@ -747,6 +1095,7 @@ void Terminal::RefreshVisibleLines()
 
     if (placeholder_slot >= 0 && EnsureVisibleHandle(placeholder_slot))
     {
+        prompt = GridPrompt(prompt);
         kgfx_obj *obj = kgfx_obj_ref(visible_handles[placeholder_slot]);
         if (obj && obj->kind == KGFX_OBJ_TEXT)
         {
@@ -758,14 +1107,17 @@ void Terminal::RefreshVisibleLines()
             obj->u.text.char_spacing = 1;
             obj->u.text.line_spacing = 0;
             obj->u.text.align = KTEXT_ALIGN_LEFT;
-            obj->fill = yellow_green;
+            obj->fill = rgb(123, 218, 199);
             obj->alpha = 255;
             obj->visible = active ? 1u : 0u;
             obj->clip_to_parent = 1;
         }
     }
 
-    LayoutInputBox(placeholder_y);
+    if (show_prompt)
+        LayoutInputBox(placeholder_y, prompt);
+    if (editor_rows)
+        DrawInlineEditor(visible_count, editor_rows);
 }
 
 void Terminal::Initialize(kfont *font, const char *title, int new_slot_index)
@@ -790,10 +1142,41 @@ void Terminal::Initialize(kfont *font, const char *title, int new_slot_index)
     io.clear = terminal_session_clear;
     io.console_text = terminal_session_console_text;
     io.set_title = terminal_session_set_title;
+    io.columns = [](void *user) -> uint32_t {
+        return (uint32_t)static_cast<Terminal *>(user)->GridColumns();
+    };
+    io.foreground = [](const char *raw, const char *friendly, const char *arg_raw,
+                       const char *arg_friendly, void *user) {
+        return static_cast<Terminal *>(user)->LaunchForeground(raw, friendly, arg_raw, arg_friendly);
+    };
+    io.table = [](const char *text, uint8_t header, void *user) {
+        static_cast<Terminal *>(user)->PrintTable(text, header != 0u);
+    };
+    io.present_table = [](const char *text, const dihos_table_column *columns, uint32_t count,
+                          const char *const *values, void *user) {
+        static_cast<Terminal *>(user)->PresentTable(text, columns, count, values);
+    };
+    io.page = [](const char *path, const char *text, uint32_t length, void *user) {
+        return static_cast<Terminal *>(user)->OpenPage(path, text, length);
+    };
+    io.replay = [](uint32_t selector, dihos_replay_buffer *out, void *user) {
+        return static_cast<Terminal *>(user)->ReplayOutput(selector, out);
+    };
+    io.mode = [](uint32_t kind, const char *path, void *user) {
+        return static_cast<Terminal *>(user)->OpenToolMode(kind, path);
+    };
+    io.colored = [](const char *text, uint32_t fg, uint32_t bg, void *user) {
+        static_cast<Terminal *>(user)->PrintColored(text, fg, bg);
+    };
     io.user = this;
     dihos_shell_session_init(&shell, &io);
 
-    font_ptr = font;
+    if (font)
+    {
+        grid_font = *font;
+        grid_font.fixed_advance = 1u;
+        font_ptr = &grid_font;
+    }
     window = kwindow_create(x, y, width, height, z + new_slot_index, font_ptr, title ? title : "Terminal", &window_style);
     if (window.idx < 0)
         return;
@@ -817,6 +1200,13 @@ void Terminal::Initialize(kfont *font, const char *title, int new_slot_index)
         if (input_box.idx >= 0)
         {
             kgfx_obj_set_parent(ktextbox_root(input_box), kwindow_root(window));
+            ktextbox_set_decoration(input_box, [](const char *text, uint8_t *styles, char *suffix,
+                                                  uint32_t cap, void *user) {
+                static_cast<Terminal *>(user)->DecorateInput(text, styles, suffix, cap);
+            });
+            ktextbox_set_paste_callback(input_box, [](const char *text, uint32_t first, uint32_t last, void *user) {
+                return static_cast<Terminal *>(user)->PasteIntoSacPrompt(text, first, last);
+            });
             ktextbox_set_focus(input_box, 1);
         }
     }
@@ -840,9 +1230,13 @@ void Terminal::Initialize(kfont *font, const char *title, int new_slot_index)
 void Terminal::Clear()
 {
     terminal_log_flush_pending();
+    ClearRecords();
+    row_origin = 0u;
     line_count = 0;
+    transcript_rows = 0;
     line_open = 0;
     view_top_line = 0;
+    follow_output = true;
     if (input_box.idx >= 0)
         ktextbox_clear(input_box);
     RefreshVisibleLines();
@@ -850,9 +1244,13 @@ void Terminal::Clear()
 
 void Terminal::ClearNoFlush()
 {
+    ClearRecords();
+    row_origin = 0u;
     line_count = 0;
+    transcript_rows = 0;
     line_open = 0;
     view_top_line = 0;
+    follow_output = true;
     if (input_box.idx >= 0)
         ktextbox_clear(input_box);
     RefreshVisibleLines();
@@ -860,8 +1258,7 @@ void Terminal::ClearNoFlush()
 
 void Terminal::SubmitInput(const char *text)
 {
-    const char *prompt = dihos_shell_session_prompt(&shell);
-    const char *script_prompt = 0;
+    const char *prompt = InputPrompt();
     char echoed[DIHOS_SHELL_PROMPT_CAP + DIHOS_SHELL_LINE_CAP];
     char submitted[DIHOS_SHELL_LINE_CAP];
 
@@ -871,23 +1268,32 @@ void Terminal::SubmitInput(const char *text)
         strncpy(submitted, text, sizeof(submitted) - 1u);
     submitted[sizeof(submitted) - 1u] = 0;
 
-    if (input_box.idx >= 0)
-        ktextbox_clear(input_box);
+    if (sac && !script_active && !sac->collecting &&
+        (kinput_key_down(KEY_LCTRL) || kinput_key_down(KEY_RCTRL)))
+    {
+        OpenInlineDraft(submitted[0] || !sac->draft_length ? submitted : nullptr, true);
+        return;
+    }
 
     if (script_active && dihos_script_waiting_input(&script))
     {
         ksb builder;
-        script_prompt = dihos_script_input_prompt(&script);
         ksb_init(&builder, echoed, sizeof(echoed));
-        if (script_prompt && script_prompt[0])
-            ksb_puts(&builder, script_prompt);
+        ksb_puts(&builder, ScriptInputTail());
         ksb_puts(&builder, submitted);
+        if (dihos_script_submit_input(&script, submitted))
+        {
+            Error("SAC could not store the input.");
+            return;
+        }
+        if (input_box.idx >= 0) ktextbox_clear(input_box);
+        line_open = 0;
+        replay_excluded = true;
         Print(echoed);
-
-        (void)dihos_script_submit_input(&script, submitted);
-        RefreshVisibleLines();
+        replay_excluded = false;
         return;
     }
+    if (input_box.idx >= 0) ktextbox_clear(input_box);
 
     if (sacx_active)
     {
@@ -896,77 +1302,379 @@ void Terminal::SubmitInput(const char *text)
         return;
     }
 
-    if (!submitted[0])
+    PrintInputEcho(prompt, submitted);
+    if (++last_result == 0u) ++last_result;
+    current_result = last_result;
+
+    if (ActiveModeHistory())
     {
-        RefreshVisibleLines();
-        return;
+        const char *command = submitted;
+        while (*command == ' ' || *command == '\t') ++command;
+        RememberModeLine(strcmp(command, "quit") == 0 ? nullptr : submitted);
     }
-
+    if (sac)
+        HandleSacInput(submitted);
+    else if (tool_mode.kind != DIHOS_MODE_NONE)
     {
-        ksb builder;
-        ksb_init(&builder, echoed, sizeof(echoed));
-        if (prompt && prompt[0])
-            ksb_puts(&builder, prompt);
-        ksb_puts(&builder, submitted);
+        if (dihos_shell_mode_execute(&shell, &tool_mode, submitted) == 1)
+            dihos_shell_mode_close(&tool_mode);
     }
-
-    Print(echoed);
-
-    (void)dihos_shell_session_execute_line(&shell, submitted);
+    else if (submitted[0])
+        (void)dihos_shell_execute_interactive(&shell, submitted);
+    current_result = 0u;
+    line_open = 0;
     RefreshVisibleLines();
 }
 
-void Terminal::WriteStyledText(const char *text, kcolor color, int force_new_line)
+#include "terminal_sac_input.inc"
+
+static const char *style_shell_input(const char *text, uint8_t *styles, bool grouped)
 {
-    int was_at_bottom = 0;
-
-    if (!font_ptr || !text)
-        return;
-
-    (void)SyncLayoutFromWindow();
-    was_at_bottom = IsAtBottom();
-
-    if (force_new_line)
-        line_open = 0;
-
-    while (*text)
+    uint32_t word = 0u, offset = 0u;
+    const char *prefix = text;
+    while (text[offset])
     {
-        int idx = 0;
-        TerminalLine *line = 0;
-
-        if (*text == '\n')
+        const char ch = text[offset];
+        if (ch == ' ' || ch == '\t') { ++offset; continue; }
+        if (ch == '|' || ch == '&' || ch == ';' || ch == '>')
         {
-            line_open = 0;
-            ++text;
+            styles[offset++] = 3u;
+            word = 0u;
+            prefix = text + offset;
             continue;
         }
-
-        idx = EnsureEditableLine(color);
-        if (idx < 0)
-            break;
-
-        line = &lines[idx];
-        while (*text && *text != '\n')
+        if (word == 0u && ch == '^')
         {
-            if (line->len < LINE_TEXT_CAP - 1)
+            uint32_t end = offset + 1u;
+            if (text[end] == '^') ++end;
+            else while (text[end] >= '0' && text[end] <= '9') ++end;
+            if (!text[end] || text[end] == ' ' || text[end] == '\t')
             {
-                line->text[line->len++] = *text;
-                line->text[line->len] = 0;
+                while (offset < end) styles[offset++] = 3u;
+                prefix = text + offset;
+                continue;
             }
-            ++text;
         }
-
-        if (*text == '\n')
+        const uint32_t begin = offset;
+        uint32_t equal = 0u;
+        char quote = 0;
+        while (text[offset])
         {
-            line_open = 0;
-            ++text;
+            const char c = text[offset];
+            if (!quote && (c == ' ' || c == '\t' || c == '|' || c == '&' || c == ';' || c == '>'))
+                break;
+            if (!quote && c == '=' && !equal) equal = offset + 1u;
+            if (c == '\\' && text[offset + 1u])
+            {
+                styles[offset++] = quote ? 2u : 0u;
+                styles[offset++] = quote ? 2u : 0u;
+                continue;
+            }
+            if (c == quote)
+            {
+                styles[offset++] = 2u;
+                quote = 0;
+                continue;
+            }
+            if (!quote && (c == '"' || c == '\''))
+                quote = c;
+            styles[offset++] = quote ? 2u : 0u;
+        }
+        if (word == 0u || (word == 1u && grouped))
+        {
+            for (uint32_t i = begin; i < offset; ++i)
+                if (!styles[i]) styles[i] = 1u;
+        }
+        if (equal)
+            for (uint32_t i = begin; i < equal; ++i)
+                if (!styles[i]) styles[i] = 4u;
+        ++word;
+    }
+
+    return prefix;
+}
+
+void Terminal::DecorateInput(const char *text, uint8_t *styles, char *suggestion, uint32_t cap)
+{
+    if (script_active) return;
+    if (sac)
+    {
+        style_sac_input(text, styles);
+        CompleteSubshell(text, suggestion, cap);
+        return;
+    }
+    const char *prefix = style_shell_input(text, styles, tool_mode.kind == DIHOS_MODE_NONE);
+    if (tool_mode.kind != DIHOS_MODE_NONE)
+    {
+        CompleteSubshell(text, suggestion, cap);
+        return;
+    }
+    if (!cap) return;
+    while (*prefix == ' ' || *prefix == '\t') ++prefix;
+    char complete[DIHOS_SHELL_LINE_CAP];
+    if (dihos_shell_complete(prefix, complete, sizeof(complete)))
+    {
+        strncpy(suggestion, complete + strlen(prefix), cap - 1u);
+        suggestion[cap - 1u] = 0;
+    }
+}
+
+void Terminal::PrintInputEcho(const char *prompt, const char *text, bool numbered)
+{
+    if (terminal_quiet) return;
+    uint8_t single_line_styles[DIHOS_SHELL_LINE_CAP];
+    uint8_t *styles = numbered ? sac->draft_styles : single_line_styles;
+    memset(styles, 0, strlen(text));
+    if (sac) style_sac_input(text, styles);
+    else style_shell_input(text, styles, tool_mode.kind == DIHOS_MODE_NONE);
+
+    BeginOutputBatch();
+    line_open = 0;
+    replay_excluded = true;
+    const uint32_t prefix = prompt ? (uint32_t)strlen(prompt) : 0u;
+    if (prefix)
+    {
+        terminal_log_write_text("", prompt, 0);
+        WriteStyledText(prompt, white, 0, nullptr, prefix);
+    }
+    terminal_log_write_text("", text, 1);
+    WriteStyledText(text, white, 1, styles, prefix, numbered);
+    replay_excluded = false;
+    EndOutputBatch();
+}
+
+void Terminal::PrintTable(const char *text, bool header)
+{
+    if (terminal_quiet) return;
+    terminal_log_write_text("", text, 0);
+    line_open = 0;
+    table_style = header ? 2u : 1u;
+    output_background = rgb(31, 57, 64);
+    WriteStyledText(text, header ? rgb(160, 232, 221) : white, 0);
+    table_style = 0u;
+}
+
+void Terminal::PrintColored(const char *text, uint32_t fg, uint32_t bg)
+{
+    if (terminal_quiet) return;
+    terminal_log_write_text("", text, 1);
+    line_open = 0;
+    const kcolor foreground = fg < 0x1000000u ? rgb(fg >> 16, fg >> 8, fg) : white;
+    if (bg < 0x1000000u)
+    {
+        table_style = 2u;
+        output_background = rgb(bg >> 16, bg >> 8, bg);
+    }
+    WriteStyledText(text, foreground, 1);
+    table_style = 0u;
+}
+
+int Terminal::LaunchForeground(const char *raw, const char *friendly,
+                               const char *arg_raw, const char *arg_friendly)
+{
+    if (ProgramActive() || visual_active || !Visible())
+        return -1;
+    if (raw)
+        return StartProgramWithArg(raw, friendly, arg_raw, arg_friendly, TERMINAL_OPEN_FLAG_FOREGROUND);
+
+    const uint64_t pages = (sizeof(*sac) + 4095u) / 4096u;
+    sac = static_cast<SacSession *>(pmem_alloc_pages(pages));
+    if (!sac)
+        return -1;
+    memset(sac, 0, sizeof(*sac));
+    dihos_shell_session_init(&sac->session, &shell.io);
+    strncpy(sac->session.cwd, shell.cwd, sizeof(sac->session.cwd) - 1u);
+    return 0;
+}
+
+void Terminal::ExitSacMode()
+{
+    if (!sac)
+        return;
+    pmem_free_pages(sac, (sizeof(*sac) + 4095u) / 4096u);
+    sac = nullptr;
+}
+
+void Terminal::HandleSacInput(const char *text)
+{
+    if (!sac)
+        return;
+    while (*text == ' ' || *text == '\t') ++text;
+    if (sac->collecting && strcmp(text, ":cancel") == 0)
+    {
+        sac->collecting = false;
+        sac->snippet_length = 0;
+        return;
+    }
+    if (sac->collecting && strcmp(text, ":submit") != 0)
+    {
+        const uint32_t length = (uint32_t)strlen(text);
+        if (length + sac->snippet_length + 2u > sizeof(sac->snippet))
+        {
+            Warn("SAC snippet is full. Use :submit or :cancel.");
+            return;
+        }
+        memcpy(sac->snippet + sac->snippet_length, text, length);
+        sac->snippet_length += length;
+        sac->snippet[sac->snippet_length++] = '\n';
+        sac->snippet[sac->snippet_length] = 0;
+        return;
+    }
+
+    if (!sac->collecting)
+    {
+        if (!*text) return;
+        if (strcmp(text, "quit") == 0)
+        {
+            ExitSacMode();
+            return;
+        }
+        if (strcmp(text, "help") == 0)
+        {
+            dihos_shell_sac_help(&sac->session);
+            return;
+        }
+        if (strcmp(text, "status") == 0)
+        {
+            char value[16];
+            terminal_i32_to_dec(sac->status, value, sizeof(value));
+            Print(value);
+            return;
+        }
+        if (strcmp(text, ":begin") == 0)
+        {
+            sac->collecting = true;
+            sac->snippet_length = 0;
+            sac->snippet[0] = 0;
+            return;
         }
     }
 
-    if (was_at_bottom)
-        ScrollToBottom();
+    const bool file = !sac->collecting &&
+        (strcmp(text, "run") == 0 || strncmp(text, "run ", 4) == 0 || strncmp(text, "run\t", 4) == 0);
+    int result = -1;
+    if (file)
+    {
+        char command[DIHOS_SHELL_LINE_CAP], raw[DIHOS_SHELL_PATH_CAP], friendly[DIHOS_SHELL_PATH_CAP];
+        const char *args[DIHOS_SCRIPT_MAX_ARGS + 2u];
+        strncpy(command, text, sizeof(command) - 1u);
+        command[sizeof(command) - 1u] = 0;
+        const int count = dihos_shell_parse_words(command, args, sizeof(args) / sizeof(args[0]));
+        if (count < 2 || !has_extension(args[1], ".sac") ||
+            dihos_path_resolve_raw(sac->session.cwd, args[1], friendly, sizeof(friendly), raw, sizeof(raw)) != 0)
+            Error("usage: run <path.sac> [args...]");
+        else
+            result = dihos_script_load_file_with_args(&script, &sac->session, raw, friendly, "", args + 2, (uint32_t)count - 2u);
+    }
+    else
+        result = dihos_script_load_text(&script, &sac->session, sac->collecting ? sac->snippet : text,
+                                        sac->vars, sac->var_count);
+    if (!result && sac->collecting) RememberModeLine(sac->snippet, true);
+    sac->collecting = false;
+    sac->snippet_length = 0;
+    if (result != 0)
+    {
+        sac->status = result;
+        return;
+    }
+    sac->interactive_run = !file;
+    sac->run_result = current_result;
+    script_active = 1u;
+    script_done_reported = 0u;
+    program_window_expected_visible = 1u;
+}
 
-    RefreshVisibleLines();
+void Terminal::BeginOutputBatch()
+{
+    (void)SyncLayoutFromWindow();
+    batch_columns = GridColumns();
+    output_batch = true;
+    output_changed = false;
+}
+
+void Terminal::EndOutputBatch()
+{
+    output_batch = false;
+    if (output_changed) RefreshVisibleLines();
+}
+
+void Terminal::WriteStyledText(const char *text, kcolor color, int force_new_line,
+                               const uint8_t *styles, uint32_t prompt_bytes, bool numbered)
+{
+    if (!font_ptr || !text) return;
+
+    if (!output_batch) (void)SyncLayoutFromWindow();
+    const bool was_at_bottom = IsAtBottom();
+    const int columns = output_batch ? batch_columns : GridColumns();
+    uint32_t number = numbered ? 1u : 0u;
+    auto append_cells = [&](TerminalLine &line, uint16_t cells) {
+        const int previous = line.cells ? (line.cells - 1) / columns : 0;
+        line.cells += cells;
+        transcript_rows += (line.cells - 1) / columns - previous;
+    };
+    auto assign_number = [&](TerminalLine &line, uint32_t number) {
+        if (!line.echo_style || !number || line.echo_style->first_line) return;
+        line.echo_style->first_line = number;
+        line.echo_style->header.widths[0] = (uint8_t)(number == 1u ? prompt_bytes : 0u);
+        append_cells(line, number == 1u ? 7u : 12u);
+    };
+
+    if (line_open)
+    {
+        const kcolor previous = Line(line_count - 1).color;
+        if (previous.r != color.r || previous.g != color.g || previous.b != color.b ||
+            Line(line_count - 1).result != current_result ||
+            Line(line_count - 1).replay_excluded != replay_excluded)
+            line_open = 0;
+    }
+
+    bool start_of_line = true;
+    for (const char *p = text; *p; ++p)
+    {
+        if (*p == '\r' && p[1] == '\n')
+            continue;
+        if (line_open && Line(line_count - 1).len == LINE_TEXT_CAP - 1 && *p != '\n')
+        {
+            Line(line_count - 1).continued = 1u;
+            line_open = 0;
+        }
+        const int idx = EnsureEditableLine(color);
+        if (idx < 0)
+            break;
+        TerminalLine &line = Line(idx);
+        if ((styles || prompt_bytes) && !line.echo_style)
+        {
+            line.echo_style = AllocateRecord();
+            if (line.echo_style)
+            {
+                line.echo_style->first_line = 0u;
+                memset(line.echo_style->payload, 0, line.len);
+            }
+        }
+        if (start_of_line) assign_number(line, number);
+        start_of_line = *p == '\n';
+        if (start_of_line)
+        {
+            if (number) ++number;
+            line_open = 0;
+            continue;
+        }
+        if (line.echo_style)
+            line.echo_style->payload[line.len] = styles ? (char)styles[p - text] : 1;
+        line.text[line.len++] = *p;
+        line.text[line.len] = 0;
+        if (((uint8_t)*p & 0xc0u) != 0x80u)
+            append_cells(line, 1u);
+    }
+    if (force_new_line && (!*text || text[strlen(text) - 1u] != '\n'))
+    {
+        (void)EnsureEditableLine(color);
+        line_open = 0;
+    }
+    if (was_at_bottom) ScrollToBottom();
+
+    if (output_batch) output_changed = true;
+    else RefreshVisibleLines();
 }
 
 void Terminal::PrintInline(const char *text)
@@ -1002,7 +1710,11 @@ void Terminal::Error(const char *text)
         return;
 
     terminal_log_write_text("[ERROR] ", text, 1);
+    const bool old_exclusion = replay_excluded;
+    replay_excluded = true;
+    line_open = 0;
     WriteStyledText(text, red, 1);
+    replay_excluded = old_exclusion;
 }
 
 void Terminal::Success(const char *text)
@@ -1025,24 +1737,24 @@ int Terminal::CopyConsoleText(char *out, uint32_t cap) const
 
     out[0] = 0;
     for (int i = 0; i < line_count; ++i)
-        total += (uint32_t)lines[i].len + 1u;
+        total += (uint32_t)Line(i).len + (Line(i).continued ? 0u : 1u);
 
     if (total + 1u > cap)
         skip = total - (cap - 1u);
 
     for (int i = 0; i < line_count && len + 1u < cap; ++i)
     {
-        for (uint32_t j = 0u; j < lines[i].len && len + 1u < cap; ++j)
+        for (uint32_t j = 0u; j < Line(i).len && len + 1u < cap; ++j)
         {
             if (skip)
             {
                 --skip;
                 continue;
             }
-            out[len++] = lines[i].text[j];
+            out[len++] = Line(i).text[j];
         }
 
-        if (len + 1u < cap)
+        if (!Line(i).continued && len + 1u < cap)
         {
             if (skip)
             {
@@ -1096,8 +1808,14 @@ void Terminal::VisualResetState()
 
 void Terminal::VisualHideNormalObjects()
 {
+    if (auto *cursor = kgfx_obj_ref(draft_cursor)) cursor->visible = 0;
     for (int i = 0; i < visible_handle_count; ++i)
     {
+        if (row_backgrounds[i].idx >= 0)
+        {
+            kgfx_obj *background = kgfx_obj_ref(row_backgrounds[i]);
+            if (background) background->visible = 0;
+        }
         kgfx_obj *obj = kgfx_obj_ref(visible_handles[i]);
         if (obj)
             obj->visible = 0u;
@@ -1105,7 +1823,6 @@ void Terminal::VisualHideNormalObjects()
 
     if (input_box.idx >= 0)
     {
-        ktextbox_clear(input_box);
         ktextbox_set_focus(input_box, 0u);
         ktextbox_set_enabled(input_box, 0u);
         kgfx_obj *root = kgfx_obj_ref(ktextbox_root(input_box));
@@ -1193,11 +1910,15 @@ int Terminal::VisualEnsureInlineSurface()
         visual_reserved_rows = new_rows;
         for (int i = 0; i < new_rows && line_count < LINE_HISTORY_MAX; ++i)
         {
-            TerminalLine *line = &lines[line_count++];
-            line->len = 0;
+            TerminalLine *line = &Line(line_count++);
+            *line = {};
+            line->replay_excluded = true;
+            line->continued = 0u;
+            line->table_style = 0u;
             line->color = white;
             line->text[0] = 0;
         }
+        ReflowRows(visual_start_line);
         ScrollToBottom();
     }
 
@@ -1376,7 +2097,7 @@ void Terminal::VisualPresentInline()
         TerminalLine *line = 0;
         if (line_idx < 0 || line_idx >= line_count)
             continue;
-        line = &lines[line_idx];
+        line = &Line(line_idx);
         line->len = 0;
         line->color = white;
         for (int col = 0; col < visual_cols && line->len + 1 < LINE_TEXT_CAP; ++col)
@@ -1387,8 +2108,11 @@ void Terminal::VisualPresentInline()
         while (line->len > 0 && line->text[line->len - 1u] == ' ')
             --line->len;
         line->text[line->len] = 0;
+        line->cells = line->len;
     }
 
+    if (visual_start_line >= 0)
+        ReflowRows(visual_start_line);
     if (was_at_bottom)
         ScrollToBottom();
     visual_dirty = 0u;
@@ -1435,7 +2159,7 @@ void Terminal::VisualEnd()
     visual_fullscreen = 0u;
     visual_start_line = -1;
     visual_reserved_rows = 0;
-    if (was_fullscreen)
+    if (was_fullscreen && visual_title[0] && !foreground_app)
         SetTitle("Terminal");
     if (visual_image.idx >= 0)
     {
@@ -1622,7 +2346,7 @@ int Terminal::Initialized() const
 
 int Terminal::ProgramActive() const
 {
-    return (script_active || sacx_active) ? 1 : 0;
+    return (script_active || sacx_active || sac || picker || pager || tool_mode.kind != DIHOS_MODE_NONE) ? 1 : 0;
 }
 
 int Terminal::ScriptActive() const
@@ -1632,8 +2356,18 @@ int Terminal::ScriptActive() const
 
 int Terminal::CancelProgramIfClosed()
 {
-    if (!ProgramActive())
+    if (!script_active && !sacx_active)
+    {
+        if (!Visible())
+        {
+            ExitSacMode();
+            dihos_shell_mode_close(&tool_mode);
+            if (picker) ClosePicker();
+            if (pager) ClosePage();
+            program_window_expected_visible = 0u;
+        }
         return 0;
+    }
 
     if (!program_window_expected_visible || Visible())
         return 0;
@@ -1643,10 +2377,12 @@ int Terminal::CancelProgramIfClosed()
         script_active = 0u;
         script_done_reported = 1u;
         memset(&script, 0, sizeof(script));
+        ExitSacMode();
     }
 
     if (sacx_active)
     {
+        EndAppTerminal();
         if (sacx_task_id)
         {
             (void)sacx_runtime_task_cancel(sacx_task_id, -1, "closed");
@@ -1664,8 +2400,9 @@ int Terminal::CancelProgramIfClosed()
         ktextbox_set_focus(input_box, 0u);
         ktextbox_set_enabled(input_box, 1u);
     }
-    if (window.idx >= 0)
+    if (window.idx >= 0 && !foreground_app)
         kwindow_set_title(window, "Terminal");
+    foreground_app = false;
     return 1;
 }
 
@@ -1683,6 +2420,7 @@ int Terminal::StartProgramWithArg(const char *raw_path, const char *friendly_pat
     char title[96];
     ksb builder;
     uint8_t no_window = (launch_flags & TERMINAL_OPEN_FLAG_NO_WINDOW) ? 1u : 0u;
+    const bool here = (launch_flags & TERMINAL_OPEN_FLAG_FOREGROUND) != 0u;
 
     if (!raw_path || !raw_path[0])
         return -1;
@@ -1703,14 +2441,18 @@ int Terminal::StartProgramWithArg(const char *raw_path, const char *friendly_pat
         ksb_puts(&builder, ": ");
         ksb_puts(&builder, friendly_path);
     }
-    kwindow_set_title(window, title);
-
-    ClearNoFlush();
-    PrintInline("launching ");
-    Print(friendly_path && friendly_path[0] ? friendly_path : raw_path);
+    if (!here)
+    {
+        kwindow_set_title(window, title);
+        ClearNoFlush();
+        PrintInline("launching ");
+        Print(friendly_path && friendly_path[0] ? friendly_path : raw_path);
+    }
 
     io.print = terminal_session_print;
-    io.set_console_visible = terminal_session_console_visible;
+    io.set_console_visible = here ? nullptr : terminal_session_console_visible;
+    io.terminal = terminal_session_app_terminal;
+    io.quiet_lifecycle = here;
     io.user = this;
     if (sacx_runtime_launch_ex(raw_path, friendly_path, arg_raw_path, arg_friendly_path, &io, &task_id) != 0)
     {
@@ -1730,6 +2472,7 @@ int Terminal::StartProgramWithArg(const char *raw_path, const char *friendly_pat
     sacx_active = 1u;
     sacx_done_reported = 0u;
     sacx_task_id = task_id;
+    foreground_app = here;
     if (no_window)
         SetWindowVisible(0u);
     else
@@ -1788,20 +2531,68 @@ int Terminal::StartScript(const char *raw_path, const char *friendly_path, uint3
 void Terminal::UpdateScript()
 {
     char status[16];
-    int was_waiting = 0;
-
     if (!script_active)
         return;
 
     if (CancelProgramIfClosed())
         return;
 
-    was_waiting = dihos_script_waiting_input(&script);
-    (void)dihos_script_step(&script, DIHOS_SCRIPT_STEP_BUDGET);
-    if (!was_waiting && dihos_script_waiting_input(&script))
+    if (dihos_script_waiting_input(&script) ||
+        (script.waiting_sleep && dihos_time_ticks() < script.sleep_until_tick)) return;
+    const uint32_t previous_result = current_result;
+    if (sac) current_result = sac->run_result;
+    BeginOutputBatch();
+    const uint64_t started = dihos_time_monotonic_ms();
+    for (unsigned step = 0; step < 24u; ++step)
+    {
+        if (dihos_script_step(&script, 1u) != 0 || dihos_script_waiting_input(&script) ||
+            script.waiting_sleep || dihos_time_monotonic_ms() - started >= 2u)
+            break;
+    }
+    current_result = previous_result;
+    EndOutputBatch();
+    if (dihos_script_waiting_input(&script))
+    {
+        const char *full = dihos_script_input_prompt(&script);
+        const char *tail = ScriptInputTail();
+        if (tail != full)
+        {
+            char leading[sizeof(script.input_prompt)];
+            const size_t length = (size_t)(tail - full);
+            memcpy(leading, full, length);
+            leading[length] = 0;
+            const bool old_exclusion = replay_excluded;
+            replay_excluded = true;
+            line_open = 0;
+            PrintInline(leading);
+            replay_excluded = old_exclusion;
+        }
+        ScrollToBottom();
         RefreshVisibleLines();
+    }
     if (!dihos_script_finished(&script))
         return;
+
+    if (sac)
+    {
+        sac->status = dihos_script_exit_status(&script);
+        if (sac->interactive_run)
+        {
+            sac->var_count = script.var_count;
+            memcpy(sac->vars, script.vars, sac->var_count * sizeof(*sac->vars));
+        }
+        if (dihos_script_exit_text(&script)[0])
+        {
+            current_result = sac->run_result;
+            Print(dihos_script_exit_text(&script));
+            current_result = previous_result;
+        }
+        script_active = 0u;
+        script_done_reported = 1u;
+        program_window_expected_visible = 0u;
+        RefreshVisibleLines();
+        return;
+    }
 
     script_active = 0u;
     program_window_expected_visible = 0u;
@@ -1837,9 +2628,12 @@ void Terminal::UpdateSacx()
     if (sacx_runtime_task_status(sacx_task_id, &st) != 0)
     {
         sacx_active = 0u;
+        EndAppTerminal();
         sacx_done_reported = 1u;
         program_window_expected_visible = 0u;
         sacx_task_id = 0u;
+        foreground_app = false;
+        RefreshVisibleLines();
         return;
     }
 
@@ -1847,10 +2641,23 @@ void Terminal::UpdateSacx()
         return;
 
     sacx_active = 0u;
+    EndAppTerminal();
     program_window_expected_visible = 0u;
     if (sacx_done_reported)
         return;
 
+    if (foreground_app)
+    {
+        if (st.state == SACX_TASK_FAULTED || st.exit_status != 0)
+            Error(st.message[0] ? st.message : "Terminal app stopped unexpectedly.");
+        (void)sacx_runtime_task_release(sacx_task_id);
+        sacx_task_id = 0u;
+        foreground_app = false;
+        sacx_done_reported = 1u;
+        RefreshVisibleLines();
+        return;
+    }
+    foreground_app = false;
     terminal_i32_to_dec(st.exit_status, status_text, sizeof(status_text));
     if (st.state == SACX_TASK_FAULTED)
     {
@@ -1877,6 +2684,344 @@ void Terminal::UpdateSacx()
     RefreshVisibleLines();
 }
 
+void Terminal::EndAppTerminal()
+{
+    if (!app_terminal)
+        return;
+    app_terminal = 0u;
+    app_keyboard_focused = 0u;
+    app_event_head = app_event_count = 0u;
+    app_event_overflow = app_repeat_key = 0u;
+    app_resize_pending = 0u;
+    VisualEnd();
+}
+
+void Terminal::QueueAppEvent(sacx_terminal_event event)
+{
+    if (app_event_count == APP_EVENT_CAP)
+    {
+        app_event_head = app_event_count = 0u;
+        app_event_overflow = 1u;
+    }
+    app_events[(app_event_head + app_event_count) % APP_EVENT_CAP] = event;
+    ++app_event_count;
+}
+
+static int terminal_file_hash(const char *path, uint64_t *hash, uint32_t *length)
+{
+    KFile file;
+    if (kfile_open(&file, path, KFILE_READ) != 0)
+        return -1;
+    const uint64_t size = kfile_size(&file);
+    uint8_t bytes[1024];
+    uint64_t digest = 14695981039346656037ull;
+    uint32_t read = 0;
+    int result = size <= SACX_TERMINAL_FILE_CAP ? 0 : -1;
+    while (result == 0 && read < size)
+    {
+        const uint32_t want = size - read > sizeof(bytes) ? sizeof(bytes) : (uint32_t)(size - read);
+        uint32_t got = 0;
+        if (kfile_read(&file, bytes, want, &got) != 0 || got != want)
+        {
+            result = -1;
+            break;
+        }
+        for (uint32_t i = 0; i < got; ++i)
+            digest = (digest ^ bytes[i]) * 1099511628211ull;
+        read += got;
+    }
+    kfile_close(&file);
+    *hash = digest;
+    *length = read;
+    return result;
+}
+
+static int terminal_save_file(sacx_terminal_save *save)
+{
+    if (!save || !save->path || !save->data || save->length > SACX_TERMINAL_FILE_CAP)
+        return -1;
+    save->recovery[0] = 0;
+    save->recovery[sizeof(save->recovery) - 1u] = 0;
+    if (!kfile_storage_writable())
+        return -1;
+
+    char friendly[SACX_TERMINAL_PATH_CAP], target[SACX_TERMINAL_PATH_CAP];
+    if (dihos_path_resolve_raw("/", save->path, friendly, sizeof(friendly), target, sizeof(target)) != 0)
+        return -1;
+    const char *slash = nullptr;
+    for (const char *p = target; *p; ++p)
+        if (*p == '/') slash = p;
+    if (!slash || !slash[1] || (size_t)(slash - target) + 34u >= sizeof(target))
+        return -1;
+
+    uint64_t digest = 0;
+    uint32_t size = 0;
+    FILINFO info;
+    const FRESULT initial = f_stat(target, &info);
+    if (save->original_exists)
+    {
+        if (initial == FR_OK && (info.fattrib & AM_RDO))
+            return -1;
+        if (initial != FR_OK || (info.fattrib & AM_DIR) ||
+            terminal_file_hash(target, &digest, &size) != 0 || digest != save->original_hash)
+            return -2;
+    }
+    else if (initial != FR_NO_FILE)
+        return -2;
+
+    static uint32_t serial = 0;
+    char temporary[SACX_TERMINAL_PATH_CAP], backup[SACX_TERMINAL_PATH_CAP];
+    FIL file;
+    bool opened = false;
+    for (uint32_t attempt = 0; attempt < 32u; ++attempt)
+    {
+        char number[16];
+        terminal_i32_to_dec((int)(++serial & 0x7fffffffu), number, sizeof(number));
+        const uint32_t prefix = (uint32_t)(slash - target + 1);
+        memcpy(temporary, target, prefix);
+        memcpy(backup, target, prefix);
+        ksb tmp, bak;
+        ksb_init(&tmp, temporary + prefix, sizeof(temporary) - prefix);
+        ksb_init(&bak, backup + prefix, sizeof(backup) - prefix);
+        ksb_puts(&tmp, "_dite-"); ksb_puts(&tmp, number); ksb_puts(&tmp, ".tmp");
+        ksb_puts(&bak, "_dite-"); ksb_puts(&bak, number); ksb_puts(&bak, ".bak");
+        if (f_stat(backup, &info) != FR_NO_FILE)
+            continue;
+        const FRESULT result = f_open(&file, temporary, FA_WRITE | FA_CREATE_NEW);
+        if (result == FR_OK) { opened = true; break; }
+        if (result != FR_EXIST) return -1;
+    }
+    if (!opened)
+        return -1;
+
+    UINT wrote = 0;
+    const bool written = f_write(&file, save->data, save->length, &wrote) == FR_OK &&
+                         wrote == save->length && f_sync(&file) == FR_OK;
+    const bool closed = f_close(&file) == FR_OK;
+    uint64_t expected = 14695981039346656037ull;
+    for (uint32_t i = 0; i < save->length; ++i)
+        expected = (expected ^ (uint8_t)save->data[i]) * 1099511628211ull;
+    if (!written || !closed || terminal_file_hash(temporary, &digest, &size) != 0 ||
+        size != save->length || digest != expected)
+    {
+        (void)kfile_unlink(temporary);
+        return -1;
+    }
+
+    if (save->original_exists)
+    {
+        if (terminal_file_hash(target, &digest, &size) != 0 || digest != save->original_hash)
+        {
+            (void)kfile_unlink(temporary);
+            return -2;
+        }
+        if (kfile_rename(target, backup) != 0)
+        {
+            (void)kfile_unlink(temporary);
+            return -1;
+        }
+    }
+    if (kfile_rename(temporary, target) != 0)
+    {
+        if (save->original_exists && kfile_rename(backup, target) != 0)
+            strncpy(save->recovery, backup, sizeof(save->recovery) - 1u);
+        (void)kfile_unlink(temporary);
+        return -1;
+    }
+    if (save->original_exists && kfile_unlink(backup) != 0)
+        strncpy(save->recovery, backup, sizeof(save->recovery) - 1u);
+    return 0;
+}
+
+static void terminal_monitor_snapshot(sacx_terminal_monitor *snapshot)
+{
+    pmem_stats memory;
+    pmem_get_stats(&memory);
+    snapshot->uptime_seconds = dihos_time_monotonic_ms() / 1000u;
+    snapshot->total_bytes = memory.total_pages * memory.page_size;
+    snapshot->free_bytes = memory.free_pages * memory.page_size;
+    sacx_task_info tasks[SACX_TERMINAL_TASK_CAP];
+    uint32_t count = sacx_runtime_task_snapshot(tasks, SACX_TERMINAL_TASK_CAP);
+    for (uint32_t i = 0; i < count; ++i)
+    {
+        sacx_terminal_task &row = snapshot->tasks[i];
+        row = {};
+        row.id = tasks[i].task_id;
+        row.state = tasks[i].state;
+        strncpy(row.name, tasks[i].friendly_path, sizeof(row.name) - 1u);
+    }
+    dihos_user_task_info users[DIHOS_USER_TASKS];
+    const uint32_t user_count = dihos_user_runtime_snapshot(users, DIHOS_USER_TASKS);
+    for (uint32_t i = 0; i < user_count && count < SACX_TERMINAL_TASK_CAP; ++i, ++count)
+    {
+        sacx_terminal_task &row = snapshot->tasks[count];
+        row = {};
+        row.id = users[i].handle.slot;
+        row.state = users[i].state;
+        row.kind = SACX_TERMINAL_TASK_EL0;
+        strncpy(row.name, "EL0 process", sizeof(row.name) - 1u);
+    }
+    dihos_job_info jobs[8];
+    const uint32_t job_count = dihos_shell_jobs_snapshot(jobs, sizeof(jobs) / sizeof(jobs[0]));
+    for (uint32_t i = 0; i < job_count && count < SACX_TERMINAL_TASK_CAP; ++i, ++count)
+    {
+        sacx_terminal_task &row = snapshot->tasks[count];
+        row = {};
+        row.id = jobs[i].id;
+        row.state = jobs[i].state;
+        row.kind = SACX_TERMINAL_TASK_JOB;
+        const uint64_t total = jobs[i].total;
+        const int percent = total ? (int)(jobs[i].copied * 100u / total) :
+                                    jobs[i].state == DIHOS_JOB_DONE ? 100 : 0;
+        char amount[16];
+        terminal_i32_to_dec(percent, amount, sizeof(amount));
+        ksb text;
+        ksb_init(&text, row.name, sizeof(row.name));
+        ksb_puts(&text, amount);
+        ksb_puts(&text, "%  ");
+        ksb_puts(&text, jobs[i].destination);
+    }
+    snapshot->task_count = count;
+}
+
+int Terminal::AppTerminal(uint32_t task_id, uint32_t operation, sacx_terminal_io *request)
+{
+    if (!sacx_active || sacx_task_id != task_id)
+        return -1;
+    if (operation == SACX_TERMINAL_ENTER)
+    {
+        if (app_terminal)
+            return 0;
+        if (visual_active || !Visible())
+            return -1;
+        VisualBeginEx("", TERMINAL_VISUAL_FLAG_FULLSCREEN, 0u);
+        if (!VisualEnsureSurface())
+        {
+            VisualEnd();
+            return -1;
+        }
+        app_terminal = 1u;
+        app_columns = VisualCols();
+        app_rows = VisualRows();
+        return 0;
+    }
+    if (!app_terminal)
+        return -1;
+
+    switch (operation)
+    {
+    case SACX_TERMINAL_LEAVE:
+        EndAppTerminal();
+        return 0;
+    case SACX_TERMINAL_SIZE:
+        if (!request)
+            return -1;
+        request->columns = (uint32_t)VisualCols();
+        request->rows = (uint32_t)VisualRows();
+        return 0;
+    case SACX_TERMINAL_CLEAR:
+        VisualClear();
+        return 0;
+    case SACX_TERMINAL_PUT:
+        if (!request || request->x < 0 || request->x >= VisualCols() ||
+            request->y < 0 || request->y >= VisualRows() ||
+            request->character < ' ' || request->character > '~')
+            return -1;
+        VisualPut(request->x, request->y, (char)request->character,
+                  rgb(request->foreground.r, request->foreground.g, request->foreground.b),
+                  rgb(request->background.r, request->background.g, request->background.b));
+        return 0;
+    case SACX_TERMINAL_PRESENT:
+        VisualPresent();
+        return 0;
+    case SACX_TERMINAL_SAVE:
+        return request ? terminal_save_file(request->save) : -1;
+    case SACX_TERMINAL_MONITOR:
+        if (!request || !request->monitor)
+            return -1;
+        terminal_monitor_snapshot(request->monitor);
+        return 0;
+    case SACX_TERMINAL_POLL:
+        if (!request)
+            return -1;
+        if (app_resize_pending)
+        {
+            app_resize_pending = 0u;
+            request->event = {SACX_TERMINAL_RESIZE, 0u, 0u, 0u};
+            return 1;
+        }
+        if (!Visible() || !kwindow_focused(window))
+            return 0;
+        if (app_event_overflow)
+        {
+            app_event_overflow = 0u;
+            request->event = {SACX_TERMINAL_OVERFLOW, 0u, 0u, 0u};
+            return 1;
+        }
+        if (!app_event_count)
+            return 0;
+        request->event = app_events[app_event_head];
+        app_event_head = (app_event_head + 1u) % APP_EVENT_CAP;
+        --app_event_count;
+        return 1;
+    default:
+        return -1;
+    }
+}
+
+void Terminal::UpdateAppKeys()
+{
+    const bool focused = Visible() && kwindow_focused(window);
+    if (focused != (app_keyboard_focused != 0u))
+    {
+        app_keyboard_focused = focused;
+        app_event_head = app_event_count = 0u;
+        app_event_overflow = app_repeat_key = 0u;
+        memset(app_held_keys, 0, sizeof(app_held_keys));
+    }
+    if (!focused)
+        return;
+
+    uint8_t modifiers = 0u;
+    if (kinput_key_down(KEY_LSHIFT) || kinput_key_down(KEY_RSHIFT)) modifiers |= SACX_TERMINAL_SHIFT;
+    if (kinput_key_down(KEY_LCTRL) || kinput_key_down(KEY_RCTRL)) modifiers |= SACX_TERMINAL_CTRL;
+    if (kinput_key_down(KEY_LALT) || kinput_key_down(KEY_RALT)) modifiers |= SACX_TERMINAL_ALT;
+    if (kinput_key_down(KEY_LGUI) || kinput_key_down(KEY_RGUI)) modifiers |= SACX_TERMINAL_GUI;
+    const uint64_t now = dihos_time_monotonic_ms();
+
+    for (uint32_t i = 1u; i < 256u; ++i)
+    {
+        const uint8_t key = (uint8_t)i;
+        uint8_t &held = app_held_keys[i / 8u];
+        const uint8_t bit = (uint8_t)(1u << (i % 8u));
+        const char ascii = kinput_key_ascii(key, modifiers & SACX_TERMINAL_SHIFT);
+        const uint8_t printable = (modifiers & (SACX_TERMINAL_CTRL | SACX_TERMINAL_ALT | SACX_TERMINAL_GUI))
+                                      ? 0u : (uint8_t)ascii;
+        if (kinput_key_pressed(key))
+        {
+            held |= bit;
+            QueueAppEvent({SACX_TERMINAL_KEY_DOWN, key, modifiers, printable});
+            if (printable || (key >= KEY_HOME && key <= KEY_UP) || key == KEY_BACKSPACE)
+            {
+                app_repeat_key = key;
+                app_repeat_at = now + 350u;
+            }
+        }
+        else if (kinput_key_released(key) && (held & bit))
+        {
+            held &= (uint8_t)~bit;
+            QueueAppEvent({SACX_TERMINAL_KEY_UP, key, modifiers, 0u});
+            if (app_repeat_key == key)
+                app_repeat_key = 0u;
+        }
+        else if (app_repeat_key == key && kinput_key_down(key) && now >= app_repeat_at)
+        {
+            QueueAppEvent({SACX_TERMINAL_KEY_REPEAT, key, modifiers, printable});
+            app_repeat_at = now + 40u;
+        }
+    }
+}
+
 void Terminal::UpdateInput()
 {
     kmouse_state mouse = {0};
@@ -1895,14 +3040,57 @@ void Terminal::UpdateInput()
     if (!font_ptr)
         return;
 
+    if ((sac || picker || pager || tool_mode.kind != DIHOS_MODE_NONE) && !Visible())
+        (void)CancelProgramIfClosed();
+    dihos_shell_mode_update(&shell, &tool_mode);
+    if (sac && script_active && Visible() && kwindow_focused(window) &&
+        (kinput_key_down(KEY_LCTRL) || kinput_key_down(KEY_RCTRL)) && kinput_key_pressed(KEY_C))
+    {
+        script_active = 0u;
+        script_done_reported = 1u;
+        program_window_expected_visible = 0u;
+        sac->status = 130;
+        if (input_box.idx >= 0) ktextbox_clear(input_box);
+        Print("SAC run cancelled");
+    }
+
     layout_changed = SyncLayoutFromWindow();
     if (layout_changed)
         RefreshVisibleLines();
 
+    if (pager)
+    {
+        UpdatePage(layout_changed != 0);
+        return;
+    }
+
+    if (picker)
+    {
+        UpdatePicker(layout_changed != 0);
+        return;
+    }
+
+    if (sac && sac->editing)
+    {
+        UpdateInlineEditor();
+        return;
+    }
+
     if (visual_active && visual_fullscreen)
     {
         VisualHideNormalObjects();
-        if (VisualEnsureSurface() && visual_dirty)
+        const int surface = VisualEnsureSurface();
+        if (app_terminal)
+        {
+            UpdateAppKeys();
+            if (surface && (app_columns != visual_cols || app_rows != visual_rows))
+            {
+                app_columns = visual_cols;
+                app_rows = visual_rows;
+                app_resize_pending = 1u;
+            }
+        }
+        else if (surface && visual_dirty)
             VisualPresent();
         kmouse_get_state(&mouse);
         prev_mouse_buttons = mouse.buttons;
@@ -1928,6 +3116,22 @@ void Terminal::UpdateInput()
     client_bottom = root->u.rect.y + (int32_t)root->u.rect.h - padding_y;
     accepts_pointer = kwindow_point_can_receive_input(window, mouse.x, mouse.y) || kwindow_focused(window);
 
+    if (kwindow_focused(window) && !script_active && !sacx_active &&
+        (kinput_key_down(KEY_LCTRL) || kinput_key_down(KEY_RCTRL)) && kinput_key_pressed(KEY_R))
+    {
+        if (OpenPicker(true, nullptr) == 0)
+            return;
+    }
+
+    if (kwindow_focused(window) &&
+        (kinput_key_pressed(KEY_PAGEUP) || kinput_key_pressed(KEY_PAGEDOWN)))
+    {
+        const int step = VisibleLineCapacity() > 1 ? VisibleLineCapacity() - 1 : 1;
+        view_top_line += kinput_key_pressed(KEY_PAGEUP) ? -step : step;
+        follow_output = view_top_line >= MaxTopLine() || MaxTopLine() == 0;
+        RefreshVisibleLines();
+    }
+
     if (left_pressed && accepts_pointer && input_box.idx >= 0 &&
         mouse.x >= left && mouse.y >= top &&
         mouse.x < right && mouse.y < client_bottom)
@@ -1935,20 +3139,25 @@ void Terminal::UpdateInput()
         ktextbox_set_focus(input_box, 1);
     }
 
-    if (input_box.idx >= 0 && ktextbox_focused(input_box) &&
-        (!script_active || !dihos_script_waiting_input(&script)) && !sacx_active)
+    if (input_box.idx >= 0 && ktextbox_focused(input_box) && !script_active && !sacx_active)
     {
-        char recalled[DIHOS_SHELL_LINE_CAP];
-
-        if (kinput_key_pressed(KEY_UP) &&
-            dihos_shell_session_history_prev(&shell, ktextbox_text(input_box), recalled, sizeof(recalled)))
+        const bool up = kinput_key_pressed(KEY_UP);
+        if (up || kinput_key_pressed(KEY_DOWN))
         {
-            ktextbox_set_text(input_box, recalled);
-        }
-        else if (kinput_key_pressed(KEY_DOWN) &&
-                 dihos_shell_session_history_next(&shell, ktextbox_text(input_box), recalled, sizeof(recalled)))
-        {
-            ktextbox_set_text(input_box, recalled);
+            const char *current = ktextbox_text(input_box);
+            if (auto *history = ActiveModeHistory())
+            {
+                const char *recalled = dihos_mode_history_move(history, up ? -1 : 1, current);
+                if (const char *source = HistoryScript(recalled)) OpenInlineDraft(source, false);
+                else if (recalled) ktextbox_set_text(input_box, recalled);
+            }
+            else
+            {
+                char recalled[DIHOS_SHELL_LINE_CAP];
+                const int found = up ? dihos_shell_session_history_prev(&shell, current, recalled, sizeof(recalled)) :
+                                       dihos_shell_session_history_next(&shell, current, recalled, sizeof(recalled));
+                if (found) ktextbox_set_text(input_box, recalled);
+            }
         }
     }
 
@@ -1978,9 +3187,14 @@ void Terminal::UpdateInput()
         view_top_line = 0;
     if (view_top_line > MaxTopLine())
         view_top_line = MaxTopLine();
+    follow_output = view_top_line >= MaxTopLine();
 
     if (view_top_line != old_top)
         RefreshVisibleLines();
 
     prev_mouse_buttons = mouse.buttons;
 }
+
+#include "terminal_picker.inc"
+#include "terminal_pager.inc"
+#include "terminal_transcript.inc"

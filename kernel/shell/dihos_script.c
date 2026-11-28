@@ -1751,6 +1751,37 @@ static int script_finalize_line(dihos_script_runner *runner, char *line_buf, uin
     return 0;
 }
 
+static int script_prepare(dihos_script_runner *runner)
+{
+    for (uint32_t i = 0u; i < runner->line_count; ++i)
+    {
+        char work[DIHOS_SCRIPT_LINE_CAP];
+        char *line = 0;
+
+        script_copy(work, sizeof(work), runner->lines[i]);
+        line = script_trim(work);
+        if (line[0] == ':')
+        {
+            char *name = script_trim(line + 1u);
+            if (script_register_label(runner, i, name) != 0)
+            {
+                dihos_shell_session_error(runner->session, "invalid or duplicate script label");
+                return -1;
+            }
+        }
+    }
+
+    if (script_validate_and_index(runner) != 0)
+    {
+        dihos_shell_session_error(runner->session, "script has invalid control flow");
+        return -1;
+    }
+
+    script_set_builtin_vars(runner);
+    runner->loaded = 1u;
+    return 0;
+}
+
 int dihos_script_load_file(dihos_script_runner *runner, dihos_shell_session *session,
                            const char *raw_path, const char *friendly_path)
 {
@@ -1855,33 +1886,43 @@ int dihos_script_load_file_with_args(dihos_script_runner *runner, dihos_shell_se
         return -1;
     }
 
-    for (uint32_t i = 0u; i < runner->line_count; ++i)
-    {
-        char work[DIHOS_SCRIPT_LINE_CAP];
-        char *line = 0;
+    return script_prepare(runner);
+}
 
-        script_copy(work, sizeof(work), runner->lines[i]);
-        line = script_trim(work);
-        if (line[0] == ':')
-        {
-            char *name = script_trim(line + 1u);
-            if (script_register_label(runner, i, name) != 0)
-            {
-                dihos_shell_session_error(session, "invalid or duplicate script label");
-                return -1;
-            }
-        }
-    }
-
-    if (script_validate_and_index(runner) != 0)
-    {
-        dihos_shell_session_error(session, "script has invalid control flow");
+int dihos_script_load_text(dihos_script_runner *runner, dihos_shell_session *session,
+                           const char *text, const dihos_script_var *vars, uint32_t count)
+{
+    if (!runner || !session || !text || count > DIHOS_SCRIPT_MAX_VARS)
         return -1;
+    memset(runner, 0, sizeof(*runner));
+    runner->session = session;
+    script_copy(runner->friendly_path, sizeof(runner->friendly_path), session->cwd);
+    if (count)
+        memcpy(runner->vars, vars, count * sizeof(*vars));
+    runner->var_count = count;
+    while (*text)
+    {
+        uint32_t len = 0u;
+        char line[DIHOS_SCRIPT_LINE_CAP];
+        while (*text && *text != '\n')
+        {
+            if (len + 1u >= sizeof(line))
+                return -1;
+            line[len++] = *text++;
+        }
+        line[len] = 0;
+        if (*text == '\n')
+            ++text;
+        if (script_finalize_line(runner, line, &len) != 0)
+            return -1;
     }
-
-    script_set_builtin_vars(runner);
-    runner->loaded = 1u;
-    return 0;
+    int result = script_prepare(runner);
+    if (result == 0)
+    {
+        script_copy(runner->script_dir, sizeof(runner->script_dir), session->cwd);
+        (void)script_set_global_var(runner, "script_dir", runner->script_dir);
+    }
+    return result;
 }
 
 static int script_parse_for_header(char *line, char *name_out, uint32_t name_cap,
@@ -2497,7 +2538,10 @@ static int script_extract_run_out_target(char *line, char *out_name, uint32_t ou
 
     out_name[0] = 0;
     token = script_next_token(&cursor);
-    if (!token || strcmp(token, "sys:run") != 0)
+    if (!token || strcmp(token, "system") != 0)
+        return 0;
+    token = script_next_token(&cursor);
+    if (!token || strcmp(token, "run") != 0)
         return 0;
 
     while ((token = script_next_token(&cursor)) != 0)
@@ -2623,8 +2667,6 @@ static int script_step_one(dihos_script_runner *runner)
     char work[DIHOS_SCRIPT_LINE_CAP];
     char expand_error[128];
     char cmd_scan[DIHOS_SCRIPT_LINE_CAP];
-    char *cmd_cursor = 0;
-    char *cmd_name = 0;
     char out_scan[DIHOS_SCRIPT_LINE_CAP];
     char out_name[DIHOS_SCRIPT_VAR_NAME_CAP];
     char *line = 0;
@@ -3809,12 +3851,10 @@ static int script_step_one(dihos_script_runner *runner)
     {
         int rc = dihos_shell_session_execute_line(runner->session, line);
         script_copy(cmd_scan, sizeof(cmd_scan), line);
-        cmd_cursor = cmd_scan;
-        cmd_name = script_next_token(&cmd_cursor);
 
         // Keep previous status across pure logging lines so `%status%` can still
-        // refer to the prior command (notably after `sys:run` followed by `sys:echo`).
-        if (!cmd_name || strcmp(cmd_name, "sys:echo") != 0)
+        // refer to the prior command after a logging line.
+        if (rc != 0 || !dihos_shell_is_echo_line(cmd_scan))
             script_set_status(runner, rc);
 
         script_copy(out_scan, sizeof(out_scan), line);
@@ -3860,7 +3900,7 @@ int dihos_script_step(dihos_script_runner *runner, uint32_t budget)
             break;
     }
 
-    if (runner->pc >= runner->line_count && !runner->finished)
+    if (runner->pc >= runner->line_count && !runner->finished && !runner->waiting_input && !runner->waiting_sleep)
     {
         runner->finished = 1u;
         runner->waiting_input = 0u;

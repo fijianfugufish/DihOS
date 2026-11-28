@@ -1944,3 +1944,12 @@ static int sacx_guard_net_response_headers_read(uint32_t request_id,uint32_t off
     if(owner){--owner->api_depth;owner->last_api="net_response_headers_read";owner->active_api=prior;}
     return result;
 }
+
+static int sacx_guard_terminal(uint32_t operation, sacx_terminal_io *io) {
+    sacx_task *owner=smp_current_logical_id()==0u ? G_current_task:0;
+    const char *prior=owner ? owner->active_api:0;
+    if(owner){owner->active_api="terminal";++owner->api_depth;}
+    int result=sacx_api_terminal(operation,io);
+    if(owner){--owner->api_depth;owner->last_api="terminal";owner->active_api=prior;}
+    return result;
+}
