@@ -4,7 +4,9 @@ namespace {
 char persisted[64] = "hello\r\nworld";
 uint32_t persisted_size = 12;
 uint32_t directory_index;
-bool fail_save, pending, exited, left_grid, color_seen;
+bool fail_save, pending, exited, left_grid, color_seen, style_seen, selection_seen;
+char clipboard_mock[64];
+uint32_t clipboard_size;
 uint32_t save_calls, sample_calls;
 uint64_t seconds;
 sacx_terminal_event event;
@@ -58,6 +60,8 @@ int TerminalIO(uint32_t operation, sacx_terminal_io *io)
     case SACX_TERMINAL_PRESENT: return 0;
     case SACX_TERMINAL_PUT:
         if (io->background.r == band.r && io->background.g == band.g) color_seen = true;
+        if (io->y && io->character == 'i' && io->foreground.r == accent.r) style_seen = true;
+        if (io->y && io->character == 'f' && io->background.r == selected.r) selection_seen = true;
         return 0;
     case SACX_TERMINAL_POLL:
         if (!pending) return 0;
@@ -73,6 +77,22 @@ int TerminalIO(uint32_t operation, sacx_terminal_io *io)
         memcpy(persisted, io->save->data, persisted_size);
         persisted[persisted_size] = 0;
         return 0;
+    case SACX_TERMINAL_COPY_TEXT:
+        if (io->edit->length >= sizeof(clipboard_mock)) return -1;
+        clipboard_size = io->edit->length;
+        memcpy(clipboard_mock, io->edit->text, clipboard_size);
+        return 0;
+    case SACX_TERMINAL_PASTE_TEXT:
+        if (clipboard_size >= io->edit->capacity) return -1;
+        memcpy(io->edit->output, clipboard_mock, clipboard_size);
+        return clipboard_size;
+    case SACX_TERMINAL_SAC_STYLE:
+        memset(io->edit->output, 1, io->edit->length);
+        return 0;
+    case SACX_TERMINAL_SAC_COMPLETE:
+        if (!Equal(io->edit->prefix, "gui:ent") || !Equal(io->edit->path, "0:/demo.SAC")) return 0;
+        Copy(io->edit->output, io->edit->capacity, "ry ");
+        return 3;
     case SACX_TERMINAL_MONITOR:
         ++sample_calls;
         io->monitor->task_count = 3;
@@ -135,13 +155,83 @@ extern "C" int terminal_apps_checks()
     if (view != View::Browser || !Equal(persisted, "hello!\r\nworld")) return 9;
 
     if (!Load("0:/note.txt", false)) return 13;
-    caret = 2;
+    caret = anchor = 2;
     EditorKey({SACX_TERMINAL_KEY_DOWN, SACX_KEY_DELETE, SACX_TERMINAL_SHIFT, 0});
     if (caret || bytes != 7) return 14;
     for (uint32_t i = 0; i < bytes; ++i)
         if (data[i] != "\r\nworld"[i]) return 14;
     EditorKey({SACX_TERMINAL_KEY_DOWN, SACX_KEY_DELETE, SACX_TERMINAL_SHIFT, 0});
     if (caret != 2 || bytes != 2 || data[0] != '\r' || data[1] != '\n') return 15;
+
+    view = View::Editor;
+    if (!Load("0:/demo.SAC", true) || !SacFile()) return 16;
+    Key(SACX_KEY_I, 'i');
+    Key(SACX_KEY_F, 'f');
+    Key(SACX_KEY_SPACE, ' ');
+    Insert("true", 4);
+    Key(SACX_KEY_ENTER);
+    if (!Equal(data, "if true\n    \nend") || caret != 12) return 17;
+    Key(SACX_KEY_TAB);
+    if (caret != 16 || !Equal(data, "if true\n        \nend")) return 18;
+    Key(SACX_KEY_TAB, 0, SACX_TERMINAL_SHIFT);
+    if (caret != 12) return 19;
+    Key(0, '(');
+    if (!Equal(data, "if true\n    ()\nend") || caret != 13) return 20;
+    Key(0, ')');
+    if (caret != 14 || !Equal(data, "if true\n    ()\nend")) return 21;
+    Key(SACX_KEY_HOME, 0, SACX_TERMINAL_CTRL);
+    Key(SACX_KEY_RIGHT, 0, SACX_TERMINAL_CTRL | SACX_TERMINAL_SHIFT);
+    if (!style_seen || !selection_seen || SelectionStart() != 0 || SelectionEnd() != 3) return 22;
+    Key(SACX_KEY_A, 0, SACX_TERMINAL_CTRL);
+    Key(SACX_KEY_X, 0, SACX_TERMINAL_CTRL);
+    if (bytes || clipboard_size != 18) return 23;
+    crlf = true;
+    Key(SACX_KEY_V, 0, SACX_TERMINAL_CTRL);
+    if (!Equal(data, "if true\r\n    ()\r\nend")) return 24;
+    Key(SACX_KEY_A, 0, SACX_TERMINAL_CTRL);
+    Insert("gui:ent", 7);
+    Key(SACX_KEY_SPACE, 0, SACX_TERMINAL_CTRL);
+    if (!Equal(suggestion, "ry ")) return 25;
+    Key(SACX_KEY_TAB);
+    if (!Equal(data, "gui:entry ") || suggestion[0]) return 26;
+
+    Key(SACX_KEY_Z, 0, SACX_TERMINAL_CTRL);
+    if (!Equal(data, "gui:ent")) return 27;
+    Key(SACX_KEY_Y, 0, SACX_TERMINAL_CTRL);
+    if (!Equal(data, "gui:entry ")) return 28;
+    Key(SACX_KEY_A, 0, SACX_TERMINAL_CTRL);
+    Key(0, '[');
+    if (!Equal(data, "[gui:entry ]") || SelectionStart() != 1 || SelectionEnd() != 11) return 29;
+    Key(SACX_KEY_Z, 0, SACX_TERMINAL_CTRL);
+    if (!Equal(data, "gui:entry ") || SelectionStart() != 0 || SelectionEnd() != 10) return 30;
+    Key(SACX_KEY_Z, 0, SACX_TERMINAL_CTRL | SACX_TERMINAL_SHIFT);
+    if (!Equal(data, "[gui:entry ]") || caret != 11 || anchor != 1) return 31;
+
+    if (!Load("0:/note.txt", false)) return 32;
+    Key(SACX_KEY_END, 0, SACX_TERMINAL_CTRL);
+    Key(SACX_KEY_A, 'a');
+    if (!Save(path) || dirty) return 33;
+    Key(SACX_KEY_Z, 0, SACX_TERMINAL_CTRL);
+    if (!dirty || !Equal(data, "hello!\r\nworld")) return 34;
+    Key(SACX_KEY_Y, 0, SACX_TERMINAL_CTRL);
+    if (dirty || !Equal(data, "hello!\r\nworlda")) return 35;
+    Key(SACX_KEY_Z, 0, SACX_TERMINAL_CTRL);
+    Key(SACX_KEY_B, 'b');
+    Key(SACX_KEY_Y, 0, SACX_TERMINAL_CTRL);
+    if (!dirty || !Equal(data, "hello!\r\nworldb")) return 36;
+    if (!Load("0:/empty.sac", true)) return 37;
+    Insert("while true", 10);
+    Key(SACX_KEY_ENTER);
+    Key(SACX_KEY_Z, 0, SACX_TERMINAL_CTRL);
+    if (!Equal(data, "while true")) return 38;
+    Key(SACX_KEY_Y, 0, SACX_TERMINAL_CTRL);
+    if (!Equal(data, "while true\n    \nend") || caret != 15) return 39;
+    Key(SACX_KEY_V, 0, SACX_TERMINAL_CTRL);
+    Key(SACX_KEY_Z, 0, SACX_TERMINAL_CTRL);
+    if (!Equal(data, "while true\n    \nend") || caret != 15) return 40;
+    for (uint32_t i = 0; i < history_limit + 1u; ++i) Insert("a", 1);
+    ReplayEdit(false);
+    if (data[caret] != '\n' || history_count > history_limit) return 41;
 
     view = View::Monitor;
     update(api);

@@ -1,4 +1,5 @@
 #include "sacx_api.h"
+#include "../../../../kernel/include/shell/sac_edit.h"
 
 extern "C" void *memset(void *dst, int value, size_t count)
 {
@@ -32,9 +33,21 @@ const sacx_api *api;
 View view = static_cast<View>(TERMINAL_TOOL);
 Prompt prompt;
 bool return_to_browser, dirty, exists, crlf, quit_after_save, listing_limited;
-char data[cap], path[path_cap], folder[path_cap], editor_folder[path_cap];
+char data[cap + 1u], path[path_cap], folder[path_cap], editor_folder[path_cap];
 char entry[path_cap], pattern[96], status[path_cap];
-uint32_t bytes, caret, top, left, goal_column, entry_length;
+uint32_t bytes, caret, anchor, top, left, goal_column, entry_length;
+char suggestion[256], clipboard[16384], paste[cap];
+struct Edit
+{
+    uint32_t offset, start, removed, inserted;
+    uint32_t before_caret, before_anchor, after_caret, after_anchor;
+    uint64_t before_revision, after_revision;
+};
+constexpr uint32_t history_limit = 128;
+Edit history[history_limit];
+char history_text[2u * cap];
+uint32_t history_count, history_position, history_used;
+uint64_t revision, saved_revision, next_revision;
 uint32_t cols, rows, selection, browser_top, count, monitor_top;
 uint64_t original_hash, next_sample;
 bool vertical_motion;
@@ -112,7 +125,10 @@ bool TextFile()
 
 bool Load(const char *file, bool allow_new)
 {
-    bytes = caret = top = left = goal_column = 0;
+    bytes = caret = anchor = top = left = goal_column = 0;
+    suggestion[0] = data[0] = 0;
+    history_count = history_position = history_used = 0;
+    revision = saved_revision = next_revision = 0;
     dirty = exists = crlf = vertical_motion = quit_after_save = false;
     status[0] = 0;
     prompt = Prompt::None;
@@ -140,6 +156,7 @@ bool Load(const char *file, bool allow_new)
         return false;
     }
     bytes = (uint32_t)size;
+    data[bytes] = 0;
     if (!TextFile())
     {
         Copy(status, sizeof(status), "This file is not valid UTF-8 text.");
@@ -170,6 +187,7 @@ bool Save(const char *target)
         return false;
     }
     Copy(path, sizeof(path), target);
+    saved_revision = revision;
     dirty = false;
     exists = true;
     original_hash = Hash(data, bytes);
@@ -212,10 +230,19 @@ uint32_t LineEnd(uint32_t i)
     return i;
 }
 
+uint32_t GlyphWidth(uint32_t offset, uint32_t column)
+{
+    return data[offset] == '\t' ? 4u - column % 4u : 1u;
+}
+
 uint32_t Column(uint32_t start, uint32_t end)
 {
     uint32_t column = 0;
-    while (start < end) { start = Next(start); ++column; }
+    while (start < end)
+    {
+        column += GlyphWidth(start, column);
+        start = Next(start);
+    }
     return column;
 }
 
@@ -226,26 +253,116 @@ uint32_t LineNumber(uint32_t end)
     return line;
 }
 
-void Insert(const char *text, uint32_t n)
+uint32_t SelectionStart() { return caret < anchor ? caret : anchor; }
+uint32_t SelectionEnd() { return caret > anchor ? caret : anchor; }
+
+void ReplaceBytes(uint32_t begin, uint32_t end, const char *text, uint32_t n)
 {
-    if (bytes + n > cap)
-    {
-        Copy(status, sizeof(status), "Document limit reached.");
-        return;
-    }
-    for (uint32_t i = bytes; i > caret; --i) data[i + n - 1u] = data[i - 1u];
-    for (uint32_t i = 0; i < n; ++i) data[caret++] = text[i];
-    bytes += n;
-    dirty = true;
+    const uint32_t retained = bytes - (end - begin);
+    if (begin + n > end)
+        for (uint32_t i = bytes; i > end; --i) data[begin + n + i - end - 1u] = data[i - 1u];
+    else
+        for (uint32_t i = end; i < bytes; ++i) data[begin + n + i - end] = data[i];
+    if (n) memcpy(data + begin, text, n);
+    bytes = retained + n;
+    data[bytes] = 0;
+    caret = anchor = begin + n;
 }
 
-void Erase(uint32_t begin, uint32_t end)
+bool Replace(uint32_t begin, uint32_t end, const char *text, uint32_t n)
 {
-    if (begin == end) return;
-    for (uint32_t i = end; i < bytes; ++i) data[begin + i - end] = data[i];
-    bytes -= end - begin;
-    caret = begin;
-    dirty = true;
+    const uint32_t removed = end - begin;
+    if (n > cap - (bytes - removed))
+    {
+        Copy(status, sizeof(status), "Document limit reached.");
+        return false;
+    }
+    if (!removed && !n) return true;
+
+    if (history_position < history_count)
+    {
+        history_used = history[history_position].offset;
+        history_count = history_position;
+    }
+
+    const uint32_t needed = removed + n;
+    uint32_t discard = history_count == history_limit ? history_limit / 4u : 0u;
+    uint32_t freed = discard ? history[discard].offset : 0u;
+    while (needed > sizeof(history_text) - (history_used - freed))
+    {
+        const auto &oldest = history[discard++];
+        freed = oldest.offset + oldest.removed + oldest.inserted;
+    }
+    if (discard)
+    {
+        history_used -= freed;
+        for (uint32_t i = 0; i < history_used; ++i) history_text[i] = history_text[freed + i];
+        history_count -= discard;
+        for (uint32_t i = 0; i < history_count; ++i)
+        {
+            history[i] = history[i + discard];
+            history[i].offset -= freed;
+        }
+    }
+
+    auto &edit = history[history_count++];
+    edit = {history_used, begin, removed, n, caret, anchor, begin + n, begin + n,
+            revision, ++next_revision};
+    if (removed) memcpy(history_text + history_used, data + begin, removed);
+    if (n) memcpy(history_text + history_used + removed, text, n);
+    history_used += needed;
+    history_position = history_count;
+    ReplaceBytes(begin, end, text, n);
+    revision = edit.after_revision;
+    dirty = revision != saved_revision;
+    return true;
+}
+
+void RememberEditSelection()
+{
+    auto &edit = history[history_position - 1u];
+    edit.after_caret = caret;
+    edit.after_anchor = anchor;
+}
+
+void ReplayEdit(bool redo)
+{
+    if (redo ? history_position == history_count : !history_position) return;
+    const auto &edit = history[redo ? history_position++ : --history_position];
+    if (redo)
+    {
+        ReplaceBytes(edit.start, edit.start + edit.removed,
+                     history_text + edit.offset + edit.removed, edit.inserted);
+        caret = edit.after_caret;
+        anchor = edit.after_anchor;
+        revision = edit.after_revision;
+    }
+    else
+    {
+        ReplaceBytes(edit.start, edit.start + edit.inserted, history_text + edit.offset, edit.removed);
+        caret = edit.before_caret;
+        anchor = edit.before_anchor;
+        revision = edit.before_revision;
+    }
+    dirty = revision != saved_revision;
+    vertical_motion = false;
+    status[0] = 0;
+}
+
+bool Insert(const char *text, uint32_t n) { return Replace(SelectionStart(), SelectionEnd(), text, n); }
+void Erase(uint32_t begin, uint32_t end) { Replace(begin, end, nullptr, 0); }
+
+bool SacFile()
+{
+    const uint32_t n = Length(path);
+    return n >= 4u && sac_edit_token_equals(path + n - 4u, 4u, ".sac");
+}
+
+int EditIO(uint32_t operation, sacx_terminal_edit &edit)
+{
+    sacx_terminal_io io{};
+    io.edit = &edit;
+    return api->terminal(operation, &io);
 }
 
 void Seek(const char *query)
@@ -258,7 +375,7 @@ void Seek(const char *query)
         if (i >= bytes) i = 0;
         uint32_t j = 0;
         while (j < n && i + j < bytes && data[i + j] == query[j]) ++j;
-        if (j == n) { caret = i; Copy(status, sizeof(status), "Found"); return; }
+        if (j == n) { caret = anchor = i; Copy(status, sizeof(status), "Found"); return; }
         i = Next(i);
     }
     Copy(status, sizeof(status), "No match");
@@ -305,6 +422,7 @@ uint32_t BodyRows() { return rows > 3 ? rows - 3 : 1; }
 void DrawEditor()
 {
     const bool preview = view == View::Preview;
+    const bool sac = SacFile();
     const uint32_t caret_line = LineNumber(caret);
     const uint32_t col = Column(LineStart(caret), caret);
     if (!preview)
@@ -321,16 +439,34 @@ void DrawEditor()
         i = Next(LineEnd(i));
     for (uint32_t y = 1; y <= BodyRows() && y + 1 < rows; ++y)
     {
-        uint32_t x = 0;
-        while (x < left && i < bytes && !Newline(i)) { i = Next(i); ++x; }
-        x = 0;
-        while (x < cols && i < bytes && !Newline(i))
+        const uint32_t start = i, end = LineEnd(i);
+        char styles[2048];
+        const sacx_color palette[] = {ink, accent, {196, 168, 240}, warning, {141, 186, 243}, dim};
+        sacx_terminal_edit edit{};
+        edit.text = data + start;
+        edit.length = end - start;
+        edit.output = styles;
+        edit.capacity = sizeof(styles);
+        const bool styled = sac && edit.length && edit.length < sizeof(styles) &&
+            EditIO(SACX_TERMINAL_SAC_STYLE, edit) == 0;
+        uint32_t column = 0;
+        const uint32_t first = SelectionStart(), last = SelectionEnd();
+        for (; i < end && column < left + cols; i = Next(i))
         {
-            Cell(x++, y, data[i] == '\t' ? ' ' : data[i], ink, (!preview && i == caret) ? selected : paper);
-            i = Next(i);
+            const bool marked = !preview && (i == caret || (i >= first && i < last));
+            const uint8_t style = styled ? (uint8_t)styles[i - start] : 0u;
+            const sacx_color fg = style < sizeof(palette) / sizeof(*palette) ? palette[style] : ink;
+            const uint32_t stop = column + GlyphWidth(i, column);
+            for (; column < stop; ++column)
+                if (column >= left) Cell(column - left, y, data[i] == '\t' ? ' ' : data[i], fg, marked ? selected : paper);
         }
-        if (!preview && i == caret && x < cols) Cell(x, y, ' ', ink, selected);
-        const uint32_t end = LineEnd(i);
+        if (!preview && i == end && column >= left && column - left < cols)
+        {
+            if (end == caret || (end >= first && end < last))
+                Cell(column - left, y, ' ', ink, selected);
+            if (end == caret && suggestion[0])
+                Text(column - left, y, suggestion, dim, selected);
+        }
         if (end == bytes) break;
         i = Next(end);
     }
@@ -350,7 +486,8 @@ void DrawEditor()
         Bar(rows - 1, prompt == Prompt::Search ? "Find  " : "Save as  ");
         Text(prompt == Prompt::Search ? 6u : 9u, rows - 1, entry, ink, band);
     }
-    else Bar(rows - 1, "^S Save   ^F Find   ^Q Quit");
+    else Bar(rows - 1, sac ? "^S Save  ^Z Undo  ^Y Redo  ^Space Complete  ^Q Quit" :
+                             "^S Save  ^Z Undo  ^Y Redo  ^F Find  ^Q Quit");
 }
 
 bool List(const char *target)
@@ -411,7 +548,7 @@ void DrawMonitor()
         Text(x, 1, " MiB", dim, band);
     }
     static const char *const sacx_states[] = {"unused", "ready", "sleep", "exited", "fault"};
-    static const char *const job_states[] = {"?", "copying", "done", "failed", "cancelled"};
+    static const char *const job_states[] = {"?", "copying", "done", "failed", "cancelled", "running", "waiting input"};
     static const char *const user_states[] = {"empty", "ready", "sleep", "exited", "fault", "stopped", "loading"};
     for (uint32_t y = 2; y + 1 < rows && monitor_top + y - 2 < monitor.task_count; ++y)
     {
@@ -426,7 +563,7 @@ void DrawMonitor()
         else if (task.kind == SACX_TERMINAL_TASK_JOB)
         {
             label = "Job  ";
-            state = task.state < 5 ? job_states[task.state] : "?";
+            state = task.state < sizeof(job_states) / sizeof(*job_states) ? job_states[task.state] : "?";
         }
         uint32_t x = Text(0, y, label, accent);
         x = Number(x, y, task.id);
@@ -537,15 +674,33 @@ void DeleteEditorWord()
     Erase(first, last);
 }
 
+#include "dite_edit.inc"
+
 void EditorKey(const sacx_terminal_event &key)
 {
     if (prompt != Prompt::None) { PromptKey(key); return; }
-    if (key.modifiers & SACX_TERMINAL_CTRL)
+    const bool shift = (key.modifiers & SACX_TERMINAL_SHIFT) != 0;
+    const bool ctrl = (key.modifiers & SACX_TERMINAL_CTRL) != 0;
+    const bool sac = SacFile();
+    if (key.usage != SACX_KEY_TAB || !sac || shift) suggestion[0] = 0;
+    if (ctrl)
     {
-        if (key.usage == SACX_KEY_S) TrySave(false);
-        else if (key.usage == SACX_KEY_F) StartPrompt(Prompt::Search);
-        else if (key.usage == SACX_KEY_Q) { if (dirty) prompt = Prompt::Quit; else Close(); }
-        return;
+        if (key.usage == SACX_KEY_Z || key.usage == SACX_KEY_Y)
+        {
+            ReplayEdit(key.usage == SACX_KEY_Y || shift);
+            return;
+        }
+        if (key.usage == SACX_KEY_S) { TrySave(false); return; }
+        if (key.usage == SACX_KEY_F) { StartPrompt(Prompt::Search); return; }
+        if (key.usage == SACX_KEY_Q) { if (dirty) prompt = Prompt::Quit; else Close(); return; }
+        if (key.usage == SACX_KEY_A) { anchor = 0; caret = bytes; vertical_motion = false; return; }
+        if (key.usage == SACX_KEY_C || key.usage == SACX_KEY_X || key.usage == SACX_KEY_V)
+        {
+            ClipboardKey(key.usage);
+            vertical_motion = false;
+            return;
+        }
+        if (key.usage == SACX_KEY_SPACE && sac) { Complete(); return; }
     }
     const bool up = key.usage == SACX_KEY_UP || key.usage == SACX_KEY_PAGEUP;
     const bool down = key.usage == SACX_KEY_DOWN || key.usage == SACX_KEY_PAGEDOWN;
@@ -570,29 +725,61 @@ void EditorKey(const sacx_terminal_event &key)
             }
         }
         caret = start;
-        for (uint32_t col = 0; col < goal_column && caret < bytes && !Newline(caret); ++col)
+        uint32_t column = 0;
+        while (caret < bytes && !Newline(caret))
+        {
+            const uint32_t next_column = column + GlyphWidth(caret, column);
+            if (next_column > goal_column) break;
             caret = Next(caret);
+            column = next_column;
+        }
+        if (!shift) anchor = caret;
         return;
     }
     vertical_motion = false;
     switch (key.usage)
     {
-    case SACX_KEY_LEFT: caret = Previous(caret); break;
-    case SACX_KEY_RIGHT: caret = Next(caret); break;
-    case SACX_KEY_HOME: caret = LineStart(caret); break;
-    case SACX_KEY_END: caret = LineEnd(caret); break;
-    case SACX_KEY_BACKSPACE: Erase(Previous(caret), caret); break;
+    case SACX_KEY_LEFT:
+        caret = !shift && !ctrl && caret != anchor ? SelectionStart() : ctrl ? WordLeft(caret) : Previous(caret);
+        break;
+    case SACX_KEY_RIGHT:
+        caret = !shift && !ctrl && caret != anchor ? SelectionEnd() : ctrl ? WordRight(caret) : Next(caret);
+        break;
+    case SACX_KEY_HOME: caret = ctrl ? 0u : LineStart(caret); break;
+    case SACX_KEY_END: caret = ctrl ? bytes : LineEnd(caret); break;
+    case SACX_KEY_BACKSPACE:
+        if (caret != anchor) Insert(nullptr, 0);
+        else if (sac && caret && caret < bytes && sac_edit_pair(data[Previous(caret)]) == data[caret])
+            Erase(Previous(caret), Next(caret));
+        else Erase(ctrl ? WordLeft(caret) : Previous(caret), caret);
+        return;
     case SACX_KEY_DELETE:
-        if (key.modifiers & SACX_TERMINAL_SHIFT) DeleteEditorWord();
-        else Erase(caret, Next(caret));
-        break;
+        if (caret != anchor) Insert(nullptr, 0);
+        else if (shift) DeleteEditorWord();
+        else Erase(caret, ctrl ? WordRight(caret) : Next(caret));
+        return;
     case SACX_KEY_ENTER:
-    case SACX_KEY_KP_ENTER: Insert(crlf ? "\r\n" : "\n", crlf ? 2u : 1u); break;
-    case SACX_KEY_TAB: Insert("\t", 1); break;
+    case SACX_KEY_KP_ENTER:
+        if (!ctrl) Enter(sac);
+        return;
+    case SACX_KEY_TAB:
+        if (ctrl) return;
+        if (shift) Outdent();
+        else if (sac && (suggestion[0] || Complete()))
+        {
+            if (Insert(suggestion, Length(suggestion))) suggestion[0] = 0;
+        }
+        else
+        {
+            const uint32_t width = 4u - Column(LineStart(SelectionStart()), SelectionStart()) % 4u;
+            Insert("    ", width);
+        }
+        return;
     default:
-        if (key.text) { const char ch = (char)key.text; Insert(&ch, 1); }
-        break;
+        if (!ctrl && key.text) Type((char)key.text, sac);
+        return;
     }
+    if (!shift) anchor = caret;
 }
 
 void BrowserKey(const sacx_terminal_event &key)

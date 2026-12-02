@@ -92,9 +92,13 @@ extern "C"
 
     void kwindow_set_visible(kwindow_handle h, uint8_t visible);
     int kwindow_visible(kwindow_handle h);
+    int kwindow_set_fullscreen(kwindow_handle h,uint32_t fullscreen);
+    int kwindow_fullscreen(kwindow_handle h);
     int kwindow_focused(kwindow_handle h);
     int kwindow_raise(kwindow_handle h);
     void kwindow_set_title(kwindow_handle h, const char *title);
+    kgfx_obj_handle kwindow_titlebar(kwindow_handle h);
+    kgfx_obj_handle kwindow_title_text(kwindow_handle h);
     void kwindow_set_work_area_bottom_inset(uint32_t px);
     kgfx_obj_handle kwindow_root(kwindow_handle h);
     /* Returns visible top-level window roots. The compositor resolves their

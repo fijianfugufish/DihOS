@@ -24,7 +24,9 @@ function run(name, files, flags = []) {
   const env = Object.fromEntries(WebAssembly.Module.imports(module).map(({ name }) => [name, () => {
     if (name === 'terminal_capture_begin' || name === 'terminal_capture_end') return;
     if (name === 'kdir_open' || name === 'kfile_open') return -1;
-    if (name === 'dihos_shell_mode_close' || name === 'kwindow_style_default') return;
+    if (name === 'dihos_script_release_gui' || name === 'dihos_shell_mode_close' ||
+        name === 'dihos_shell_clear_tables' ||
+        name === 'kwindow_style_default') return;
     if (name === 'kwindow_ui_text_scale' || name === 'kwindow_ui_scale_i32') return 1;
     if (name === 'dihos_time_ticks' || name === 'dihos_time_monotonic_ms') return 0n;
     throw new Error('Unexpected kernel call: ' + name);

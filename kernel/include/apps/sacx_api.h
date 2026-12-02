@@ -163,7 +163,11 @@ extern "C"
         SACX_TERMINAL_PRESENT,
         SACX_TERMINAL_POLL,
         SACX_TERMINAL_MONITOR,
-        SACX_TERMINAL_SAVE
+        SACX_TERMINAL_SAVE,
+        SACX_TERMINAL_COPY_TEXT,
+        SACX_TERMINAL_PASTE_TEXT,
+        SACX_TERMINAL_SAC_STYLE,
+        SACX_TERMINAL_SAC_COMPLETE
     };
 
     enum
@@ -219,6 +223,16 @@ extern "C"
         char recovery[SACX_TERMINAL_PATH_CAP];
     } sacx_terminal_save;
 
+    typedef struct sacx_terminal_edit
+    {
+        const char *text;
+        uint32_t length;
+        char *output;
+        uint32_t capacity;
+        const char *prefix;
+        const char *path;
+    } sacx_terminal_edit;
+
     typedef struct sacx_terminal_io
     {
         int32_t x, y;
@@ -228,6 +242,7 @@ extern "C"
         sacx_terminal_event event;
         sacx_terminal_monitor *monitor; /* SACX_TERMINAL_MONITOR */
         sacx_terminal_save *save;      /* SACX_TERMINAL_SAVE */
+        sacx_terminal_edit *edit;      /* Text clipboard and SAC editor operations. */
     } sacx_terminal_io;
 
     typedef struct sacx_mouse_state

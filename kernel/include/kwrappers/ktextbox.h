@@ -23,6 +23,7 @@ extern "C"
         int idx;
     } ktextbox_handle;
 
+    /* A zero suffix capacity requests syntax colors only. */
     typedef void (*ktextbox_decorate_fn)(const char *text, uint8_t *styles, char *suffix,
                                          uint32_t suffix_capacity, void *user);
     void ktextbox_set_decoration(ktextbox_handle h, ktextbox_decorate_fn decorate);
@@ -77,6 +78,7 @@ extern "C"
 
     kgfx_obj_handle ktextbox_root(ktextbox_handle h);
     void ktextbox_set_callback(ktextbox_handle h, ktextbox_on_submit_fn on_submit, void *user);
+    void ktextbox_set_style(ktextbox_handle h, const ktextbox_style *style);
     void ktextbox_set_enabled(ktextbox_handle h, uint8_t enabled);
     int ktextbox_enabled(ktextbox_handle h);
     void ktextbox_set_focus(ktextbox_handle h, uint8_t focused);

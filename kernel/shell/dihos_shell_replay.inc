@@ -160,6 +160,17 @@ static int dihos_transform_replay(dihos_shell_stage *stage)
     const int select = strcmp(stage->name, "rows select") == 0;
     const int csv = strcmp(stage->name, "rows csv") == 0;
     const int names = strcmp(stage->name, "rows names") == 0;
+    const int values = strcmp(stage->name, "rows values") == 0;
+    const char *column = dihos_stage_named(stage, "column");
+    const char *row = dihos_stage_named(stage, "row");
+    uint32_t row_number = 0u, row_index = 0u;
+    if (values && (stage->positional_count || stage->named_count != 1u ||
+                   (column && (!*column || strchr(column, ','))) ||
+                   (!column && (dihos_parse_u32(row, &row_number) || !row_number))))
+    {
+        terminal_error("usage: rows values column=NAME|row=N");
+        return -1;
+    }
     const char *needle = dihos_stage_named(stage, "needle");
     const char *wanted = dihos_stage_named(stage, "columns");
     const int invert = dihos_is_yes(dihos_stage_named(stage, "invert"));
@@ -167,14 +178,14 @@ static int dihos_transform_replay(dihos_shell_stage *stage)
     if (match && !needle) needle = dihos_stage_named(stage, "match");
     if (match && !needle && stage->positional_count) needle = stage->positional[0];
     if ((match && (!needle || !*needle)) || (select && (!wanted || !*wanted)) ||
-        (!match && !select && !csv && !names))
+        (!match && !select && !csv && !names && !values))
     {
         terminal_error("missing or unsupported retained-output options");
         return -1;
     }
 
     /* Validate schemas before printing any CSV or projections. */
-    if (csv || select || names)
+    if (csv || select || names || values)
     {
         uint32_t scan = 0u;
         dihos_replay_header check, schema = {0};
@@ -188,7 +199,8 @@ static int dihos_transform_replay(dihos_shell_stage *stage)
             const char *labels[DIHOS_TABLE_COLS];
             uint8_t ids[DIHOS_TABLE_COLS];
             if (dihos_replay_cells(&check, payload, labels)) goto schema_error;
-            if ((select || names) && dihos_column_ids(names ? "name" : wanted, labels, check.columns, ids) < 1)
+            const char *projection = names ? "name" : select ? wanted : values ? column : 0;
+            if (projection && dihos_column_ids(projection, labels, check.columns, ids) < 1)
                 goto schema_error;
             if (csv && first_schema && (schema.columns != check.columns || schema.bytes != check.bytes ||
                                        memcmp(first_schema, payload, check.bytes))) goto schema_error;
@@ -241,8 +253,9 @@ static int dihos_transform_replay(dihos_shell_stage *stage)
             schema = header;
             result_cols = header.columns;
             for (uint32_t i = 0; i < result_cols; ++i) indices[i] = (uint8_t)i;
-            if (select || names)
-                result_cols = (uint32_t)dihos_column_ids(names ? "name" : wanted, fields, header.columns, indices);
+            const char *projection = names ? "name" : select ? wanted : values ? column : 0;
+            if (projection)
+                result_cols = (uint32_t)dihos_column_ids(projection, fields, header.columns, indices);
             for (uint32_t i = 0; i < result_cols; ++i)
             {
                 const uint32_t index = indices[i];
@@ -252,6 +265,13 @@ static int dihos_transform_replay(dihos_shell_stage *stage)
             }
             table_printed = 0;
             if (csv && !seen_header) dihos_csv_row(labels, result_cols);
+            if (select || (match && stage->replay_out))
+            {
+                dihos_replay_header head = schema;
+                head.columns = (uint8_t)result_cols;
+                if (dihos_emit_transformed(stage, &head, labels, columns, 1)) goto limit_error;
+                table_printed = 1;
+            }
             seen_header = 1;
             continue;
         }
@@ -269,7 +289,13 @@ static int dihos_transform_replay(dihos_shell_stage *stage)
         const char *cells[DIHOS_TABLE_COLS];
         for (uint32_t i = 0; i < result_cols; ++i) cells[i] = fields[indices[i]];
         if (csv) { dihos_csv_row(cells, result_cols); continue; }
-        if (names) { terminal_print(cells[0]); continue; }
+        if (names || (values && column)) { terminal_print(cells[0]); continue; }
+        if (values)
+        {
+            if (++row_index == row_number)
+                for (uint32_t i = 0; i < result_cols; ++i) terminal_print(cells[i]);
+            continue;
+        }
         if (!table_printed)
         {
             dihos_replay_header head = schema;
@@ -281,6 +307,11 @@ static int dihos_transform_replay(dihos_shell_stage *stage)
         if (dihos_emit_transformed(stage, &header, cells, columns, 0)) goto limit_error;
     }
     if (next < 0) goto limit_error;
+    if (row_number > row_index)
+    {
+        terminal_error("table row is out of range");
+        return -1;
+    }
     return 0;
 schema_error:
     terminal_error("table schema or column does not match the command");
@@ -325,39 +356,70 @@ static int dihos_directory_transform(dihos_shell_stage *stage)
     return rc;
 }
 
-static int dihos_redirect_output(const char *path, int append, const char *text, uint32_t length)
+typedef struct dihos_output_file
 {
-    char raw[DIHOS_SHELL_PATH_CAP], friendly[DIHOS_SHELL_PATH_CAP];
-    if (!kfile_storage_writable() || dihos_resolve_raw_path(path, friendly, raw))
+    FIL file;
+    FSIZE_t start;
+    int append;
+    char path[DIHOS_SHELL_PATH_CAP];
+} dihos_output_file;
+
+static int dihos_output_open(dihos_output_file *out, const char *path, int append, int override, const char *source)
+{
+    char friendly[DIHOS_SHELL_PATH_CAP];
+    if (!kfile_storage_writable() || dihos_resolve_raw_path(path, friendly, out->path))
     {
         terminal_error("redirection needs writable storage and a file path");
         return -1;
     }
-    FIL file;
-    const FRESULT result = f_open(&file, raw, FA_WRITE | (append ? FA_OPEN_APPEND : FA_CREATE_NEW));
+    if (dihos_check_write_path(friendly, override, 0)) return -1;
+    if (source && dihos_strstr_ci(out->path, source) && strlen(source) == strlen(out->path))
+    {
+        terminal_error("stream output must use a different file from its input");
+        return -1;
+    }
+    const FRESULT result = f_open(&out->file, out->path, FA_WRITE | (append ? FA_OPEN_APPEND : FA_CREATE_NEW));
     if (result != FR_OK)
     {
         terminal_error(!append && result == FR_EXIST ? "output file already exists; use >> to append" :
                                                       "could not open the output file");
         return -1;
     }
-    const FSIZE_t start = f_size(&file);
+    out->start = f_size(&out->file);
+    out->append = append;
+    return 0;
+}
+
+static int dihos_output_write(dihos_output_file *out, const char *text, uint32_t length)
+{
     UINT written = 0;
-    int failed = length && (f_write(&file, text, length, &written) != FR_OK || written != length);
-    if (!failed && f_sync(&file) != FR_OK) failed = 1;
-    if (failed && append)
+    return length && (f_write(&out->file, text, length, &written) != FR_OK || written != length);
+}
+
+static int dihos_output_close(dihos_output_file *out, int failed)
+{
+    if (!failed && f_sync(&out->file) != FR_OK) failed = 1;
+    if (failed && out->append)
     {
-        if (f_lseek(&file, start) != FR_OK || f_truncate(&file) != FR_OK || f_sync(&file) != FR_OK)
+        if (f_lseek(&out->file, out->start) != FR_OK || f_truncate(&out->file) != FR_OK ||
+            f_sync(&out->file) != FR_OK)
             terminal_warn("could not undo a partial append");
     }
-    if (f_close(&file) != FR_OK) failed = 1;
+    if (f_close(&out->file) != FR_OK) failed = 1;
     if (failed)
     {
-        if (!append && kfile_unlink(raw) != 0) terminal_warn("partial output file remains on disk");
+        if (!out->append && kfile_unlink(out->path) != 0) terminal_warn("partial output file remains on disk");
         terminal_error("could not finish writing output");
         return -1;
     }
     return 0;
+}
+
+static int dihos_redirect_output(const char *path, int append, int override, const char *text, uint32_t length)
+{
+    dihos_output_file out;
+    if (dihos_output_open(&out, path, append, override, 0)) return -1;
+    return dihos_output_close(&out, dihos_output_write(&out, text, length));
 }
 
 static int dihos_open_input(const char *path, KFile *file)

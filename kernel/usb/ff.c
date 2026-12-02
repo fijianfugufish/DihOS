@@ -1867,7 +1867,9 @@ static FRESULT dir_clear(			/* Returns FR_OK or FR_DISK_ERR */
 {
 	LBA_t sect;
 	UINT n, szb;
+#if FF_USE_LFN == 3
 	BYTE *ibuf;
+#endif
 
 	if (sync_window(fs) != FR_OK)
 		return FR_DISK_ERR;				/* Flush disk access window */
@@ -1889,10 +1891,15 @@ static FRESULT dir_clear(			/* Returns FR_OK or FR_DISK_ERR */
 	else
 #endif
 	{
-		ibuf = fs->win;
-		szb = 1; /* Use window buffer (many single-sector writes may take a time) */
-		for (n = 0; n < fs->csize && disk_write(fs->pdrv, ibuf, sect + n, szb) == RES_OK; n += szb)
-			; /* Fill the cluster with 0 */
+		/* Batch sector writes even when long-filename buffers live on the stack. */
+		static const BYTE zeros[16u * FF_MAX_SS] = {0};
+		const UINT max_sectors = (UINT)(sizeof zeros / SS(fs));
+		for (n = 0; n < fs->csize; n += szb)
+		{
+			szb = fs->csize - n;
+			if (szb > max_sectors) szb = max_sectors;
+			if (disk_write(fs->pdrv, zeros, sect + n, szb) != RES_OK) break;
+		}
 	}
 	return (n == fs->csize) ? FR_OK : FR_DISK_ERR;
 }

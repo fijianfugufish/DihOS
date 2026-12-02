@@ -12,6 +12,7 @@ extern "C"
 #include "kwrappers/ktext_timing.h"
 #include "kwrappers/colors.h"
 #include "kwrappers/kfile.h"
+#include "kwrappers/kimg.h"
 #include "kwrappers/kinput.h"
 #include "kwrappers/string.h"
 #include "kwrappers/kwindow.h"
@@ -31,12 +32,9 @@ static int g_log_pending_len = 0;
 
 struct Terminal::SacSession
 {
-    dihos_shell_session session;
     dihos_script_var vars[DIHOS_SCRIPT_MAX_VARS];
-    char snippet[16384];
-    uint32_t var_count, snippet_length, run_result;
-    int status;
-    bool collecting, interactive_run, editing, wait_enter_release;
+    uint32_t var_count;
+    bool editing, wait_enter_release;
     char draft[16384], draft_scratch[16384];
     uint8_t draft_styles[16384];
     uint32_t draft_length, draft_caret, draft_anchor, draft_goal;
@@ -210,6 +208,11 @@ static void terminal_log_write_text(const char *prefix, const char *text, int ne
         log_commit_open_line();
 }
 
+extern "C" void terminal_debug_log(const char *text)
+{
+    terminal_log_write_text("[DEBUG] ", text, 1);
+}
+
 static void terminal_log_flush_pending(void)
 {
     log_commit_open_line();
@@ -366,6 +369,10 @@ static kcolor rgb(uint8_t r, uint8_t g, uint8_t b)
 
 Terminal::Terminal()
 {
+    script_gui = nullptr;
+    script_gui_next_id = 0u;
+    script.gui = nullptr;
+    shell.tables = nullptr;
     sac = nullptr;
     picker = nullptr;
     tool_mode = {};
@@ -386,6 +393,7 @@ void Terminal::FlushLog()
 
 void Terminal::ResetState()
 {
+    argument_completion = {};
     if (visual_image.idx >= 0)
     {
         (void)kgfx_obj_destroy(visual_image);
@@ -412,7 +420,9 @@ void Terminal::ResetState()
     output_batch = output_changed = false;
     batch_columns = 0;
     replay_excluded = presenting_table = false;
-    ExitSacMode();
+    dihos_script_release_gui(&script);
+    ReleasePromptScript();
+    dihos_shell_clear_tables(&shell);
     dihos_shell_mode_close(&tool_mode);
     foreground_app = false;
     table_style = 0u;
@@ -470,6 +480,9 @@ void Terminal::ResetState()
     window.idx = -1;
     input_box.idx = -1;
     script_active = 0u;
+    interactive_script_result = 0u;
+    prompt_status = 0;
+    prompt_script = false;
     script_done_reported = 0u;
     sacx_active = 0u;
     sacx_done_reported = 0u;
@@ -553,8 +566,7 @@ const char *Terminal::InputPrompt()
         return nullptr;
     if (script_active)
         return dihos_script_waiting_input(&script) ? ScriptInputTail() : nullptr;
-    if (sac)
-        return sac->collecting ? "...> " : "sac> ";
+    if (tool_mode.attached_job) return "job input> ";
     if (tool_mode.kind != DIHOS_MODE_NONE)
         return tool_mode.kind == DIHOS_MODE_DATA ? "data> " : "jobs> ";
     return dihos_shell_session_prompt(&shell);
@@ -569,14 +581,14 @@ const char *Terminal::ScriptInputTail() const
 
 uint32_t Terminal::InputMode() const
 {
-    return sac ? (uint32_t)DIHOS_MODE_SAC : tool_mode.kind;
+    return tool_mode.kind;
 }
 
 dihos_mode_history *Terminal::ActiveModeHistory()
 {
     switch (InputMode())
     {
-    case DIHOS_MODE_SAC: return &subshell_history[0];
+    case DIHOS_MODE_NONE: return &subshell_history[0];
     case DIHOS_MODE_DATA: return &subshell_history[1];
     case DIHOS_MODE_JOBS: return &subshell_history[2];
     default: return nullptr;
@@ -591,7 +603,7 @@ const char *Terminal::HistoryEntry(uint32_t index)
 
 const char *Terminal::HistoryScript(const char *entry) const
 {
-    if (!sac || !entry) return nullptr;
+    if (InputMode() != DIHOS_MODE_NONE || !entry) return nullptr;
     const auto &history = subshell_history[0];
     for (uint32_t i = 0; i < history.count; ++i)
     {
@@ -606,7 +618,7 @@ void Terminal::RememberModeLine(const char *line, bool multiline)
     auto *history = ActiveModeHistory();
     if (!history) return;
     char preview[DIHOS_MODE_HISTORY_LINE_CAP];
-    const char *const newest = sac && history->count ?
+    const char *const newest = InputMode() == DIHOS_MODE_NONE && history->count ?
         history_scripts[(history->start + history->count - 1u) % DIHOS_MODE_HISTORY_CAP] : nullptr;
     if (multiline)
     {
@@ -633,7 +645,7 @@ void Terminal::RememberModeLine(const char *line, bool multiline)
         if (source) pmem_free_pages(source, (strlen(source) + 4096u) / 4096u);
         return;
     }
-    if (sac)
+    if (InputMode() == DIHOS_MODE_NONE)
     {
         auto &old = history_scripts[index];
         if (old) pmem_free_pages(old, (strlen(old) + 4096u) / 4096u);
@@ -641,11 +653,47 @@ void Terminal::RememberModeLine(const char *line, bool multiline)
     }
 }
 
+bool Terminal::CompleteArguments(const dihos_shell_session &session, const char *text,
+                                 char *suffix, uint32_t cap) const
+{
+    if (!cap) return false;
+    auto &cache = argument_completion;
+    const uint32_t mode = InputMode();
+    const uint64_t now = dihos_time_monotonic_ms();
+    if (cache.mode != mode || strcmp(cache.cwd, session.cwd) || strcmp(cache.text, text))
+    {
+        cache.valid = false;
+        if (strlen(text) >= sizeof(cache.text)) return false;
+        strcpy(cache.text, text);
+        strcpy(cache.cwd, session.cwd);
+        cache.mode = mode;
+        cache.ready_at = now + 120u;
+    }
+    if (kinput_key_down(KEY_BACKSPACE) || kinput_key_down(KEY_DELETE))
+    {
+        cache.ready_at = now + 120u;
+        return false;
+    }
+    if (!cache.valid)
+    {
+        if (now < cache.ready_at) return false;
+        cache.suffix[0] = 0;
+        if (mode != DIHOS_MODE_NONE || !sac || !sac->editing ||
+            !dihos_script_complete_imports(session.cwd, sac->draft, text, cache.suffix, sizeof(cache.suffix)))
+            (void)dihos_shell_complete_arguments(&session, mode, text, cache.suffix, sizeof(cache.suffix));
+        cache.valid = true;
+    }
+    const size_t length = strlen(cache.suffix);
+    if (!length || length >= cap) return false;
+    memcpy(suffix, cache.suffix, length + 1u);
+    return true;
+}
+
 void Terminal::CompleteSubshell(const char *text, char *suffix, uint32_t cap) const
 {
     if (!cap) return;
     while (*text == ' ' || *text == '\t') ++text;
-    if (sac && sac->collecting && *text != ':') return;
+    if (CompleteArguments(shell, text, suffix, cap)) return;
     char complete[DIHOS_SHELL_LINE_CAP];
     if (dihos_shell_mode_complete(InputMode(), text, complete, sizeof(complete)))
     {
@@ -1035,10 +1083,10 @@ void Terminal::RefreshVisibleLines()
         bool numeric_field = false;
         for (uint16_t byte = 0; byte <= line->len && shown < columns; ++byte)
         {
-            if (number && byte == echo->header.widths[0])
+            if (number && byte == (number == 1u ? echo->header.widths[0] : 0u))
             {
                 if (number != 1u)
-                    for (unsigned gap = 0; gap < 5u; ++gap) emit(' ', 5u);
+                    for (unsigned gap = 0; gap < echo->header.widths[0]; ++gap) emit(' ', 5u);
                 int place = 10000;
                 int padding = 7;
                 while ((uint32_t)place > number) place /= 10;
@@ -1156,6 +1204,16 @@ void Terminal::Initialize(kfont *font, const char *title, int new_slot_index)
                           const char *const *values, void *user) {
         static_cast<Terminal *>(user)->PresentTable(text, columns, count, values);
     };
+    io.environment = [](int clear, void *user) {
+        return static_cast<Terminal *>(user)->EnvironmentCommand(clear != 0);
+    };
+    io.run_script = [](const char *raw, const char *friendly, const char *const *args,
+                       uint32_t count, void *user) {
+        return static_cast<Terminal *>(user)->StartInteractiveScript(raw, friendly, args, count);
+    };
+    io.replay_columns = [](uint32_t selector, char *labels, uint32_t cap, void *user) {
+        return static_cast<Terminal *>(user)->ReplayColumns(selector, labels, cap);
+    };
     io.page = [](const char *path, const char *text, uint32_t length, void *user) {
         return static_cast<Terminal *>(user)->OpenPage(path, text, length);
     };
@@ -1169,6 +1227,12 @@ void Terminal::Initialize(kfont *font, const char *title, int new_slot_index)
         static_cast<Terminal *>(user)->PrintColored(text, fg, bg);
     };
     io.user = this;
+    io.variables = [](uint32_t **count, void *user) -> dihos_script_var * {
+        auto &terminal = *static_cast<Terminal *>(user);
+        if (!terminal.EnsurePromptScript()) return nullptr;
+        *count = &terminal.sac->var_count;
+        return terminal.sac->vars;
+    };
     dihos_shell_session_init(&shell, &io);
 
     if (font)
@@ -1229,6 +1293,7 @@ void Terminal::Initialize(kfont *font, const char *title, int new_slot_index)
 
 void Terminal::Clear()
 {
+    argument_completion.valid = false;
     terminal_log_flush_pending();
     ClearRecords();
     row_origin = 0u;
@@ -1244,6 +1309,7 @@ void Terminal::Clear()
 
 void Terminal::ClearNoFlush()
 {
+    argument_completion.valid = false;
     ClearRecords();
     row_origin = 0u;
     line_count = 0;
@@ -1256,8 +1322,22 @@ void Terminal::ClearNoFlush()
     RefreshVisibleLines();
 }
 
+static bool prompt_uses_variables(const char *text)
+{
+    if (strchr(text, '$')) return true;
+    for (const char *p = text; (p = strchr(p, '%')); ++p)
+    {
+        if (p[1] == '%') return true;
+        const char *end = p + 1;
+        while ((*end >= 'a' && *end <= 'z') || (*end >= 'A' && *end <= 'Z') || *end == '_') ++end;
+        if (end > p + 1 && *end == '%') return true;
+    }
+    return false;
+}
+
 void Terminal::SubmitInput(const char *text)
 {
+    argument_completion.valid = false;
     const char *prompt = InputPrompt();
     char echoed[DIHOS_SHELL_PROMPT_CAP + DIHOS_SHELL_LINE_CAP];
     char submitted[DIHOS_SHELL_LINE_CAP];
@@ -1268,10 +1348,10 @@ void Terminal::SubmitInput(const char *text)
         strncpy(submitted, text, sizeof(submitted) - 1u);
     submitted[sizeof(submitted) - 1u] = 0;
 
-    if (sac && !script_active && !sac->collecting &&
+    if (InputMode() == DIHOS_MODE_NONE && !script_active && !sacx_active &&
         (kinput_key_down(KEY_LCTRL) || kinput_key_down(KEY_RCTRL)))
     {
-        OpenInlineDraft(submitted[0] || !sac->draft_length ? submitted : nullptr, true);
+        OpenInlineDraft(submitted[0] || !sac || !sac->draft_length ? submitted : nullptr, true);
         return;
     }
 
@@ -1302,6 +1382,12 @@ void Terminal::SubmitInput(const char *text)
         return;
     }
 
+    if (tool_mode.attached_job)
+    {
+        (void)dihos_shell_mode_execute(&shell, &tool_mode, submitted);
+        RefreshVisibleLines();
+        return;
+    }
     PrintInputEcho(prompt, submitted);
     if (++last_result == 0u) ++last_result;
     current_result = last_result;
@@ -1312,20 +1398,47 @@ void Terminal::SubmitInput(const char *text)
         while (*command == ' ' || *command == '\t') ++command;
         RememberModeLine(strcmp(command, "quit") == 0 ? nullptr : submitted);
     }
-    if (sac)
-        HandleSacInput(submitted);
-    else if (tool_mode.kind != DIHOS_MODE_NONE)
+    if (tool_mode.kind != DIHOS_MODE_NONE)
     {
         if (dihos_shell_mode_execute(&shell, &tool_mode, submitted) == 1)
             dihos_shell_mode_close(&tool_mode);
     }
     else if (submitted[0])
-        (void)dihos_shell_execute_interactive(&shell, submitted);
+    {
+        if (dihos_script_is_statement(submitted))
+        {
+            dihos_shell_remember(&shell, submitted);
+            prompt_status = StartPromptScript(submitted);
+        }
+        else
+        {
+            char expanded[DIHOS_SHELL_LINE_CAP];
+            const char *command = submitted;
+            if (prompt_uses_variables(submitted))
+            {
+                const int result = dihos_script_expand_prompt(&script, &shell, sac ? sac->vars : nullptr,
+                    sac ? sac->var_count : 0u, prompt_status, submitted, expanded, sizeof(expanded));
+                command = result ? nullptr : expanded;
+            }
+            if (command)
+            {
+                BeginOutputBatch();
+                prompt_status = dihos_shell_execute_prompt(&shell, command, submitted);
+                output_batch = false;
+            }
+            else
+            {
+                dihos_shell_remember(&shell, submitted);
+                prompt_status = -1;
+            }
+        }
+    }
     current_result = 0u;
     line_open = 0;
     RefreshVisibleLines();
 }
 
+static const char *style_shell_input(const char *text, uint8_t *styles, bool grouped);
 #include "terminal_sac_input.inc"
 
 static const char *style_shell_input(const char *text, uint8_t *styles, bool grouped)
@@ -1394,29 +1507,80 @@ static const char *style_shell_input(const char *text, uint8_t *styles, bool gro
     return prefix;
 }
 
-void Terminal::DecorateInput(const char *text, uint8_t *styles, char *suggestion, uint32_t cap)
+void Terminal::CompleteMainInput(const char *text, const char *prefix, char *suffix, uint32_t cap) const
 {
-    if (script_active) return;
+    if (!cap) return;
     if (sac)
     {
-        style_sac_input(text, styles);
-        CompleteSubshell(text, suggestion, cap);
-        return;
+        const char *end = text + strlen(text);
+        const char *name = end;
+        while (name > text && sac_identifier(name[-1])) --name;
+        const bool braces = name > text && name[-1] == '{';
+        const char *marker = braces ? name - 1 : name;
+        if (marker > text && marker[-1] == '$' && (marker - text < 2 || marker[-2] != '$'))
+        {
+            const size_t typed = (size_t)(end - name);
+            const char *first = nullptr;
+            size_t shared = 0;
+            unsigned matches = 0;
+            for (uint32_t i = 0; i < sac->var_count; ++i)
+            {
+                const char *candidate = sac->vars[i].name;
+                if (strncmp(candidate, name, typed)) continue;
+                if (!matches)
+                {
+                    first = candidate;
+                    shared = strlen(candidate);
+                }
+                else
+                {
+                    size_t same = typed;
+                    while (same < shared && first[same] == candidate[same]) ++same;
+                    shared = same;
+                }
+                ++matches;
+            }
+            const bool close = braces && matches == 1;
+            if (matches && shared - typed + close < cap)
+            {
+                memcpy(suffix, first + typed, shared - typed);
+                if (close) suffix[shared++ - typed] = '}';
+                suffix[shared - typed] = 0;
+            }
+            return;
+        }
     }
-    const char *prefix = style_shell_input(text, styles, tool_mode.kind == DIHOS_MODE_NONE);
-    if (tool_mode.kind != DIHOS_MODE_NONE)
-    {
-        CompleteSubshell(text, suggestion, cap);
-        return;
-    }
-    if (!cap) return;
+    if (CompleteArguments(shell, text, suffix, cap)) return;
     while (*prefix == ' ' || *prefix == '\t') ++prefix;
     char complete[DIHOS_SHELL_LINE_CAP];
-    if (dihos_shell_complete(prefix, complete, sizeof(complete)))
+    if (dihos_shell_complete(prefix, complete, sizeof(complete)) ||
+        dihos_shell_mode_complete(DIHOS_MODE_SAC, prefix, complete, sizeof(complete)))
     {
-        strncpy(suggestion, complete + strlen(prefix), cap - 1u);
-        suggestion[cap - 1u] = 0;
+        strncpy(suffix, complete + strlen(prefix), cap - 1u);
+        suffix[cap - 1u] = 0;
     }
+}
+
+void Terminal::DecorateInput(const char *text, uint8_t *styles, char *suggestion, uint32_t cap)
+{
+    if (script_active || tool_mode.attached_job) return;
+    if (tool_mode.kind != DIHOS_MODE_NONE)
+    {
+        style_shell_input(text, styles, false);
+        CompleteSubshell(text, suggestion, cap);
+        return;
+    }
+    const char *prefix = style_shell_input(text, styles, true);
+    if (dihos_script_is_statement(text))
+    {
+        memset(styles, 0, strlen(text));
+        style_sac_input(text, styles);
+    }
+    else
+    {
+        style_shell_variables(text, styles);
+    }
+    CompleteMainInput(text, prefix, suggestion, cap);
 }
 
 void Terminal::PrintInputEcho(const char *prompt, const char *text, bool numbered)
@@ -1425,8 +1589,8 @@ void Terminal::PrintInputEcho(const char *prompt, const char *text, bool numbere
     uint8_t single_line_styles[DIHOS_SHELL_LINE_CAP];
     uint8_t *styles = numbered ? sac->draft_styles : single_line_styles;
     memset(styles, 0, strlen(text));
-    if (sac) style_sac_input(text, styles);
-    else style_shell_input(text, styles, tool_mode.kind == DIHOS_MODE_NONE);
+    if (numbered) style_prompt_draft(text, styles);
+    else DecorateInput(text, styles, nullptr, 0u);
 
     BeginOutputBatch();
     line_open = 0;
@@ -1472,116 +1636,84 @@ void Terminal::PrintColored(const char *text, uint32_t fg, uint32_t bg)
 int Terminal::LaunchForeground(const char *raw, const char *friendly,
                                const char *arg_raw, const char *arg_friendly)
 {
-    if (ProgramActive() || visual_active || !Visible())
-        return -1;
-    if (raw)
-        return StartProgramWithArg(raw, friendly, arg_raw, arg_friendly, TERMINAL_OPEN_FLAG_FOREGROUND);
+    if (!raw || ProgramActive() || visual_active || !Visible()) return -1;
+    return StartProgramWithArg(raw, friendly, arg_raw, arg_friendly, TERMINAL_OPEN_FLAG_FOREGROUND);
+}
 
+#include "terminal_script_gui.inc"
+
+bool Terminal::EnsurePromptScript()
+{
+    if (sac) return true;
     const uint64_t pages = (sizeof(*sac) + 4095u) / 4096u;
     sac = static_cast<SacSession *>(pmem_alloc_pages(pages));
     if (!sac)
-        return -1;
+    {
+        Error("Could not allocate space for the terminal environment.");
+        return false;
+    }
     memset(sac, 0, sizeof(*sac));
-    dihos_shell_session_init(&sac->session, &shell.io);
-    strncpy(sac->session.cwd, shell.cwd, sizeof(sac->session.cwd) - 1u);
-    return 0;
+    return true;
 }
 
-void Terminal::ExitSacMode()
+void Terminal::ReleasePromptScript()
 {
-    if (!sac)
-        return;
+    if (!sac) return;
     pmem_free_pages(sac, (sizeof(*sac) + 4095u) / 4096u);
     sac = nullptr;
 }
 
-void Terminal::HandleSacInput(const char *text)
+int Terminal::EnvironmentCommand(bool clear)
 {
-    if (!sac)
-        return;
-    while (*text == ' ' || *text == '\t') ++text;
-    if (sac->collecting && strcmp(text, ":cancel") == 0)
+    if (clear)
     {
-        sac->collecting = false;
-        sac->snippet_length = 0;
-        return;
+        if (sac)
+        {
+            memset(sac->vars, 0, sac->var_count * sizeof(sac->vars[0]));
+            sac->var_count = 0u;
+        }
+        Success("Cleared this terminal's variables.");
     }
-    if (sac->collecting && strcmp(text, ":submit") != 0)
-    {
-        const uint32_t length = (uint32_t)strlen(text);
-        if (length + sac->snippet_length + 2u > sizeof(sac->snippet))
-        {
-            Warn("SAC snippet is full. Use :submit or :cancel.");
-            return;
-        }
-        memcpy(sac->snippet + sac->snippet_length, text, length);
-        sac->snippet_length += length;
-        sac->snippet[sac->snippet_length++] = '\n';
-        sac->snippet[sac->snippet_length] = 0;
-        return;
-    }
-
-    if (!sac->collecting)
-    {
-        if (!*text) return;
-        if (strcmp(text, "quit") == 0)
-        {
-            ExitSacMode();
-            return;
-        }
-        if (strcmp(text, "help") == 0)
-        {
-            dihos_shell_sac_help(&sac->session);
-            return;
-        }
-        if (strcmp(text, "status") == 0)
-        {
-            char value[16];
-            terminal_i32_to_dec(sac->status, value, sizeof(value));
-            Print(value);
-            return;
-        }
-        if (strcmp(text, ":begin") == 0)
-        {
-            sac->collecting = true;
-            sac->snippet_length = 0;
-            sac->snippet[0] = 0;
-            return;
-        }
-    }
-
-    const bool file = !sac->collecting &&
-        (strcmp(text, "run") == 0 || strncmp(text, "run ", 4) == 0 || strncmp(text, "run\t", 4) == 0);
-    int result = -1;
-    if (file)
-    {
-        char command[DIHOS_SHELL_LINE_CAP], raw[DIHOS_SHELL_PATH_CAP], friendly[DIHOS_SHELL_PATH_CAP];
-        const char *args[DIHOS_SCRIPT_MAX_ARGS + 2u];
-        strncpy(command, text, sizeof(command) - 1u);
-        command[sizeof(command) - 1u] = 0;
-        const int count = dihos_shell_parse_words(command, args, sizeof(args) / sizeof(args[0]));
-        if (count < 2 || !has_extension(args[1], ".sac") ||
-            dihos_path_resolve_raw(sac->session.cwd, args[1], friendly, sizeof(friendly), raw, sizeof(raw)) != 0)
-            Error("usage: run <path.sac> [args...]");
-        else
-            result = dihos_script_load_file_with_args(&script, &sac->session, raw, friendly, "", args + 2, (uint32_t)count - 2u);
-    }
+    else if (!sac || !sac->var_count)
+        Print("This terminal has no variables.");
     else
-        result = dihos_script_load_text(&script, &sac->session, sac->collecting ? sac->snippet : text,
-                                        sac->vars, sac->var_count);
-    if (!result && sac->collecting) RememberModeLine(sac->snippet, true);
-    sac->collecting = false;
-    sac->snippet_length = 0;
-    if (result != 0)
     {
-        sac->status = result;
-        return;
+        for (uint32_t i = 0; i < sac->var_count; ++i)
+        {
+            const auto &var = sac->vars[i];
+            PrintInline(var.name);
+            PrintInline(" = ");
+            Print(var.value);
+        }
     }
-    sac->interactive_run = !file;
-    sac->run_result = current_result;
-    script_active = 1u;
+    return 0;
+}
+
+int Terminal::StartPromptScript(const char *text)
+{
+    if (!EnsurePromptScript()) return -1;
+    const int result = dihos_script_load_text(&script, &shell, text, sac->vars, sac->var_count);
+    if (result) return result;
+    EnableScriptGui();
+    prompt_script = true;
+    interactive_script_result = current_result;
+    script_active = program_window_expected_visible = 1u;
     script_done_reported = 0u;
-    program_window_expected_visible = 1u;
+    return 0;
+}
+
+int Terminal::StartInteractiveScript(const char *raw, const char *friendly,
+                                     const char *const *args, uint32_t count)
+{
+    if (script_active || sacx_active) return -1;
+    const int rc = dihos_script_load_file_with_args(&script, &shell, raw, friendly, "", args, count);
+    if (rc) return rc;
+    EnableScriptGui();
+    prompt_script = false;
+    script_active = program_window_expected_visible = 1u;
+    script_done_reported = 0u;
+    interactive_script_result = current_result;
+    return 0;
 }
 
 void Terminal::BeginOutputBatch()
@@ -1615,8 +1747,8 @@ void Terminal::WriteStyledText(const char *text, kcolor color, int force_new_lin
     auto assign_number = [&](TerminalLine &line, uint32_t number) {
         if (!line.echo_style || !number || line.echo_style->first_line) return;
         line.echo_style->first_line = number;
-        line.echo_style->header.widths[0] = (uint8_t)(number == 1u ? prompt_bytes : 0u);
-        append_cells(line, number == 1u ? 7u : 12u);
+        line.echo_style->header.widths[0] = (uint8_t)prompt_bytes;
+        append_cells(line, (uint16_t)(number == 1u ? 7u : 7u + prompt_bytes));
     };
 
     if (line_open)
@@ -2346,7 +2478,7 @@ int Terminal::Initialized() const
 
 int Terminal::ProgramActive() const
 {
-    return (script_active || sacx_active || sac || picker || pager || tool_mode.kind != DIHOS_MODE_NONE) ? 1 : 0;
+    return (script_active || sacx_active || (sac && sac->editing) || picker || pager || tool_mode.kind != DIHOS_MODE_NONE) ? 1 : 0;
 }
 
 int Terminal::ScriptActive() const
@@ -2360,7 +2492,6 @@ int Terminal::CancelProgramIfClosed()
     {
         if (!Visible())
         {
-            ExitSacMode();
             dihos_shell_mode_close(&tool_mode);
             if (picker) ClosePicker();
             if (pager) ClosePage();
@@ -2376,8 +2507,10 @@ int Terminal::CancelProgramIfClosed()
     {
         script_active = 0u;
         script_done_reported = 1u;
+        dihos_script_release_gui(&script);
         memset(&script, 0, sizeof(script));
-        ExitSacMode();
+        interactive_script_result = 0u;
+        prompt_script = false;
     }
 
     if (sacx_active)
@@ -2467,6 +2600,7 @@ int Terminal::StartProgramWithArg(const char *raw_path, const char *friendly_pat
         return -1;
     }
 
+    dihos_script_release_gui(&script);
     script_active = 0u;
     script_done_reported = 1u;
     sacx_active = 1u;
@@ -2502,6 +2636,7 @@ int Terminal::StartScript(const char *raw_path, const char *friendly_path, uint3
     PrintInline("running ");
     Print(friendly_path && friendly_path[0] ? friendly_path : raw_path);
 
+    dihos_script_release_gui(&script);
     if (dihos_script_load_file(&script, &shell, raw_path, friendly_path) != 0)
     {
         script_active = 0u;
@@ -2516,6 +2651,7 @@ int Terminal::StartScript(const char *raw_path, const char *friendly_path, uint3
         return 0;
     }
 
+    if (!no_window) EnableScriptGui();
     script_active = 1u;
     script_done_reported = 0u;
     sacx_active = 0u;
@@ -2537,16 +2673,17 @@ void Terminal::UpdateScript()
     if (CancelProgramIfClosed())
         return;
 
+    UpdateScriptGui();
     if (dihos_script_waiting_input(&script) ||
         (script.waiting_sleep && dihos_time_ticks() < script.sleep_until_tick)) return;
     const uint32_t previous_result = current_result;
-    if (sac) current_result = sac->run_result;
+    current_result = interactive_script_result;
     BeginOutputBatch();
     const uint64_t started = dihos_time_monotonic_ms();
     for (unsigned step = 0; step < 24u; ++step)
     {
         if (dihos_script_step(&script, 1u) != 0 || dihos_script_waiting_input(&script) ||
-            script.waiting_sleep || dihos_time_monotonic_ms() - started >= 2u)
+            script.waiting_sleep || script.gui_wait_handle || dihos_time_monotonic_ms() - started >= 2u)
             break;
     }
     current_result = previous_result;
@@ -2573,29 +2710,37 @@ void Terminal::UpdateScript()
     if (!dihos_script_finished(&script))
         return;
 
-    if (sac)
-    {
-        sac->status = dihos_script_exit_status(&script);
-        if (sac->interactive_run)
-        {
-            sac->var_count = script.var_count;
-            memcpy(sac->vars, script.vars, sac->var_count * sizeof(*sac->vars));
-        }
-        if (dihos_script_exit_text(&script)[0])
-        {
-            current_result = sac->run_result;
-            Print(dihos_script_exit_text(&script));
-            current_result = previous_result;
-        }
-        script_active = 0u;
-        script_done_reported = 1u;
-        program_window_expected_visible = 0u;
-        RefreshVisibleLines();
-        return;
-    }
+    if (prompt_script && sac)
+        sac->var_count = dihos_script_export_vars(&script, sac->vars);
+    prompt_script = false;
 
     script_active = 0u;
     program_window_expected_visible = 0u;
+    if (interactive_script_result)
+    {
+        const int exit_status = dihos_script_exit_status(&script);
+        prompt_status = exit_status;
+        const char *message = dihos_script_exit_text(&script);
+        strncpy(shell.run_status_text, message, sizeof(shell.run_status_text) - 1u);
+        shell.run_status_text[sizeof(shell.run_status_text) - 1u] = 0;
+        current_result = interactive_script_result;
+        if (*message) Print(message);
+        current_result = previous_result;
+        interactive_script_result = 0u;
+        script_done_reported = 1u;
+        if (exit_status)
+        {
+            char report[48];
+            ksb error;
+            terminal_i32_to_dec(exit_status, status, sizeof(status));
+            ksb_init(&error, report, sizeof(report));
+            ksb_puts(&error, "SAC exited with status ");
+            ksb_puts(&error, status);
+            Error(report);
+        }
+        RefreshVisibleLines();
+        return;
+    }
     if (script_done_reported)
         return;
 
@@ -2713,7 +2858,7 @@ static int terminal_file_hash(const char *path, uint64_t *hash, uint32_t *length
     if (kfile_open(&file, path, KFILE_READ) != 0)
         return -1;
     const uint64_t size = kfile_size(&file);
-    uint8_t bytes[1024];
+    uint8_t bytes[4096];
     uint64_t digest = 14695981039346656037ull;
     uint32_t read = 0;
     int result = size <= SACX_TERMINAL_FILE_CAP ? 0 : -1;
@@ -2936,6 +3081,11 @@ int Terminal::AppTerminal(uint32_t task_id, uint32_t operation, sacx_terminal_io
         return 0;
     case SACX_TERMINAL_SAVE:
         return request ? terminal_save_file(request->save) : -1;
+    case SACX_TERMINAL_COPY_TEXT:
+    case SACX_TERMINAL_PASTE_TEXT:
+    case SACX_TERMINAL_SAC_STYLE:
+    case SACX_TERMINAL_SAC_COMPLETE:
+        return request && request->edit ? terminal_edit_request(&shell, operation, *request->edit) : -1;
     case SACX_TERMINAL_MONITOR:
         if (!request || !request->monitor)
             return -1;
@@ -3040,16 +3190,24 @@ void Terminal::UpdateInput()
     if (!font_ptr)
         return;
 
-    if ((sac || picker || pager || tool_mode.kind != DIHOS_MODE_NONE) && !Visible())
+    if ((picker || pager || tool_mode.kind != DIHOS_MODE_NONE) && !Visible())
         (void)CancelProgramIfClosed();
-    dihos_shell_mode_update(&shell, &tool_mode);
-    if (sac && script_active && Visible() && kwindow_focused(window) &&
+    if (tool_mode.watched_job)
+    {
+        BeginOutputBatch();
+        dihos_shell_mode_update(&shell, &tool_mode);
+        EndOutputBatch();
+    }
+    if (script_active && Visible() && (kwindow_focused(window) || ScriptGuiFocused()) &&
         (kinput_key_down(KEY_LCTRL) || kinput_key_down(KEY_RCTRL)) && kinput_key_pressed(KEY_C))
     {
         script_active = 0u;
         script_done_reported = 1u;
         program_window_expected_visible = 0u;
-        sac->status = 130;
+        dihos_script_release_gui(&script);
+        prompt_status = 130;
+        prompt_script = false;
+        interactive_script_result = 0u;
         if (input_box.idx >= 0) ktextbox_clear(input_box);
         Print("SAC run cancelled");
     }
@@ -3116,7 +3274,7 @@ void Terminal::UpdateInput()
     client_bottom = root->u.rect.y + (int32_t)root->u.rect.h - padding_y;
     accepts_pointer = kwindow_point_can_receive_input(window, mouse.x, mouse.y) || kwindow_focused(window);
 
-    if (kwindow_focused(window) && !script_active && !sacx_active &&
+    if (kwindow_focused(window) && !script_active && !sacx_active && !tool_mode.attached_job &&
         (kinput_key_down(KEY_LCTRL) || kinput_key_down(KEY_RCTRL)) && kinput_key_pressed(KEY_R))
     {
         if (OpenPicker(true, nullptr) == 0)
@@ -3139,7 +3297,7 @@ void Terminal::UpdateInput()
         ktextbox_set_focus(input_box, 1);
     }
 
-    if (input_box.idx >= 0 && ktextbox_focused(input_box) && !script_active && !sacx_active)
+    if (input_box.idx >= 0 && ktextbox_focused(input_box) && !script_active && !sacx_active && !tool_mode.attached_job)
     {
         const bool up = kinput_key_pressed(KEY_UP);
         if (up || kinput_key_pressed(KEY_DOWN))

@@ -1429,6 +1429,17 @@ void kwindow_set_visible(kwindow_handle h, uint8_t visible)
     kbutton_set_enabled(G_windows[h.idx].fullscreen_button, visible ? 1u : 0u);
 }
 
+int kwindow_set_fullscreen(kwindow_handle h,uint32_t fullscreen)
+{
+    if(!kwindow_handle_valid(h))return -1;
+    if(!!G_windows[h.idx].fullscreen!=!!fullscreen)kwindow_toggle_fullscreen(&G_windows[h.idx]);
+    return 0;
+}
+int kwindow_fullscreen(kwindow_handle h)
+{
+    return kwindow_handle_valid(h)?G_windows[h.idx].fullscreen:0;
+}
+
 int kwindow_visible(kwindow_handle h)
 {
     if (!kwindow_handle_valid(h))
@@ -1473,6 +1484,16 @@ int kwindow_focused(kwindow_handle h)
     }
 
     return found_front && target_z >= front_z;
+}
+
+kgfx_obj_handle kwindow_titlebar(kwindow_handle h)
+{
+    return kwindow_handle_valid(h) ? G_windows[h.idx].titlebar : (kgfx_obj_handle){-1, 0u};
+}
+
+kgfx_obj_handle kwindow_title_text(kwindow_handle h)
+{
+    return kwindow_handle_valid(h) ? G_windows[h.idx].title_text : (kgfx_obj_handle){-1, 0u};
 }
 
 int kwindow_set_close_deferred(kwindow_handle h, uint8_t deferred)

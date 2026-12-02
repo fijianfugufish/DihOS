@@ -1,0 +1,75 @@
+include gui
+
+gui:define-style base bg=171E2A fg=E1E9F2 border=5979A1 titlebar=25354B hover=25354B focus=2D3B50
+gui:define-style primary bg=2C5363 hover=367080 pressed=23434F
+gui:define-style heading fg=9FDFCB
+gui:default-style $base
+
+gui:window win 90 120 440 290 "SAC GUI Playground"
+
+gui:label home_title $win 18 20 "GUI Playground"
+gui:label home_tip $win 46 20 "Open the second screen or try the title-bar buttons."
+gui:button open $win 82 20 168 34 "Open controls"
+gui:button full $win 82 202 168 34 "Go fullscreen"
+gui:label mode_label $win 150 20 "Windowed"
+gui:button quit $win 180 20 110 32 "Quit"
+
+gui:label controls_title $win 18 20 "Controls"
+gui:entry name $win 48 20 250 30 "DihOS"
+gui:button apply $win 48 282 88 30 "Apply"
+gui:label greeting $win 94 20 "Change the name and press Enter."
+gui:button back $win 180 20 110 32 "Back"
+
+gui:set-style $home_title $heading
+gui:set-style $controls_title $heading
+gui:set-style $open $primary
+gui:set-style $apply $primary
+
+gui:screen home $win $home_title $home_tip $open $full $mode_label $quit
+gui:screen controls $win $controls_title $name $apply $greeting $mode_label $back
+gui:show $home
+let maximized = 0
+
+while true
+    gui:wait $win -> event
+    if "$event" == "close"
+        system echo Playground closed from the title bar.
+        break
+    end
+    if "$event" == "fullscreen"
+        let maximized = 1
+        gui:set $mode_label "Fullscreen"
+        gui:set $full "Restore window"
+    end
+    if "$event" == "restore"
+        let maximized = 0
+        gui:set $mode_label "Windowed"
+        gui:set $full "Go fullscreen"
+    end
+    if "$event" == "click:$full"
+        if $maximized == 1
+            gui:fullscreen $win 0
+        else
+            gui:fullscreen $win 1
+        end
+    end
+    if "$event" == "click:$open"
+        gui:show $controls
+    end
+    if "$event" == "click:$back"
+        gui:show $home
+    end
+    if "$event" == "click:$apply"
+        gui:value $name -> person
+        gui:set $greeting "Hello, $person"
+    end
+    if "$event" == "submit:$name"
+        gui:value $name -> person
+        gui:set $greeting "Hello, $person"
+    end
+    if "$event" == "click:$quit"
+        break
+    end
+end
+
+gui:close $win

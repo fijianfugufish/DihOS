@@ -145,23 +145,43 @@ void Terminal::FormatHeader(const TableRecord *table, char *text, uint32_t capac
     }
 }
 
-int Terminal::ReplayOutput(uint32_t selector, dihos_replay_buffer *out) const
+uint32_t Terminal::ReplayResult(uint32_t selector) const
 {
     uint32_t result = 0u;
-    if (selector != DIHOS_REPLAY_ALL)
+    for (int i = line_count - 1; i >= 0; --i)
     {
-        for (int i = line_count - 1; i >= 0; --i)
-        {
-            const TerminalLine &line = Line(i);
-            if (!line.result || line.result == current_result || line.result == result ||
-                line.replay_excluded || (!line.len && !line.record) ||
-                (line.table && !line.record))
-                continue;
-            result = line.result;
-            if (--selector == 0u) break;
-        }
-        if (selector) return -1;
+        const TerminalLine &line = Line(i);
+        if (!line.result || line.result == current_result || line.result == result ||
+            line.replay_excluded || (!line.len && !line.record) || (line.table && !line.record))
+            continue;
+        result = line.result;
+        if (--selector == 0u) return result;
     }
+    return 0u;
+}
+
+uint32_t Terminal::ReplayColumns(uint32_t selector, char *labels, uint32_t capacity) const
+{
+    if (!selector || selector == DIHOS_REPLAY_ALL) return 0u;
+    const uint32_t result = ReplayResult(selector);
+    if (!result) return 0u;
+    const TableRecord *schema = nullptr;
+    for (int i = line_count - 1; i >= 0; --i)
+    {
+        const TerminalLine &line = Line(i);
+        if (line.result != result || line.replay_excluded) continue;
+        if (!line.table || (schema && schema != line.table)) return 0u;
+        schema = line.table;
+    }
+    if (!schema || schema->header.bytes > capacity) return 0u;
+    memcpy(labels, schema->payload, schema->header.bytes);
+    return schema->header.columns;
+}
+
+int Terminal::ReplayOutput(uint32_t selector, dihos_replay_buffer *out) const
+{
+    const uint32_t result = selector == DIHOS_REPLAY_ALL ? 0u : ReplayResult(selector);
+    if (!result && selector != DIHOS_REPLAY_ALL) return -1;
 
     const TableRecord *last_table = nullptr;
     for (int i = 0; i < line_count; ++i)

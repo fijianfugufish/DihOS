@@ -96,7 +96,8 @@ static int dihos_cmd_rows(dihos_shell_stage *stage)
         terminal_error("this command needs directory rows from files list");
         return -1;
     }
-    if (strcmp(stage->name, "rows select") == 0 || strcmp(stage->name, "rows csv") == 0)
+    if (!strcmp(stage->name, "rows select") || !strcmp(stage->name, "rows csv") ||
+        !strcmp(stage->name, "rows values"))
         return dihos_directory_transform(stage);
     if (strcmp(stage->name, "rows where") == 0)
     {
@@ -166,7 +167,7 @@ static int dihos_cmd_rows(dihos_shell_stage *stage)
         return 0;
     }
 
-    if (!stage->capture_only)
+    if (!stage->capture_only || stage->replay_out)
         dihos_show_rows(rows);
     return 0;
 usage:
@@ -208,6 +209,9 @@ typedef struct dihos_copy_job
 static dihos_copy_job G_copy_jobs[DIHOS_JOBS_MAX];
 static uint32_t G_copy_id, G_copy_turn;
 static uint8_t G_copy_updating;
+
+static dihos_copy_job *dihos_job_by_id(uint32_t id);
+#include "dihos_shell_script_jobs.inc"
 
 static dihos_copy_job *dihos_job_by_id(uint32_t id)
 {
@@ -256,6 +260,7 @@ void dihos_shell_jobs_update(void)
             job->copied += count;
         break;
     }
+    dihos_script_jobs_step();
     G_copy_updating = 0u;
 }
 
@@ -275,10 +280,19 @@ uint32_t dihos_shell_jobs_snapshot(dihos_job_info *out, uint32_t capacity)
         dihos_copy_trunc(out[count].destination, sizeof(out[count].destination), name);
         ++count;
     }
+    for (uint32_t i = 0u; i < DIHOS_SCRIPT_JOBS_MAX && count < capacity; ++i)
+    {
+        const dihos_script_job *job = G_script_jobs[i];
+        if (!job) continue;
+        memset(&out[count], 0, sizeof(out[count]));
+        out[count].id = job->id;
+        out[count].state = job->state;
+        dihos_copy_trunc(out[count++].destination, sizeof(out[0].destination), job->name);
+    }
     return count;
 }
 
-static int dihos_start_copy(const char *source, const char *destination)
+static int dihos_start_copy(const char *source, const char *destination, int override)
 {
     char raw[DIHOS_SHELL_PATH_CAP], friendly[DIHOS_SHELL_PATH_CAP];
     dihos_copy_job *job = 0;
@@ -297,6 +311,7 @@ static int dihos_start_copy(const char *source, const char *destination)
         terminal_error("copy needs a new destination file on writable storage");
         return -1;
     }
+    if (dihos_check_write_path(friendly, override, 0)) return -1;
     for (uint32_t i = 0u; i < DIHOS_JOBS_MAX; ++i)
     {
         const dihos_copy_job *other = &G_copy_jobs[i];
@@ -321,7 +336,7 @@ static int dihos_start_copy(const char *source, const char *destination)
     for (uint32_t i = 0u; i < 16u; ++i)
     {
         char number[16];
-        do { ++G_copy_id; } while (!G_copy_id || dihos_job_by_id(G_copy_id));
+        do { ++G_copy_id; } while (!G_copy_id || dihos_job_by_id(G_copy_id) || dihos_script_job_by_id(G_copy_id));
         dihos_u64_to_dec(G_copy_id, number, sizeof(number));
         ksb path;
         ksb_init(&path, job->temporary + prefix, sizeof(job->temporary) - prefix);
@@ -379,24 +394,32 @@ static int dihos_jobs_command(dihos_shell_mode *mode, const char **words, int co
     if (count == 1 && strcmp(command, "help") == 0)
     {
         static const char *const entries[][2] = {
-            {"copy <source> <target>", "Start a background copy to a new file."},
+            {"copy <source> <target> [unsafe=yes]", "Start a background copy to a new file."},
             {"list / status <id>", "Show jobs or inspect one job."},
             {"watch <id> / unwatch", "Start or stop progress reports."},
-            {"cancel <id>", "Cancel a running copy."},
+            {"cancel <id>", "Cancel a copy or SAC script."},
+            {"output <id>", "Show recent SAC job output."},
+            {"reply <id> [text]", "Resume a SAC job waiting for input."},
+            {"attach <id>", "Use the next prompt to reply to a waiting job."},
             {"clear", "Remove finished entries."},
+            {"tables list / show / drop", "Manage saved tables in this terminal."},
+            {"lists show / drop NAME", "Read or remove a SAC list."},
             {"quit", "Return to the main shell."}
         };
         dihos_help_table("Command", entries, sizeof(entries) / sizeof(entries[0]));
         return 0;
     }
-    if (count == 3 && strcmp(command, "copy") == 0)
-        return dihos_start_copy(words[1], words[2]);
+    if ((count == 3 || (count == 4 && !strncmp(words[3], "unsafe=", 7u))) && !strcmp(command, "copy"))
+        return dihos_start_copy(words[1], words[2], count == 4 && dihos_is_yes(words[3] + 7u));
     if (count == 1 && strcmp(command, "list") == 0)
     {
         int seen = 0;
         for (uint32_t i = 0u; i < DIHOS_JOBS_MAX; ++i)
             if (G_copy_jobs[i].id) dihos_show_job(&G_copy_jobs[i], !seen++);
-        if (!seen) terminal_print("No jobs yet.");
+        int scripts = 0;
+        for (uint32_t i = 0; i < DIHOS_SCRIPT_JOBS_MAX; ++i)
+            if (G_script_jobs[i]) dihos_show_script_job(G_script_jobs[i], !scripts++);
+        if (!seen && !scripts) terminal_print("No jobs yet.");
         return 0;
     }
     if (count == 1 && strcmp(command, "clear") == 0)
@@ -404,6 +427,13 @@ static int dihos_jobs_command(dihos_shell_mode *mode, const char **words, int co
         for (uint32_t i = 0u; i < DIHOS_JOBS_MAX; ++i)
             if (G_copy_jobs[i].state != DIHOS_JOB_COPYING)
                 memset(&G_copy_jobs[i], 0, sizeof(G_copy_jobs[i]));
+        for (uint32_t i = 0; i < DIHOS_SCRIPT_JOBS_MAX; ++i)
+        {
+            dihos_script_job *job = G_script_jobs[i];
+            if (!job || job->state == DIHOS_JOB_RUNNING || job->state == DIHOS_JOB_INPUT) continue;
+            pmem_free_pages(job, (sizeof(*job) + 4095u) / 4096u);
+            G_script_jobs[i] = 0;
+        }
         return 0;
     }
     if (count == 1 && strcmp(command, "unwatch") == 0)
@@ -413,6 +443,11 @@ static int dihos_jobs_command(dihos_shell_mode *mode, const char **words, int co
     }
 
     uint32_t id;
+    if (count >= 2 && !dihos_parse_u32(words[1], &id))
+    {
+        dihos_script_job *script = dihos_script_job_by_id(id);
+        if (script) return dihos_script_job_command(mode, script, words, count);
+    }
     if (count == 2 && !dihos_parse_u32(words[1], &id))
     {
         dihos_copy_job *job = dihos_job_by_id(id);
@@ -443,6 +478,50 @@ static int dihos_jobs_command(dihos_shell_mode *mode, const char **words, int co
     return -1;
 }
 
+static int dihos_save_mode_table(dihos_shell_stage *stage);
+
+static int dihos_mode_collection_available(uint32_t kind, const dihos_shell_command *command)
+{
+    if (kind != DIHOS_MODE_DATA && kind != DIHOS_MODE_JOBS) return 0;
+    if (command->handler == dihos_cmd_lists) return !command->accepts_stdin;
+    if (command->handler == dihos_cmd_tables)
+        return !command->accepts_stdin || kind == DIHOS_MODE_DATA;
+    return 0;
+}
+
+static int dihos_mode_collection_command(dihos_shell_mode *mode, const char **words, int count,
+                                         int *result)
+{
+    char name[128];
+    if (count < 2 || !dihos_command_name(words[0], words[1], name)) return 0;
+    const dihos_shell_command *command = dihos_find_command(name);
+    if (!command || !dihos_mode_collection_available(mode->kind, command)) return 0;
+
+    dihos_shell_stage stage = {0};
+    stage.session = dihos_current_shell();
+    stage.name = command->name;
+    if (count > 3)
+    {
+        dihos_error3("usage: ", command->usage, 0);
+        *result = -1;
+        return 1;
+    }
+    if (count == 3) stage.positional[stage.positional_count++] = words[2];
+    if (command->accepts_stdin)
+    {
+        stage.rows = (dihos_row_set *)mode->rows;
+        if (!stage.rows)
+        {
+            terminal_error("load a directory first");
+            *result = -1;
+        }
+        else if (count != 3) *result = command->handler(&stage);
+        else *result = dihos_save_mode_table(&stage);
+    }
+    else *result = command->handler(&stage);
+    return 1;
+}
+
 static int dihos_data_command(dihos_shell_mode *mode, const char **words, int count)
 {
     dihos_row_set *rows = (dihos_row_set *)mode->rows;
@@ -455,7 +534,12 @@ static int dihos_data_command(dihos_shell_mode *mode, const char **words, int co
             {"where name=TEXT", "Filter rows by name, kind, or size."},
             {"sort by=bytes", "Sort by name, kind, or size."},
             {"take count=N", "Keep the first N rows."},
+            {"select columns=name,bytes", "Display selected columns."},
+            {"values column=NAME|row=N", "Display a column or row as text lines."},
             {"names / csv", "Display row names or CSV."},
+            {"tables collect NAME", "Save the current working table."},
+            {"tables list / show / drop", "Manage saved tables in this terminal."},
+            {"lists show / drop NAME", "Read or remove a SAC list."},
             {"quit", "Return to the main shell."}
         };
         dihos_help_table("Command", entries, sizeof(entries) / sizeof(entries[0]));
@@ -544,11 +628,12 @@ static int dihos_complete_choices(const char *input, char *out, uint32_t cap,
 
 int dihos_shell_mode_complete(uint32_t kind, const char *input, char *out, uint32_t cap)
 {
-    static const char *const data[] = {"help", "load", "show", "where", "sort", "take", "select", "names", "csv", "quit"};
-    static const char *const jobs[] = {"help", "copy", "list", "status", "watch", "unwatch", "cancel", "clear", "quit"};
+    static const char *const data[] = {"help", "load", "show", "where", "sort", "take", "select", "values",
+                                       "names", "csv", "quit", "lists", "tables"};
+    static const char *const jobs[] = {"help", "copy", "list", "status", "watch", "unwatch", "cancel",
+                                       "clear", "output", "reply", "attach", "quit", "lists", "tables"};
     static const char *const sac[] = {
-        "help", "quit", "run", "status", ":begin", ":submit", ":cancel",
-        "let", "unset", "input", "if", "else", "end", "while", "for", "break",
+        "include", "let", "unset", "input", "if", "else", "end", "while", "for", "break",
         "continue", "fn", "call", "return", "exit", "goto", "wait", "title",
         "list", "pick", "add", "sub", "mul", "div", "mod", "pow", "abs",
         "cmp", "eq", "neq", "lt", "lte", "gt", "gte", "and", "nand", "or",
@@ -563,14 +648,36 @@ int dihos_shell_mode_complete(uint32_t kind, const char *input, char *out, uint3
             return 1;
         return dihos_shell_complete(input, out, cap);
     }
-    if (kind == DIHOS_MODE_JOBS)
-        return dihos_complete_choices(input, out, cap, jobs, sizeof(jobs) / sizeof(*jobs), ' ');
-    if (kind != DIHOS_MODE_DATA) return 0;
-
+    if (kind != DIHOS_MODE_DATA && kind != DIHOS_MODE_JOBS) return 0;
     const char *space = input;
     while (*space && !dihos_is_space(*space)) ++space;
     if (!*space)
-        return dihos_complete_choices(input, out, cap, data, sizeof(data) / sizeof(*data), ' ');
+        return kind == DIHOS_MODE_DATA
+            ? dihos_complete_choices(input, out, cap, data, sizeof(data) / sizeof(*data), ' ')
+            : dihos_complete_choices(input, out, cap, jobs, sizeof(jobs) / sizeof(*jobs), ' ');
+
+    const size_t group_length = (size_t)(space - input);
+    if ((group_length == 5u && !strncmp(input, "lists", group_length)) ||
+        (group_length == 6u && !strncmp(input, "tables", group_length)))
+    {
+        const char *action = space;
+        while (dihos_is_space(*action)) ++action;
+        const uint32_t prefix = (uint32_t)(action - input);
+        if (prefix >= cap) return 0;
+        const char *choices[sizeof(G_commands) / sizeof(*G_commands)];
+        uint32_t count = 0;
+        for (uint32_t i = 0; i < sizeof(G_commands) / sizeof(*G_commands); ++i)
+        {
+            const dihos_shell_command *command = &G_commands[i];
+            if (dihos_mode_collection_available(kind, command) &&
+                !strncmp(input, command->name, group_length) && command->name[group_length] == ' ')
+                choices[count++] = command->name + group_length + 1u;
+        }
+        if (!dihos_complete_choices(action, out + prefix, cap - prefix, choices, count, ' ')) return 0;
+        memcpy(out, input, prefix);
+        return 1;
+    }
+    if (kind == DIHOS_MODE_JOBS) return 0;
     if (strchr(space, '"') || strchr(space, '\\')) return 0;
     const char *word = space;
     for (const char *p = space; *p; ++p)
@@ -581,6 +688,7 @@ int dihos_shell_mode_complete(uint32_t kind, const char *input, char *out, uint3
     static const char *const sort[] = {"by=", "by=name", "by=kind", "by=bytes", "order=", "order=asc", "order=desc"};
     static const char *const take[] = {"count="};
     static const char *const select[] = {"columns="};
+    static const char *const values[] = {"column=", "row="};
     const uint32_t command_length = (uint32_t)(space - input);
     int completed = 0;
     if (command_length == 5u && !strncmp(input, "where", 5u))
@@ -591,6 +699,8 @@ int dihos_shell_mode_complete(uint32_t kind, const char *input, char *out, uint3
         completed = dihos_complete_choices(word, out + prefix, cap - prefix, take, sizeof(take) / sizeof(*take), 0);
     else if (command_length == 6u && !strncmp(input, "select", 6u))
         completed = dihos_complete_choices(word, out + prefix, cap - prefix, select, sizeof(select) / sizeof(*select), 0);
+    else if (command_length == 6u && !strncmp(input, "values", 6u))
+        completed = dihos_complete_choices(word, out + prefix, cap - prefix, values, 2u, 0);
     if (completed) memcpy(out, input, prefix);
     return completed;
 }
@@ -642,6 +752,25 @@ const char *dihos_mode_history_move(dihos_mode_history *history, int direction, 
 
 int dihos_shell_mode_execute(dihos_shell_session *session, dihos_shell_mode *mode, const char *line)
 {
+    if (mode->attached_job)
+    {
+        dihos_script_job *job = dihos_script_job_by_id(mode->attached_job);
+        mode->attached_job = 0u;
+        if (line && !strcmp(line, ":detach")) return 0;
+        if (!job || job->state != DIHOS_JOB_INPUT)
+        {
+            dihos_shell_session_error(session, "This job is no longer waiting for input.");
+            return -1;
+        }
+        if (dihos_script_submit_input(&job->runtime->runner, line))
+        {
+            mode->attached_job = job->id;
+            dihos_shell_session_error(session, "Could not submit the reply.");
+            return -1;
+        }
+        job->state = DIHOS_JOB_RUNNING;
+        return 0;
+    }
     char buffer[DIHOS_SHELL_LINE_CAP];
     const char *words[DIHOS_SHELL_TOKEN_MAX];
     dihos_copy_trunc(buffer, sizeof(buffer), line);
@@ -655,10 +784,13 @@ int dihos_shell_mode_execute(dihos_shell_session *session, dihos_shell_mode *mod
     int result = -1;
     if (count < 0)
         terminal_error("enter a single command; use help for commands in this mode");
-    else if (mode->kind == DIHOS_MODE_DATA)
-        result = dihos_data_command(mode, words, count);
-    else if (mode->kind == DIHOS_MODE_JOBS)
-        result = dihos_jobs_command(mode, words, count);
+    else if (!dihos_mode_collection_command(mode, words, count, &result))
+    {
+        if (mode->kind == DIHOS_MODE_DATA)
+            result = dihos_data_command(mode, words, count);
+        else if (mode->kind == DIHOS_MODE_JOBS)
+            result = dihos_jobs_command(mode, words, count);
+    }
     dihos_shell_leave(previous);
     return result;
 }
@@ -676,6 +808,24 @@ void dihos_shell_mode_update(dihos_shell_session *session, dihos_shell_mode *mod
     const uint64_t now = dihos_time_monotonic_ms();
     if (now < mode->next_report_ms)
         return;
+    dihos_script_job *script = dihos_script_job_by_id(mode->watched_job);
+    if (script)
+    {
+        dihos_shell_session *previous = dihos_shell_enter(session);
+        dihos_script_job_output(script, mode->watched_output);
+        mode->watched_output = script->written;
+        if (script->state != mode->watched_state)
+        {
+            dihos_show_script_job(script, 1);
+            if (script->state == DIHOS_JOB_INPUT)
+                dihos_print_label_value("Input: ", dihos_script_input_prompt(&script->runtime->runner));
+        }
+        mode->watched_state = script->state;
+        if (script->state != DIHOS_JOB_RUNNING && script->state != DIHOS_JOB_INPUT) mode->watched_job = 0;
+        mode->next_report_ms = now + 1000u;
+        dihos_shell_leave(previous);
+        return;
+    }
     const dihos_copy_job *job = dihos_job_by_id(mode->watched_job);
     if (job)
     {

@@ -28,6 +28,7 @@ extern "C"
     void terminal_print(const char *s);
     void terminal_print_inline(const char *s);
     void terminal_warn(const char *s);
+    void terminal_debug_log(const char *s);
     void terminal_error(const char *s);
     void terminal_success(const char *s);
     void terminal_update_input(void);

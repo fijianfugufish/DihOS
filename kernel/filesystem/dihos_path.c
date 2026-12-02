@@ -63,6 +63,11 @@ int dihos_path_raw_to_friendly(const char *raw, char *out, uint32_t cap)
     return 0;
 }
 
+static int dihos_path_separator(char ch)
+{
+    return ch == '/' || ch == '\\';
+}
+
 int dihos_path_canonicalize_friendly(const char *source, char *out, uint32_t cap)
 {
     uint32_t restore[32];
@@ -78,21 +83,21 @@ int dihos_path_canonicalize_friendly(const char *source, char *out, uint32_t cap
 
     while (*p)
     {
-        char segment[64];
+        char segment[256];
         uint32_t seg_len = 0u;
         uint32_t restore_len = out_len;
 
-        while (*p == '/')
+        while (dihos_path_separator(*p))
             ++p;
 
         if (!*p)
             break;
 
-        while (*p && *p != '/' && seg_len + 1u < sizeof(segment))
+        while (*p && !dihos_path_separator(*p))
+        {
+            if (seg_len + 1u >= sizeof(segment) || (unsigned char)*p < ' ') return -1;
             segment[seg_len++] = *p++;
-
-        while (*p && *p != '/')
-            ++p;
+        }
 
         segment[seg_len] = 0;
 
@@ -108,6 +113,10 @@ int dihos_path_canonicalize_friendly(const char *source, char *out, uint32_t cap
             }
             continue;
         }
+
+        while (seg_len && (segment[seg_len - 1u] == ' ' || segment[seg_len - 1u] == '.')) --seg_len;
+        if (!seg_len) return -1;
+        segment[seg_len] = 0;
 
         if (restore_count >= (uint32_t)(sizeof(restore) / sizeof(restore[0])))
             return -1;
@@ -145,15 +154,17 @@ int dihos_path_resolve_friendly(const char *cwd, const char *input, char *out, u
         return dihos_path_canonicalize_friendly(joined, out, cap);
     }
 
-    if (strncmp(input, "0:/", 3u) == 0)
+    if (input[0] == '0' && input[1] == ':' && dihos_path_separator(input[2]))
+        input += 2u;
+
+    if (dihos_path_separator(input[0]))
     {
-        if (dihos_path_raw_to_friendly(input, joined, sizeof(joined)) != 0)
-            return -1;
+        if (input[0] == '/') return dihos_path_canonicalize_friendly(input, out, cap);
+        if (strlen(input) >= sizeof(joined)) return -1;
+        dihos_path_copy_trunc(joined, sizeof(joined), input);
+        joined[0] = '/';
         return dihos_path_canonicalize_friendly(joined, out, cap);
     }
-
-    if (input[0] == '/')
-        return dihos_path_canonicalize_friendly(input, out, cap);
 
     joined[0] = 0;
     dihos_path_copy_trunc(joined, sizeof(joined), base);

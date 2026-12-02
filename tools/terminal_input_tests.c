@@ -3,10 +3,9 @@
 
 static void decorate(const char *text, uint8_t *styles, char *suffix, uint32_t cap, void *user)
 {
-    (void)cap;
     (void)user;
     for (uint32_t i = 0; text[i]; ++i) styles[i] = 1;
-    if (strcmp(text, "fil") == 0) strcpy(suffix, "es ");
+    if (cap >= sizeof("es ") && strcmp(text, "fil") == 0) strcpy(suffix, "es ");
 }
 
 int terminal_input_checks(void)

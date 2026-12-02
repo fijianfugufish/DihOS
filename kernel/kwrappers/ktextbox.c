@@ -694,16 +694,16 @@ static void ktextbox_decorate_display(ktextbox_slot *slot, uint16_t start, uint3
     };
     uint8_t styles[KTEXTBOX_TEXT_CAP] = {0};
     slot->suggestion[0] = 0;
-    slot->decorate(slot->text, styles, slot->suggestion, sizeof(slot->suggestion), slot->user);
     uint32_t hash = 2166136261u;
     for (uint16_t i = 0; i < slot->len; ++i)
         hash = (hash ^ (uint8_t)slot->text[i]) * 16777619u;
     slot->decoration_hash = hash;
-    if (!slot->focused || slot->caret != slot->len || ktextbox_has_selection(slot) ||
-        (slot->dismissed && slot->dismissed_hash == hash))
-        slot->suggestion[0] = 0;
     if (slot->dismissed && slot->dismissed_hash != hash)
         slot->dismissed = 0u;
+    const uint8_t suggest = slot->focused && slot->caret == slot->len &&
+                            !ktextbox_has_selection(slot) && !slot->dismissed;
+    slot->decorate(slot->text, styles, slot->suggestion,
+                   suggest ? sizeof(slot->suggestion) : 0u, slot->user);
 
     uint32_t used = 0u, px = 0u;
     uint8_t previous = 0u;
@@ -1398,6 +1398,14 @@ void ktextbox_set_callback(ktextbox_handle h, ktextbox_on_submit_fn on_submit, v
 
     G_boxes[h.idx].on_submit = on_submit;
     G_boxes[h.idx].user = user;
+}
+
+void ktextbox_set_style(ktextbox_handle h, const ktextbox_style *style)
+{
+    if (h.idx < 0 || h.idx >= KTEXTBOX_MAX || !G_boxes[h.idx].used || !style)
+        return;
+    G_boxes[h.idx].style = *style;
+    ktextbox_sync_display(&G_boxes[h.idx]);
 }
 
 void ktextbox_set_enabled(ktextbox_handle h, uint8_t enabled)

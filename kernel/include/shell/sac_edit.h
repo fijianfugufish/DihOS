@@ -32,7 +32,7 @@ static inline int sac_keyword_token(const char *token, uint32_t token_len)
     static const char *kKeywords[] = {
         "if", "else", "while", "for", "from", "to", "step", "fn", "end",
         "continue", "break", "return", "let", "unset",
-        "goto", "call", "exit", "input", "wait", "list", "title", "help", "in",
+        "goto", "call", "include", "as", "exit", "input", "wait", "list", "title", "help", "in",
         "add", "sub", "mul", "div", "pow", "mod",
         "rand", "seed", "pick",
         "and", "nand", "or", "xor", "nor", "not",

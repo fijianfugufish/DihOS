@@ -131,9 +131,12 @@ int kfile_open(KFile *f, const char *path, uint32_t flags)
     if (!f || !path)
         return -1;
     r = f_open(&f->fil, path, to_mode(flags));
-    g_kfile_last_result = (int)r;
     if (r == FR_OK && (flags & KFILE_APPEND))
+    {
         r = f_lseek(&f->fil, f_size(&f->fil));
+        if (r != FR_OK) (void)f_close(&f->fil);
+    }
+    g_kfile_last_result = (int)r;
     if (r != FR_OK)
         return -1;
     return 0;
@@ -146,28 +149,11 @@ int kfile_read(KFile *f, void *dst, uint32_t len, uint32_t *out_read)
     if (!f || !dst || len == 0)
         return -1;
 
-    uint8_t *p = (uint8_t *)dst;
-    uint32_t total = 0;
-
-    while (total < len)
-    {
-        UINT br = 0;
-        FRESULT r = f_read(&f->fil, p + total, (UINT)(len - total), &br);
-        g_kfile_last_result = (int)r;
-
-        if (r != FR_OK)
-            break;
-
-        if (br == 0)
-            break; // EOF
-
-        total += (uint32_t)br;
-    }
-
-    if (out_read)
-        *out_read = total;
-
-    return (total > 0) ? 0 : -1;
+    UINT read = 0;
+    const FRESULT result = f_read(&f->fil, dst, (UINT)len, &read);
+    g_kfile_last_result = (int)result;
+    if (out_read) *out_read = (uint32_t)read;
+    return result == FR_OK ? 0 : -1;
 }
 
 int kfile_write(KFile *f, const void *buf, uint32_t n, uint32_t *out_written)

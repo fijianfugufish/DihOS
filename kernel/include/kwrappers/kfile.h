@@ -41,6 +41,7 @@ int kfile_storage_writable(void);
 int kfile_last_result(void);
 
 int kfile_open(KFile *f, const char *path, uint32_t flags);
+/* Success at EOF reports zero bytes. */
 int kfile_read(KFile *f, void *buf, uint32_t n, uint32_t *out_read);
 int kfile_write(KFile *f, const void *buf, uint32_t n, uint32_t *out_written);
 int kfile_seek(KFile *f, uint64_t offs);

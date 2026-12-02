@@ -108,15 +108,32 @@ static void style_sac_input(const char *text, uint8_t *styles)
         {
             const uint32_t start = i++;
             while (sac_identifier(text[i])) ++i;
+            const bool qualified = first_word && text[i] == ':';
+            if (qualified)
+            {
+                ++i;
+                while (sac_identifier(text[i]) || text[i] == '-') ++i;
+            }
             const uint32_t length = i - start;
             const char *word = text + start;
             if (first_word)
             {
-                expression = sac_keyword_token(word, length);
+                expression = qualified || sac_keyword_token(word, length);
                 if (expression || sac_edit_token_equals(word, length, "run") ||
                     sac_edit_token_equals(word, length, "status") || sac_edit_token_equals(word, length, "quit"))
                     memset(styles + start, 1, length);
-                target = sac_keyword_assigns_first_arg(word, length);
+                target = sac_keyword_assigns_first_arg(word, length) ||
+                    sac_edit_token_equals(word, length, "gui:window") ||
+                    sac_edit_token_equals(word, length, "gui:label") ||
+                    sac_edit_token_equals(word, length, "gui:button") ||
+                    sac_edit_token_equals(word, length, "gui:entry") ||
+                    sac_edit_token_equals(word, length, "gui:radio") ||
+                    sac_edit_token_equals(word, length, "gui:check") ||
+                    sac_edit_token_equals(word, length, "gui:rect") ||
+                    sac_edit_token_equals(word, length, "gui:circle") ||
+                    sac_edit_token_equals(word, length, "gui:image") ||
+                    sac_edit_token_equals(word, length, "gui:screen") ||
+                    sac_edit_token_equals(word, length, "gui:define-style");
             }
             else if (target)
             {
@@ -125,7 +142,8 @@ static void style_sac_input(const char *text, uint8_t *styles)
             }
             else if (expression && ch >= '0' && ch <= '9')
                 memset(styles + start, 3, length);
-            else if (expression && (sac_edit_token_equals(word, length, "true") ||
+            else if (expression && (sac_edit_token_equals(word, length, "as") ||
+                     sac_edit_token_equals(word, length, "true") ||
                      sac_edit_token_equals(word, length, "false") || sac_edit_token_equals(word, length, "void")))
                 memset(styles + start, 1, length);
             first_word = false;
@@ -139,8 +157,93 @@ static void style_sac_input(const char *text, uint8_t *styles)
     }
 }
 
+static void style_shell_variables(const char *text, uint8_t *styles)
+{
+    for (uint32_t i = 0; text[i]; ++i)
+    {
+        if (text[i] != '$') continue;
+        if (text[i + 1u] == '$') { ++i; continue; }
+        const uint32_t end = draft_variable(text, styles, i);
+        if (end != i) i = end - 1u;
+    }
+}
+
+static void style_prompt_draft(const char *text, uint8_t *styles)
+{
+    char line[DIHOS_SHELL_LINE_CAP];
+    for (uint32_t start = 0; text[start];)
+    {
+        const uint32_t end = draft_end(text, start);
+        const uint32_t length = end - start;
+        if (length < sizeof(line))
+        {
+            memcpy(line, text + start, length);
+            line[length] = 0;
+            if (dihos_script_is_statement(line))
+                style_sac_input(line, styles + start);
+            else
+            {
+                style_shell_input(line, styles + start, true);
+                style_shell_variables(line, styles + start);
+            }
+        }
+        if (!text[end]) break;
+        start = end + 1u;
+    }
+}
+
+static int terminal_edit_request(const dihos_shell_session *session, uint32_t op, sacx_terminal_edit &edit)
+{
+    if (op == SACX_TERMINAL_COPY_TEXT)
+        return edit.text && edit.length && edit.length < 16384u &&
+            kclipboard_set_text(edit.text, edit.length) == edit.length ? 0 : -1;
+    if (!edit.output || !edit.capacity) return -1;
+    if (op == SACX_TERMINAL_PASTE_TEXT)
+    {
+        if (kclipboard_length() >= edit.capacity) return -1;
+        return (int)kclipboard_copy_text(edit.output, edit.capacity);
+    }
+    if (!edit.text) return -1;
+    char line[DIHOS_SHELL_LINE_CAP];
+    if (op == SACX_TERMINAL_SAC_STYLE)
+    {
+        if (edit.length >= sizeof(line) || edit.length > edit.capacity) return -1;
+        memcpy(line, edit.text, edit.length);
+        line[edit.length] = 0;
+        memset(edit.output, 0, edit.length);
+        style_prompt_draft(line, reinterpret_cast<uint8_t *>(edit.output));
+        return 0;
+    }
+    if (!edit.prefix || edit.length > SACX_TERMINAL_FILE_CAP || edit.text[edit.length] ||
+        strlen(edit.prefix) >= sizeof(line)) return -1;
+    char directory[DIHOS_PATH_CAP];
+    const char *cwd = session->cwd;
+    if (edit.path && edit.path[0] &&
+        (!dihos_path_raw_to_friendly(edit.path, directory, sizeof(directory)) ||
+         !dihos_path_resolve_friendly(cwd, edit.path, directory, sizeof(directory))))
+    {
+        size_t len = strlen(directory);
+        while (len > 1u && directory[len - 1u] != '/') --len;
+        directory[len > 1u ? len - 1u : len] = 0;
+        cwd = directory;
+    }
+    edit.output[0] = 0;
+    const char *prefix = edit.prefix;
+    while (*prefix == ' ' || *prefix == '\t') ++prefix;
+    if (dihos_script_complete_imports(cwd, edit.text, prefix, edit.output, edit.capacity) ||
+        dihos_shell_complete_arguments_at(session, cwd, DIHOS_MODE_NONE, prefix, edit.output, edit.capacity))
+        return (int)strlen(edit.output);
+    if (!dihos_shell_mode_complete(DIHOS_MODE_SAC, prefix, line, sizeof(line))) return 0;
+    const char *suffix = line + strlen(prefix);
+    const size_t len = strlen(suffix);
+    if (len >= edit.capacity) return 0;
+    memcpy(edit.output, suffix, len + 1u);
+    return (int)len;
+}
+
 void Terminal::OpenInlineDraft(const char *text, bool wait_for_enter)
 {
+    if (!EnsurePromptScript()) return;
     if (text)
     {
         sac->draft[0] = 0;
@@ -160,6 +263,7 @@ void Terminal::OpenInlineDraft(const char *text, bool wait_for_enter)
 
 void Terminal::ReplaceDraft(uint32_t first, uint32_t last, const char *text, uint32_t length)
 {
+    argument_completion.valid = false;
     char *const draft = sac->draft;
     const uint32_t base = sac->draft_length - (last - first);
     if (length >= sizeof(sac->draft) - base) return;
@@ -186,7 +290,9 @@ void Terminal::CompleteDraftLine(uint32_t start, uint32_t end, char *suffix, uin
     if (end - start >= sizeof(line)) return;
     memcpy(line, sac->draft + start, end - start);
     line[end - start] = 0;
-    CompleteSubshell(line, suffix, capacity);
+    uint8_t styles[sizeof(line)] = {};
+    const char *prefix = style_shell_input(line, styles, true);
+    CompleteMainInput(line, prefix, suffix, capacity);
     // A completed command may suggest only a separator. Leave Tab available for indentation.
     if (capacity && suffix[0] == ' ' && !suffix[1]) suffix[0] = 0;
 }
@@ -199,7 +305,7 @@ void Terminal::DrawInlineEditor(int slot, int rows)
     };
     uint8_t *const styles = sac->draft_styles;
     memset(styles, 0, sac->draft_length);
-    style_sac_input(sac->draft, styles);
+    style_prompt_draft(sac->draft, styles);
     const char *const draft = sac->draft;
     const uint32_t caret = sac->draft_caret;
     const uint32_t anchor = sac->draft_anchor;
@@ -212,7 +318,10 @@ void Terminal::DrawInlineEditor(int slot, int rows)
     if (caret_row < sac->draft_top) sac->draft_top = caret_row;
     if (caret_row >= sac->draft_top + rows) sac->draft_top = caret_row - rows + 1;
     const int caret_column = (int)draft_column(draft, caret_line_start, caret);
-    const int gutter = GridColumns() >= 15 ? 12 : 0;
+    const int columns = GridColumns();
+    const char *prompt = GridPrompt(InputPrompt());
+    const int prompt_width = (int)strlen(prompt);
+    const int gutter = columns > prompt_width + 8 ? prompt_width + 7 : 0;
     const int width = GridColumns() - gutter;
     const int step = (int)ktext_measure_line_px(font_ptr, "M", scale, 1) + 1;
     if (caret_column < sac->draft_left) sac->draft_left = caret_column;
@@ -248,7 +357,8 @@ void Terminal::DrawInlineEditor(int slot, int rows)
         if (gutter)
         {
             ksb_puts(&out, number == 1 ? tags[1] : tags[5]);
-            ksb_puts(&out, number == 1 ? "sac> " : "     ");
+            if (number == 1) ksb_puts(&out, prompt);
+            else for (int j = 0; j < prompt_width; ++j) ksb_putc(&out, ' ');
             ksb_puts(&out, tags[5]);
             int place = 10000;
             int padding = 0;
@@ -395,7 +505,16 @@ void Terminal::PasteDraft(uint32_t first, uint32_t last)
 
 uint32_t Terminal::PasteIntoSacPrompt(const char *text, uint32_t first, uint32_t last)
 {
-    if (!sac || script_active || sac->collecting || sac->editing) return 0;
+    if (InputMode() != DIHOS_MODE_NONE || script_active || sacx_active || (sac && sac->editing)) return 0;
+    char scan[256];
+    const uint32_t available = kclipboard_length();
+    if (available >= sizeof(scan) && !EnsurePromptScript()) return available;
+    if (!sac)
+    {
+        kclipboard_copy_text(scan, sizeof(scan));
+        if (!strchr(scan, '\n') && !strchr(scan, '\r')) return 0;
+        if (!EnsurePromptScript()) return available;
+    }
     char *const paste = sac->draft_scratch;
     const uint32_t size = kclipboard_copy_text(paste, sizeof(sac->draft_scratch));
     if (!strchr(paste, '\n') && !strchr(paste, '\r')) return 0;
@@ -513,25 +632,23 @@ void Terminal::UpdateInlineEditor()
         if (enter && (key.modifiers & SACX_TERMINAL_CTRL))
         {
             if (key.type != SACX_TERMINAL_KEY_DOWN || !sac->draft_length) continue;
-            const int result = dihos_script_load_text(&script, &sac->session, sac->draft,
-                                                      sac->vars, sac->var_count);
-            sac->status = result;
-            if (!result)
+            if (++last_result == 0u) ++last_result;
+            current_result = last_result;
+            const char *prompt = GridPrompt(InputPrompt());
+            if (!StartPromptScript(sac->draft))
             {
+                argument_completion.valid = false;
                 RememberModeLine(sac->draft, strchr(sac->draft, '\n') ||
                                              sac->draft_length >= DIHOS_MODE_HISTORY_LINE_CAP);
+                const char *preview = HistoryEntry(ActiveModeHistory()->count - 1u);
+                if (preview) dihos_shell_remember(&shell, preview);
                 sac->editing = false;
-                PrintInputEcho("sac> ", sac->draft, true);
+                PrintInputEcho(prompt, sac->draft, true);
                 line_open = 0;
                 sac->draft_length = sac->draft_caret = sac->draft_anchor = 0u;
                 sac->draft[0] = 0;
-                sac->interactive_run = true;
-                if (++last_result == 0u) ++last_result;
-                sac->run_result = last_result;
-                script_active = 1u;
-                script_done_reported = 0u;
-                program_window_expected_visible = 1u;
             }
+            current_result = 0u;
             redraw = true;
             break;
         }
@@ -674,8 +791,14 @@ void Terminal::UpdateInlineEditor()
         app_event_head = app_event_count = app_repeat_key = 0u;
         RefreshVisibleLines();
     }
-    else if (redraw)
+    else if (redraw || (!argument_completion.valid && argument_completion.ready_at &&
+                        kwindow_focused(window) && sac->draft_anchor == sac->draft_caret &&
+                        draft_end(sac->draft, sac->draft_caret) == sac->draft_caret &&
+                        dihos_time_monotonic_ms() >= argument_completion.ready_at))
+    {
+        if (!redraw) argument_completion.ready_at = 0;
         RefreshVisibleLines();
+    }
     else if (auto *cursor = kgfx_obj_ref(draft_cursor))
         cursor->visible = active && kwindow_focused(window) &&
                           ktext_caret_phase(dihos_time_monotonic_ms(), sac->draft_blink) == 0u;

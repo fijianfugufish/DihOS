@@ -52,8 +52,8 @@ extern "C"
 
     typedef struct dihos_shell_mode
     {
-        uint32_t kind, watched_job;
-        uint64_t next_report_ms;
+        uint32_t kind, watched_job, watched_state, attached_job;
+        uint64_t next_report_ms, watched_output;
         void *rows;
     } dihos_shell_mode;
 
@@ -64,7 +64,8 @@ extern "C"
         char destination[88];
     } dihos_job_info;
 
-    enum { DIHOS_JOB_COPYING = 1, DIHOS_JOB_DONE, DIHOS_JOB_FAILED, DIHOS_JOB_CANCELLED };
+    enum { DIHOS_JOB_COPYING = 1, DIHOS_JOB_DONE, DIHOS_JOB_FAILED, DIHOS_JOB_CANCELLED,
+           DIHOS_JOB_RUNNING, DIHOS_JOB_INPUT };
 
     #define DIHOS_TABLE_COLS 8u
     #define DIHOS_REPLAY_ALL UINT32_MAX
@@ -91,6 +92,10 @@ extern "C"
         uint32_t capacity, length;
     } dihos_replay_buffer;
 
+    struct dihos_script_var;
+    struct dihos_script_runner;
+    struct dihos_named_table;
+
     typedef struct dihos_shell_io
     {
         dihos_shell_text_fn print;
@@ -105,13 +110,18 @@ extern "C"
         dihos_shell_columns_fn columns;
         int (*foreground)(const char *raw, const char *friendly, const char *arg_raw,
                           const char *arg_friendly, void *user);
+        int (*environment)(int clear, void *user);
+        int (*run_script)(const char *raw, const char *friendly, const char *const *args,
+                          uint32_t count, void *user);
         void (*table)(const char *text, uint8_t header, void *user);
         void (*present_table)(const char *text, const dihos_table_column *columns,
                               uint32_t count, const char *const *cells, void *user);
         int (*replay)(uint32_t selector, dihos_replay_buffer *out, void *user);
+        uint32_t (*replay_columns)(uint32_t selector, char *labels, uint32_t capacity, void *user);
         int (*page)(const char *path, const char *text, uint32_t length, void *user);
         int (*mode)(uint32_t kind, const char *arg, void *user);
         void (*colored)(const char *text, uint32_t fg, uint32_t bg, void *user);
+        struct dihos_script_var *(*variables)(uint32_t **count, void *user);
     } dihos_shell_io;
 
     typedef struct dihos_shell_session
@@ -129,6 +139,8 @@ extern "C"
         uint8_t interactive, terminal_command;
         char pipe_buffers[2][DIHOS_SHELL_CAPTURE_CAP];
         char run_status_text[DIHOS_SCRIPT_VAR_VALUE_CAP];
+        struct dihos_script_runner *script_runner;
+        struct dihos_named_table *tables;
     } dihos_shell_session;
 
     typedef struct dihos_script_var
@@ -178,6 +190,55 @@ extern "C"
         uint32_t for_list_count;
     } dihos_script_loop_frame;
 
+    enum { DIHOS_SCRIPT_MAX_MODULES = 16, DIHOS_SCRIPT_MAX_IMPORTS = 64 };
+    typedef struct dihos_script_module
+    {
+        char path[DIHOS_SHELL_PATH_CAP];
+        uint32_t start, end;
+        uint8_t loading;
+    } dihos_script_module;
+    typedef struct dihos_script_import
+    {
+        char alias[DIHOS_SCRIPT_FUNC_NAME_CAP];
+        uint8_t source, target;
+    } dihos_script_import;
+
+    enum { DIHOS_GUI_WINDOW, DIHOS_GUI_LABEL, DIHOS_GUI_BUTTON, DIHOS_GUI_TITLE,
+           DIHOS_GUI_CLOSE, DIHOS_GUI_WAIT, DIHOS_GUI_ENTRY, DIHOS_GUI_RADIO,
+           DIHOS_GUI_CHECK, DIHOS_GUI_RECT, DIHOS_GUI_CIRCLE, DIHOS_GUI_IMAGE,
+           DIHOS_GUI_SET, DIHOS_GUI_VALUE, DIHOS_GUI_ENABLE, DIHOS_GUI_SELECT,
+           DIHOS_GUI_PAINT, DIHOS_GUI_REMOVE, DIHOS_GUI_STYLE, DIHOS_GUI_FULLSCREEN,
+           DIHOS_GUI_SCREEN, DIHOS_GUI_SHOW, DIHOS_GUI_DEFINE_STYLE, DIHOS_GUI_SET_STYLE,
+           DIHOS_GUI_DEFAULT_STYLE, DIHOS_GUI_CLEANUP };
+    enum { DIHOS_GUI_STYLE_BG, DIHOS_GUI_STYLE_FG, DIHOS_GUI_STYLE_BORDER,
+           DIHOS_GUI_STYLE_HOVER, DIHOS_GUI_STYLE_PRESSED, DIHOS_GUI_STYLE_TITLEBAR,
+           DIHOS_GUI_STYLE_FOCUS, DIHOS_GUI_STYLE_COUNT };
+    enum { DIHOS_GUI_WIDGET_LIMIT = 32 };
+    enum { DIHOS_GUI_EVENT_ID_MASK = 0x1fffffff, DIHOS_GUI_EVENT_SUBMIT = 1u << 29,
+           DIHOS_GUI_EVENT_SELECT = 2u << 29, DIHOS_GUI_EVENT_CHANGE = 3u << 29,
+           DIHOS_GUI_EVENT_FULLSCREEN = 4u << 29, DIHOS_GUI_EVENT_RESTORE = 5u << 29 };
+    typedef struct dihos_gui_style
+    {
+        uint32_t mask;
+        uint32_t colors[DIHOS_GUI_STYLE_COUNT];
+    } dihos_gui_style;
+    typedef struct dihos_script_gui_request
+    {
+        const char *text;
+        const char *group;
+        char *output;
+        uint32_t output_cap;
+        uint32_t handle, top, left, width, height, color, state;
+        const dihos_gui_style *style;
+        uint32_t style_id;
+        const uint32_t *widgets;
+        uint32_t widget_count;
+    } dihos_script_gui_request;
+    /* Negative means failure, zero means pending, positive means completed.
+       On wait, result=0 is close; other results include a widget ID and event bits. */
+    typedef int (*dihos_script_gui_fn)(void *user, uint32_t operation,
+                                       const dihos_script_gui_request *request, uint32_t *result);
+
     typedef struct dihos_script_runner
     {
         dihos_shell_session *session;
@@ -214,6 +275,13 @@ extern "C"
         uint8_t waiting_input;
         uint8_t waiting_sleep;
         uint8_t rng_seeded;
+        uint8_t module_count, import_count;
+        dihos_script_module modules[DIHOS_SCRIPT_MAX_MODULES];
+        dihos_script_import imports[DIHOS_SCRIPT_MAX_IMPORTS];
+        dihos_script_gui_fn gui;
+        void *gui_user;
+        uint32_t gui_wait_handle;
+        char gui_wait_target[DIHOS_SCRIPT_VAR_NAME_CAP];
     } dihos_script_runner;
 
     void dihos_shell_init(void);
@@ -227,6 +295,12 @@ extern "C"
     int dihos_shell_history_prev(const char *current_text, char *out, uint32_t out_cap);
     int dihos_shell_history_next(const char *current_text, char *out, uint32_t out_cap);
     int dihos_shell_complete(const char *input, char *out, uint32_t cap);
+    int dihos_shell_complete_arguments_at(const dihos_shell_session *session, const char *cwd,
+                                          uint32_t kind, const char *input, char *suffix, uint32_t cap);
+    int dihos_shell_complete_arguments(const dihos_shell_session *session, uint32_t kind,
+                                       const char *input, char *suffix, uint32_t capacity);
+    int dihos_shell_start_script_job(dihos_shell_session *session, const char *path,
+                                     const char *const *args, uint32_t count);
     int dihos_shell_is_echo_line(char *line);
     int dihos_shell_parse_words(char *line, const char **words, uint32_t cap);
     int dihos_shell_mode_complete(uint32_t kind, const char *input, char *out, uint32_t cap);
@@ -242,10 +316,21 @@ extern "C"
     void dihos_shell_mode_update(dihos_shell_session *session, dihos_shell_mode *mode);
     void dihos_shell_jobs_update(void);
     uint32_t dihos_shell_jobs_snapshot(dihos_job_info *out, uint32_t capacity);
+    void dihos_shell_remember(dihos_shell_session *session, const char *line);
+    int dihos_shell_execute_prompt(dihos_shell_session *session, const char *line, const char *entered);
+    int dihos_shell_execute_script_line(dihos_shell_session *session, const char *line);
+    int dihos_script_is_statement(const char *line);
+    uint32_t dihos_script_export_vars(const dihos_script_runner *runner, dihos_script_var *out);
+    int dihos_script_expand_prompt(dihos_script_runner *runner, dihos_shell_session *session,
+                                   const dihos_script_var *vars, uint32_t count, int status,
+                                   const char *line, char *out, uint32_t cap);
     int dihos_shell_execute_interactive(dihos_shell_session *session, const char *line);
     int dihos_script_load_text(dihos_script_runner *runner, dihos_shell_session *session,
                                const char *text, const dihos_script_var *vars, uint32_t count);
 
+    void dihos_shell_clear_tables(dihos_shell_session *session);
+    int dihos_script_list_command(dihos_shell_session *session, const char *name,
+                                  const char *text, uint32_t length, int drop);
     void dihos_shell_session_init(dihos_shell_session *session, const dihos_shell_io *io);
     int dihos_shell_session_execute_line(dihos_shell_session *session, const char *line);
     const char *dihos_shell_session_prompt(dihos_shell_session *session);
@@ -268,6 +353,9 @@ extern "C"
                                          const char *raw_path, const char *friendly_path,
                                          const char *stdin_text,
                                          const char *const *args, uint32_t arg_count);
+    void dihos_script_release_gui(dihos_script_runner *runner);
+    int dihos_script_complete_imports(const char *cwd, const char *draft, const char *prefix,
+                                      char *suffix, uint32_t capacity);
     int dihos_script_step(dihos_script_runner *runner, uint32_t budget);
     int dihos_script_finished(const dihos_script_runner *runner);
     int dihos_script_exit_status(const dihos_script_runner *runner);

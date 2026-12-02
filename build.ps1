@@ -505,6 +505,7 @@ if ($DeployUsb -and (Test-Path $UsbRoot)) {
   foreach ($tool in $terminalTools) {
     Copy-Item -Force -LiteralPath (Join-Path $ProjectRoot "OS\System\Programs\$($tool.Name).sacx") -Destination $destPrograms
   }
+  Copy-Item -Force -LiteralPath (Join-Path $ProjectRoot 'OS\System\Programs\gui_playground.sac') -Destination $destPrograms
   $destShellTests = Join-Path $destPrograms 'Shell\test'
   New-Item -Force -ItemType Directory -Path $destShellTests | Out-Null
   foreach ($fixture in @('run.sac', 'result.sac')) {

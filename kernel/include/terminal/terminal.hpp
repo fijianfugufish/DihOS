@@ -114,6 +114,17 @@ private:
     uint32_t InputMode() const;
     dihos_mode_history *ActiveModeHistory();
     void CompleteSubshell(const char *text, char *suffix, uint32_t cap) const;
+    bool CompleteArguments(const dihos_shell_session &session, const char *text,
+                           char *suffix, uint32_t cap) const;
+    mutable struct
+    {
+        bool valid;
+        uint32_t mode;
+        uint64_t ready_at;
+        char cwd[DIHOS_SHELL_PATH_CAP];
+        char text[DIHOS_SHELL_LINE_CAP];
+        char suffix[DIHOS_SHELL_LINE_CAP];
+    } argument_completion;
     const char *HistoryEntry(uint32_t index);
     const char *HistoryScript(const char *entry) const;
     void RememberModeLine(const char *line, bool script = false);
@@ -130,8 +141,13 @@ private:
     void UpdateAppKeys();
     void QueueAppEvent(sacx_terminal_event event);
     void EndAppTerminal();
-    void HandleSacInput(const char *text);
-    void ExitSacMode();
+    int EnvironmentCommand(bool clear);
+    bool EnsurePromptScript();
+    void ReleasePromptScript();
+    int StartPromptScript(const char *text);
+    void CompleteMainInput(const char *text, const char *prefix, char *suffix, uint32_t cap) const;
+    int StartInteractiveScript(const char *raw, const char *friendly,
+                               const char *const *args, uint32_t count);
     int InlineRows() const;
     void DrawInlineEditor(int slot, int rows);
     void CompleteDraftLine(uint32_t start, uint32_t end, char *suffix, uint32_t capacity) const;
@@ -159,6 +175,8 @@ private:
     void DrawPicker();
     void PresentTable(const char *text, const dihos_table_column *columns, uint32_t count,
                       const char *const *values);
+    uint32_t ReplayResult(uint32_t selector) const;
+    uint32_t ReplayColumns(uint32_t selector, char *labels, uint32_t capacity) const;
     int ReplayOutput(uint32_t selector, dihos_replay_buffer *out) const;
     TableRecord *AllocateRecord();
     void ReleaseRecord(TableRecord *record);
@@ -259,7 +277,18 @@ private:
     kgfx_obj_handle visual_image;
     VisualCell visual_cells[VISUAL_MAX_COLS * VISUAL_MAX_ROWS];
     dihos_shell_session shell;
+    struct ScriptGui;
+    ScriptGui *script_gui;
+    uint32_t script_gui_next_id;
+    void EnableScriptGui();
+    bool ScriptGuiFocused() const;
+    void UpdateScriptGui();
+    int ScriptGuiOperation(uint32_t op, const dihos_script_gui_request *request, uint32_t *result);
+
     dihos_script_runner script;
+    uint32_t interactive_script_result;
+    int prompt_status;
+    bool prompt_script;
     uint8_t script_active;
     uint8_t script_done_reported;
     uint8_t sacx_active;

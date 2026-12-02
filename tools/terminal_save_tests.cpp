@@ -12,6 +12,9 @@ struct Entry
 Entry files[4];
 Entry *active_file;
 bool read_only, fail_sync, fail_replace, fail_restore;
+unsigned completion_requests;
+uint64_t completion_clock;
+bool backspace_held;
 
 Entry *Find(const char *name)
 {
@@ -37,6 +40,18 @@ bool Is(const char *name, const char *contents)
 }
 
 extern "C" {
+uint64_t dihos_time_monotonic_ms(void) { return completion_clock; }
+int kinput_key_down(uint8_t usage) { return usage == KEY_BACKSPACE && backspace_held; }
+
+int dihos_shell_complete_arguments(const dihos_shell_session *, uint32_t, const char *input,
+                                   char *suffix, uint32_t capacity)
+{
+    ++completion_requests;
+    if (strcmp(input, "files go /Doc") || capacity < sizeof("uments/")) return 0;
+    strcpy(suffix, "uments/");
+    return 1;
+}
+
 void *pmem_alloc_pages(uint64_t pages)
 {
     alignas(4096) static char page[4096];
@@ -199,5 +214,37 @@ extern "C" int terminal_save_checks()
     style_shell_input(shell_command, shell_colors, true);
     if (shell_colors[0] != 1u || shell_colors[6] != 1u || shell_colors[11] != 2u ||
         shell_colors[17] != 3u || shell_colors[30] != 4u) return 17;
+
+    char suffix[32];
+    backspace_held = true;
+    for (unsigned repeat = 0; repeat < 8u; ++repeat)
+    {
+        completion_clock += 80u;
+        if (terminal.CompleteArguments(terminal.shell, "files go /Doc", suffix, sizeof(suffix)) ||
+            terminal.CompleteArguments(terminal.shell, "files go /Do", suffix, sizeof(suffix))) return 18;
+    }
+    backspace_held = false;
+    if (terminal.CompleteArguments(terminal.shell, "files go /Doc", suffix, sizeof(suffix)) ||
+        completion_requests) return 19;
+    completion_clock += 120u;
+    for (unsigned repaint = 0; repaint < 32u; ++repaint)
+        if (!terminal.CompleteArguments(terminal.shell, "files go /Doc", suffix, sizeof(suffix)) ||
+            strcmp(suffix, "uments/")) return 20;
+    if (completion_requests != 1u) return 21;
+    strcpy(terminal.shell.cwd, "/Documents");
+    if (terminal.CompleteArguments(terminal.shell, "files go /Doc", suffix, sizeof(suffix))) return 22;
+    completion_clock += 120u;
+    if (!terminal.CompleteArguments(terminal.shell, "files go /Doc", suffix, sizeof(suffix)) ||
+        completion_requests != 2u) return 23;
+    if (terminal.CompleteArguments(terminal.shell, "files go /missing", suffix, sizeof(suffix))) return 24;
+    completion_clock += 120u;
+    for (unsigned repaint = 0; repaint < 32u; ++repaint)
+        if (terminal.CompleteArguments(terminal.shell, "files go /missing", suffix, sizeof(suffix))) return 25;
+    if (completion_requests != 3u ||
+        terminal.CompleteArguments(terminal.shell, "files go /skip", suffix, 0u) ||
+        completion_requests != 3u) return 26;
+    log_pending_clear();
+    terminal_debug_log("renderer timing");
+    if (strcmp(g_log_pending, "[DEBUG] renderer timing\r\n")) return 27;
     return 0;
 }
