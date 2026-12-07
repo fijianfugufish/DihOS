@@ -1,6 +1,7 @@
 /* Inlined into the transport owner: TCP state stays on its retained stack. */
         __atomic_store_n(&g_fetch_tls_verified,0,__ATOMIC_RELEASE);
         g_fetch_phase="TLS handshake";
+        terminal_print("net: starting TLS handshake");
         uint64_t utc;
         if(dihos_time_utc(&utc) || !utc){terminal_error("TLS clock unavailable");return -1;}
         if(knet_tls_begin(host)){
@@ -10,6 +11,14 @@
         uint32_t request_off=0;
         uint64_t tls_deadline=knet_now_ms()+30000u;
         uint8_t ready=0,peer_fin=0;
+        uint32_t unacked=0;
+        uint64_t retry_at=0;
+        uint8_t first_send=1,first_receive=1;
+#if defined(KNET_NATIVE_WIFI)
+        const int retain_output=knet_link_is_wifi();
+#else
+        const int retain_output=0;
+#endif
         while(!knet_fetch_cancelled() && knet_now_ms()<tls_deadline){
             knet_link_checkpoint();
             uint8_t progress=0;
@@ -40,20 +49,40 @@
                 }
             }
             uint32_t output_bytes;const uint8_t* output=knet_tls_out(&output_bytes);
-            if(output_bytes){
+            if(unacked){
+                if(knet_now_ms()>=retry_at){
+                    KNET_SEND_TCP(tx_seq-unacked,rx_seq,tcp_psh|tcp_ack,output,unacked,0u);
+                    retry_at=knet_now_ms()+2000u;
+                }
+            }else if(output_bytes){
                 if(output_bytes>1300u)output_bytes=1300u;
                 KNET_SEND_TCP(tx_seq,rx_seq,tcp_psh|tcp_ack,output,output_bytes,0u);
-                tx_seq+=output_bytes;knet_tls_out_ack(output_bytes);progress=1;tls_deadline=knet_now_ms()+30000u;
+                tx_seq+=output_bytes;
+                if(retain_output){
+                    unacked=output_bytes;
+                    retry_at=knet_now_ms()+1000u;
+                }else knet_tls_out_ack(output_bytes);
+                if(first_send){terminal_print("net: sent first TLS bytes");first_send=0;}
+                progress=1;tls_deadline=knet_now_ms()+30000u;
             }
-            if(progress || knet_tls_input_pending())continue;
+            if(!unacked && (progress || knet_tls_input_pending()))continue;
             if(peer_fin){terminal_error("TLS peer closed TCP before a complete authenticated response");return -1;}
             tcp_packet packet;uint8_t ok;KNET_PARSE_TCP(packet,ok);if(!ok)continue;
             if(packet.flags&tcp_rst){terminal_error("TLS TCP connection reset");return -1;}
+            if(unacked && (packet.flags&tcp_ack)){
+                uint32_t acknowledged=packet.ack-(tx_seq-unacked);
+                if(acknowledged && acknowledged<=unacked){
+                    knet_tls_out_ack(acknowledged);
+                    unacked-=acknowledged;
+                    retry_at=knet_now_ms()+1000u;
+                }
+            }
             uint32_t skip=dihos_tcp_receive_skip(rx_seq,packet.seq,packet.payload_len);
             if(packet.payload_len && packet.seq!=rx_seq)++g_fetch_noncontiguous;
             if(packet.payload_len && skip<packet.payload_len){
                 uint32_t n=packet.payload_len-skip;
                 if(knet_tls_feed(packet.payload+skip,n)){terminal_error("TLS receive buffer limit exceeded");return -1;}
+                if(first_receive){terminal_print("net: received first TLS bytes");first_receive=0;}
                 rx_seq+=n;tls_deadline=knet_now_ms()+30000u;
                 KNET_SEND_TCP(tx_seq,rx_seq,tcp_ack,0,0u,0u);
             }else if(packet.payload_len)KNET_SEND_TCP(tx_seq,rx_seq,tcp_ack,0,0u,0u);

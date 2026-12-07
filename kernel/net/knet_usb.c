@@ -200,6 +200,22 @@ static uint64_t knet_now_ms(void)
     return (dihos_time_ticks() * 1000u) / DIHOS_TIME_TICKS_PER_SECOND;
 }
 
+#if defined(KNET_NATIVE_WIFI)
+/* Synchronous TCP owns the network loop. Reap WMI completions (and return
+ * HTC credits) while waiting for packets and between outgoing segments. */
+static void knet_tcp_service_wifi(void)
+{
+    static uint64_t next_poll;
+    if (!knet_link_is_wifi()) return;
+    uint64_t now = knet_now_ms();
+    if (now < next_poll) return;
+    next_poll = now + 20u;
+    kwifi_poll_native_auth();
+}
+#else
+#define knet_tcp_service_wifi() ((void)0)
+#endif
+
 static void knet_copy(char *dst, uint32_t cap, const char *src)
 {
     uint32_t i = 0u;
@@ -1352,6 +1368,7 @@ static int knet_usb_request_url(const char *url, uint32_t max_bytes,
 
     /* Build and send TCP packets inline; all fields are host-order until encoded. */
 #define KNET_SEND_TCP(seq_, ack_, flags_, payload_, payload_len_, syn_opts_) do { \
+        knet_tcp_service_wifi(); \
         uint32_t tcp_hlen_ = (syn_opts_) ? 24u : 20u; \
         uint32_t tcp_len_ = tcp_hlen_ + (uint32_t)(payload_len_); \
         uint32_t frame_len_ = 14u + 20u + tcp_len_; \
@@ -1383,6 +1400,7 @@ static int knet_usb_request_url(const char *url, uint32_t max_bytes,
     } while (0)
 
 #define KNET_PARSE_TCP(packet_, ok_) do { \
+        knet_tcp_service_wifi(); \
         uint32_t got_ = 0u; uint32_t ihl_; uint32_t to_; uint32_t thl_; uint32_t total_; \
         (ok_) = 0u; \
         if (knet_receive_frame(g_rx, sizeof(g_rx), &got_) == 0 && got_ >= 54u && \
@@ -1409,6 +1427,8 @@ static int knet_usb_request_url(const char *url, uint32_t max_bytes,
     terminal_flush_log();
     KNET_SEND_TCP(tx_seq, 0u, tcp_syn, 0, 0u, 1u);
     {
+    uint8_t established = 0u;
+    uint32_t matched = 0u;
     uint32_t tcp_polls = 0u;
     uint32_t tcp_scanned = 0u;
     uint64_t tcp_deadline = knet_now_ms() + 8000u;
@@ -1431,6 +1451,7 @@ static int knet_usb_request_url(const char *url, uint32_t max_bytes,
         KNET_PARSE_TCP(packet, ok);
         if (!ok)
             continue;
+        ++matched;
         if (packet.flags & tcp_rst)
         {
             terminal_error("net:get TCP connection reset during handshake");
@@ -1440,14 +1461,21 @@ static int knet_usb_request_url(const char *url, uint32_t max_bytes,
         {
             ++tx_seq;
             rx_seq = packet.seq + 1u;
+            established = 1u;
             break;
         }
     }
-    }
-    if (!rx_seq)
+    if (!established)
     {
+        terminal_print_inline("net: TCP SYN sends=");
+        print_dec_inline(tcp_retries + 1u);
+        terminal_print_inline(" received matching TCP packets=");
+        print_dec_inline(matched);
+        terminal_print("");
+        if (knet_link_is_polled()) knet_link_diag_print();
         terminal_error("net:get TCP SYN timeout");
         return -1;
+    }
     }
     KNET_SEND_TCP(tx_seq, rx_seq, tcp_ack, 0, 0u, 0u);
     terminal_success("net: TCP connected");
@@ -1833,8 +1861,10 @@ int knet_usb_get_url(const char *url, uint32_t max_bytes)
 {
     uint32_t expected=0;
     if (!__atomic_compare_exchange_n(&g_fetch_busy,&expected,1,0,__ATOMIC_ACQ_REL,__ATOMIC_ACQUIRE)) return -2;
+    g_fetch_error[0]=0;
     __atomic_store_n(&g_fetch_tls_verified,0,__ATOMIC_RELEASE);
     int rc=knet_usb_request_url(url, max_bytes, "GET", 0, 0u, 0,0,0);
+    if(rc && g_fetch_error[0])terminal_error(g_fetch_error);
 #if defined(DIHOS_TLS_MODERN)
     knet_tls_end();
 #endif
