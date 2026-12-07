@@ -2,6 +2,12 @@
 #include "asm/asm.h"
 #include "crypto/kwifi_crypto.h"
 #include "crypto/kwifi_tls.h"
+#if defined(__aarch64__)
+#include "crypto/kwifi_peap_tls.h"
+#include "crypto/kwifi_peap_inner.h"
+#include "crypto/kwifi_rsn.h"
+#include "kwrappers/string.h"
+#endif
 #include "hardware_probes/acpi_probe_net_candidates.h"
 #include "kwrappers/kfile.h"
 #include "memory/pmem.h"
@@ -1175,6 +1181,42 @@ static int kwifi_send_eapol_start(void)
     return 1;
 }
 
+#if defined(__aarch64__)
+#include "kwifi_enterprise.inc"
+static uint32_t kwifi_connection_busy;
+
+uint32_t kwifi_seal_station_data(uint8_t *out, uint32_t cap, const uint8_t ap[6],
+                                 const uint8_t *eth, uint32_t len)
+{
+    if (__atomic_exchange_n(&kwifi_connection_busy, 1u, __ATOMIC_ACQUIRE)) return 0;
+    uint32_t sealed = 0;
+    if (g_kwifi_connect.connected && g_kwifi_connect.enterprise &&
+        g_kwifi_connect.control_port_authorized && !g_kwifi_connect.terminal_failure)
+        sealed = kwifi_rsn_seal_data(out, cap, ap, eth, len);
+    __atomic_store_n(&kwifi_connection_busy, 0u, __ATOMIC_RELEASE);
+    return sealed;
+}
+#endif
+
+void kwifi_poll_native_auth(void)
+{
+#if defined(__aarch64__)
+    if (__atomic_exchange_n(&kwifi_connection_busy, 1u, __ATOMIC_ACQUIRE)) return;
+    (void)kwifi_native_service(2u, 1);
+    __atomic_store_n(&kwifi_connection_busy, 0u, __ATOMIC_RELEASE);
+#endif
+}
+
+uint32_t kwifi_native_auth_pending(void)
+{
+#if defined(__aarch64__)
+    return g_kwifi_connect.enterprise && g_kwifi_connect.supplicant_ready &&
+           native.associated && !g_kwifi_connect.connected && !g_kwifi_connect.terminal_failure;
+#else
+    return 0u;
+#endif
+}
+
 static void kwifi_set_status_with_chan_prefix(const char *prefix, uint32_t chan_mhz)
 {
     char msg[96];
@@ -1559,10 +1601,17 @@ int kwifi_rx_frame_pop(uint8_t *out_frame, uint32_t out_cap, uint32_t *out_len, 
 {
     if (!kwifi_start_driver_if_needed("rx-pop"))
         return 0;
+#if defined(__aarch64__)
+    /* The diagnostic command must not steal an EAP request during authentication. */
+    if (g_kwifi_connect.enterprise && g_kwifi_connect.supplicant_ready && !g_kwifi_connect.terminal_failure) {
+        kwifi_poll_native_auth();
+        return 0;
+    }
+#endif
     return pci_kernel_wifi_rx_frame_pop(out_frame, out_cap, out_len, out_kind);
 }
 
-int kwifi_connect_request(const char *ssid,
+static int kwifi_connect_impl(const char *ssid,
                           const char *username,
                           const char *password,
                           const char *bssid_text,
@@ -1648,6 +1697,9 @@ int kwifi_connect_request(const char *ssid,
         return 0;
     }
 
+#if defined(__aarch64__)
+    kwifi_native_reset();
+#endif
     found = kwifi_have_visible_network(ssid);
     if (!found && !kwifi_network_scan_running())
     {
@@ -1776,6 +1828,19 @@ int kwifi_connect_request(const char *ssid,
     return 0;
 }
 
+int kwifi_connect_request(const char *ssid, const char *username, const char *password,
+                          const char *bssid_text, const char *channel_text)
+{
+#if defined(__aarch64__)
+    if (__atomic_exchange_n(&kwifi_connection_busy, 1u, __ATOMIC_ACQUIRE)) return 0;
+#endif
+    int ok = kwifi_connect_impl(ssid, username, password, bssid_text, channel_text);
+#if defined(__aarch64__)
+    __atomic_store_n(&kwifi_connection_busy, 0u, __ATOMIC_RELEASE);
+#endif
+    return ok;
+}
+
 uint32_t kwifi_current_connected(void)
 {
     return g_kwifi_connect.connected ? 1u : 0u;
@@ -1813,6 +1878,22 @@ const char *kwifi_current_peap_phase(void)
 
 int kwifi_set_supplicant_ready(uint32_t ready)
 {
+#if defined(__aarch64__)
+    if (__atomic_exchange_n(&kwifi_connection_busy, 1u, __ATOMIC_ACQUIRE)) return 0;
+    int ok = g_kwifi_connect.requested && g_kwifi_connect.enterprise && g_kwifi_driver_started;
+    if (ok && ready && !g_kwifi_connect.terminal_failure) {
+        g_kwifi_connect.supplicant_ready = 1;
+        (void)kwifi_native_service(8, 0);
+    } else if (ok && !ready) {
+        kwifi_native_reset();
+        g_kwifi_connect.supplicant_ready = 0;
+        kwifi_set_eap_phase(2,"controlled-port-unauthorized");
+        kwifi_set_peap_phase(2,"off");
+        kwifi_native_status("Enterprise supplicant stopped");
+    }
+    __atomic_store_n(&kwifi_connection_busy, 0u, __ATOMIC_RELEASE);
+    return ok;
+#else
     uint32_t key_done;
     uint32_t assoc_done;
     uint32_t roam_reason;
@@ -1871,6 +1952,7 @@ int kwifi_set_supplicant_ready(uint32_t ready)
     else
         kwifi_set_status("EAPOL-Start queued; waiting for stable assoc before PEAP");
     return 1;
+#endif
 }
 
 int kwifi_poll_connection(uint32_t rounds)
@@ -1884,6 +1966,14 @@ int kwifi_poll_connection(uint32_t rounds)
         return 0;
     if (g_kwifi_connect.terminal_failure)
         return 0;
+#if defined(__aarch64__)
+    if (g_kwifi_connect.enterprise) {
+        if (__atomic_exchange_n(&kwifi_connection_busy, 1u, __ATOMIC_ACQUIRE)) return 0;
+        int ok = kwifi_native_service(rounds, 0);
+        __atomic_store_n(&kwifi_connection_busy, 0u, __ATOMIC_RELEASE);
+        return ok;
+    }
+#endif
     if (!kwifi_start_driver_if_needed("connection-poll"))
         return 0;
 

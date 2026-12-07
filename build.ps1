@@ -281,7 +281,7 @@ function Compile-C {
       # Fault reporting must work even with alignment checking enabled.
       # In particular, packed RGB constants must not become unaligned LDRH.
       $fileCFlags = @($CFlags)
-      if ([IO.Path]::GetFileName($f) -in @('knet_tls.c','knet_tls_platform.c')) {
+      if ([IO.Path]::GetFileName($f) -in @('knet_tls.c','knet_tls_platform.c','kwifi_peap_tls.c','kwifi_rsn.c')) {
         $fileCFlags = (Include-Flags -Dirs @((Join-Path $MbedDir 'compat'),(Join-Path $MbedDir 'include'),(Join-Path $MbedDir 'library'))) + $fileCFlags
       }
       if ([IO.Path]::GetFileName($f) -eq 'aa64_exceptions.c' -and

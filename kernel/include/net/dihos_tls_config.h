@@ -32,6 +32,7 @@
 #define MBEDTLS_PLATFORM_MS_TIME_ALT
 #define MBEDTLS_PLATFORM_ZEROIZE_ALT
 #define MBEDTLS_PSA_CRYPTO_EXTERNAL_RNG
+#define MBEDTLS_X509_TRUSTED_CERTIFICATE_CALLBACK
 void *dihos_tls_calloc(size_t,size_t);
 void dihos_tls_free(void*);
 int dihos_tls_snprintf(char*,size_t,const char*,...);

@@ -26,6 +26,12 @@ const char *kwifi_current_auth_mode(void);
 const char *kwifi_current_eap_phase(void);
 const char *kwifi_current_peap_phase(void);
 int kwifi_poll_connection(uint32_t rounds);
+void kwifi_poll_native_auth(void);
+#if defined(__aarch64__)
+uint32_t kwifi_seal_station_data(uint8_t *out, uint32_t cap, const uint8_t ap[6],
+                                 const uint8_t *eth, uint32_t len);
+#endif
+uint32_t kwifi_native_auth_pending(void);
 int kwifi_set_supplicant_ready(uint32_t ready);
 uint32_t kwifi_rx_queue_count(void);
 uint32_t kwifi_rx_queue_dropped(void);

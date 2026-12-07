@@ -1,4 +1,9 @@
 #include "pci/pci_kernel_nic_probe.h"
+#include "net/knet_wifi.h"
+#if defined(__aarch64__)
+#include "wifi/kwifi.h"
+#include "crypto/kwifi_rsn.h"
+#endif
 #include "hardware_probes/acpi_probe_pci_lookup.h"
 #include "hardware_probes/acpi_probe_net_candidates.h"
 #include "pci/pci_ecam_lookup.h"
@@ -207,6 +212,31 @@ static void short_delay(void)
     for (volatile uint32_t i = 0; i < 4000000u; ++i)
     {
     }
+}
+
+/* Main-loop ticks do not advance while these synchronous polls are running. */
+static uint64_t qwifi_time_us(void)
+{
+#if defined(__aarch64__) || defined(__arm64__) || defined(_M_ARM64)
+    uint64_t ticks, hz;
+    __asm__ __volatile__("isb; mrs %0, cntvct_el0" : "=r"(ticks));
+    __asm__ __volatile__("mrs %0, cntfrq_el0" : "=r"(hz));
+    return hz ? (ticks / hz) * 1000000u + (ticks % hz) * 1000000u / hz : 0u;
+#else
+    return 0u;
+#endif
+}
+
+static void qwifi_log_elapsed(const char *stage, uint64_t start)
+{
+    terminal_print_inline("[K:QWIFI] timing stage=");
+    terminal_print_inline(stage);
+    terminal_print_inline(" elapsed_us=");
+    if (start)
+        terminal_print_inline_hex64(qwifi_time_us() - start);
+    else
+        terminal_print_inline("unavailable");
+    terminal_print_inline("\n");
 }
 
 static void print_acpi_net_resource_windows(void)
@@ -539,6 +569,9 @@ static void print_acpi_net_resource_windows(void)
 #define QWIFI_HAL_SRNG_RING_ID_SW2TCL1 24u
 #define QWIFI_HAL_SRNG_RING_ID_WBM_IDLE_LINK 120u
 #define QWIFI_HAL_SRNG_RING_ID_WBM2SW0_RELEASE 128u
+#define QWIFI_WBM_RX_RELEASE_INDEX 3u
+#define QWIFI_HAL_WBM_RELEASE_R0_STRIDE 0x78u
+#define QWIFI_HAL_WBM_RELEASE_R2_STRIDE 0x08u
 #define QWIFI_HAL_SRNG_RING_ID_SW2RXDMA_BUF0 160u
 #define QWIFI_HAL_SRNG_RING_ID_WMAC1_SW2RXDMA1_STATBUF 185u
 #define QWIFI_HAL_SRNG_RING_ID_WMAC1_RXDMA2SW0 186u
@@ -630,6 +663,7 @@ static void print_acpi_net_resource_windows(void)
 #define QWIFI_WBM_SW_COOKIE_CONV_CFG_GLOBAL_EN (1u << 8)
 #define QWIFI_HAL_RX_BUF_RBM_SW0_BM 5u
 #define QWIFI_HAL_RX_BUF_RBM_SW1_BM 6u
+#define QWIFI_HAL_RX_BUF_RBM_SW3_BM 8u
 #define QWIFI_HAL_RX_BUF_RBM_WBM_DEV0_IDLE_DESC_LIST 1u
 #define QWIFI_DP_RXDMA_PER_PDEV 2u
 #define QWIFI_DP_RXDMA_DST_RINGS 1u
@@ -647,20 +681,37 @@ static void print_acpi_net_resource_windows(void)
     (QWIFI_DP_WBM_IDLE_SCATTER_BUF_SIZE_MAX - QWIFI_DP_WBM_IDLE_SCATTER_NEXT_PTR_SIZE)
 #define QWIFI_DP_WBM_IDLE_SCATTER_BUFS_MAX 4u
 #define QWIFI_DP_TX_COMP_ENTRIES 128u
+#define QWIFI_DP_RX_RELEASE_ENTRIES 1024u
 #define QWIFI_DP_WBM_RELEASE_DWORDS 8u
+#if defined(__aarch64__)
+/* Both WCN7850 hardware MACs obtain buffers from this one refill ring. */
+#define QWIFI_DP_RX_MAC_BUF_ENTRIES 4096u
+#define QWIFI_DP_RX_REFILL_ENTRIES (QWIFI_DP_RXDMA_PER_PDEV * QWIFI_DP_RX_MAC_BUF_ENTRIES)
+#else
 #define QWIFI_DP_RX_REFILL_ENTRIES 512u
 #define QWIFI_DP_RX_MAC_BUF_ENTRIES 512u
+#endif
 #define QWIFI_DP_RXDMA_ERR_DST_ENTRIES 256u
 #define QWIFI_DP_RX_MON_STATUS_ENTRIES 256u
 #define QWIFI_DP_WBM_BUFFER_RING_DWORDS 2u
 #define QWIFI_DP_REO_ENTRANCE_RING_DWORDS 8u
 #define QWIFI_DP_RX_BUF_BYTES 2048u
 #define QWIFI_DP_RX_MON_STATUS_BUF_BYTES 2048u
+#if defined(__aarch64__)
+#define QWIFI_DP_RX_BUF_MAX ((QWIFI_DP_RX_REFILL_ENTRIES - 1u) + QWIFI_DP_RXDMA_PER_PDEV * (QWIFI_DP_RX_MON_STATUS_ENTRIES - 1u))
+_Static_assert((QWIFI_DP_RX_REFILL_ENTRIES & (QWIFI_DP_RX_REFILL_ENTRIES - 1u)) == 0u &&
+               QWIFI_DP_RX_BUF_MAX <= (1u << 18) &&
+               QWIFI_DP_RX_REFILL_ENTRIES * QWIFI_DP_WBM_BUFFER_RING_DWORDS <= 0xffffu,
+               "RX ring geometry must fit the software cookie and HTT ring size fields");
+#else
 #define QWIFI_DP_RX_BUF_MAX 1536u
+#endif
 #define QWIFI_DP_WCN7850_RX_DESC_SZ 400u
 #define QWIFI_DP_WCN7850_RX_HEADER_OFFSET 272u
-#define QWIFI_DP_WCN7850_MPDU_START_OFFSET 152u
-#define QWIFI_DP_WCN7850_MSDU_END_OFFSET 8u
+#define QWIFI_DP_WCN7850_MPDU_START_TAG_OFFSET 144u
+#define QWIFI_DP_WCN7850_MSDU_END_TAG_OFFSET 0u
+#define QWIFI_DP_WCN7850_MPDU_START_OFFSET (QWIFI_DP_WCN7850_MPDU_START_TAG_OFFSET + 8u)
+#define QWIFI_DP_WCN7850_MSDU_END_OFFSET (QWIFI_DP_WCN7850_MSDU_END_TAG_OFFSET + 8u)
 #define QWIFI_HAL_DSCP_TID_TBL_SIZE 24u
 #define QWIFI_WMI_INIT_CMDID 0x0001u
 #define QWIFI_WMI_START_SCAN_CMDID 0x3001u
@@ -669,12 +720,15 @@ static void print_acpi_net_resource_windows(void)
 #define QWIFI_WMI_VDEV_CREATE_CMDID 0x5001u
 #define QWIFI_WMI_VDEV_START_REQUEST_CMDID 0x5003u
 #define QWIFI_WMI_VDEV_UP_CMDID 0x5005u
+#define QWIFI_WMI_VDEV_DOWN_CMDID 0x5007u
 #define QWIFI_WMI_VDEV_SET_PARAM_CMDID 0x5008u
 #define QWIFI_WMI_VDEV_INSTALL_KEY_CMDID 0x5009u
 #define QWIFI_WMI_VDEV_SET_TPC_POWER_CMDID 0x502Bu
 #define QWIFI_WMI_PEER_CREATE_CMDID 0x6001u
 #define QWIFI_WMI_PEER_SET_PARAM_CMDID 0x6004u
 #define QWIFI_WMI_PEER_ASSOC_CMDID 0x6005u
+#define QWIFI_WMI_VDEV_SET_WMM_PARAMS_CMDID 0x500Du
+#define QWIFI_WMI_TAG_VDEV_SET_WMM_PARAMS_CMD 199u
 #define QWIFI_WMI_PEER_REORDER_QUEUE_SETUP_CMDID 0x6013u
 #define QWIFI_WMI_MGMT_TX_CMDID 0x7006u
 #define QWIFI_WMI_MGMT_TX_SEND_CMDID 0x7008u
@@ -709,29 +763,33 @@ static void print_acpi_net_resource_windows(void)
 #define QWIFI_WMI_TAG_SCAN_CHAN_LIST_CMD 79u
 #define QWIFI_WMI_TAG_CHANNEL 80u
 #define QWIFI_WMI_TAG_VDEV_CREATE_CMD 86u
-#define QWIFI_WMI_TAG_VDEV_SET_PARAM_CMD 87u
+#define QWIFI_WMI_TAG_VDEV_SET_PARAM_CMD 95u
 #define QWIFI_WMI_TAG_VDEV_START_REQUEST_CMD 88u
 #define QWIFI_WMI_TAG_VDEV_UP_CMD 92u
+#define QWIFI_WMI_TAG_VDEV_DOWN_CMD 94u
 #define QWIFI_WMI_TAG_VDEV_INSTALL_KEY_CMD 96u
 #define QWIFI_WMI_TAG_PEER_CREATE_CMD 97u
 #define QWIFI_WMI_TAG_PEER_SET_PARAM_CMD 100u
 #define QWIFI_WMI_TAG_PEER_ASSOC_COMPLETE_CMD 101u
 #define QWIFI_WMI_TAG_VHT_RATE_SET 102u
-#define QWIFI_WMI_TAG_REORDER_QUEUE_SETUP_CMD 1763u
+#define QWIFI_WMI_TAG_REORDER_QUEUE_SETUP_CMD 549u
 #define QWIFI_WMI_TAG_STA_POWERSAVE_MODE_CMD 108u
 #define QWIFI_WMI_TAG_STA_POWERSAVE_PARAM_CMD 109u
 #define QWIFI_WMI_TAG_VDEV_START_RESPONSE_EVENT 40u
 #define QWIFI_WMI_TAG_VDEV_INSTALL_KEY_COMPLETE_EVENT 42u
-#define QWIFI_WMI_TAG_MGMT_TX_SEND_CMD 1636u
-#define QWIFI_WMI_TAG_MGMT_TX_HDR 1373u
-#define QWIFI_WMI_TAG_OFFCHAN_DATA_TX_SEND_CMD 1857u
+/* Wire enum values from ath12k wmi_tlv_tag, not header source line numbers. */
+#define QWIFI_WMI_TAG_MGMT_TX_SEND_CMD 422u
+#define QWIFI_WMI_TAG_MGMT_TX_COMPL_EVENT 423u
+#define QWIFI_WMI_TAG_MGMT_TX_HDR 159u
+#define QWIFI_WMI_TAG_OFFCHAN_DATA_TX_COMPL_EVENT 642u
+#define QWIFI_WMI_TAG_OFFCHAN_DATA_TX_SEND_CMD 643u
 #define QWIFI_WMI_TAG_MLO_SETUP_CMD 0x3C9u
 #define QWIFI_WMI_TAG_MLO_READY_CMD 0x3CBu
 #define QWIFI_WMI_TAG_MLO_TX_SEND_PARAMS 0x3C6u
 #define QWIFI_WMI_TAG_MLO_PEER_CREATE_PARAMS 0x3D5u
 #define QWIFI_WMI_TAG_MLO_VDEV_START_PARAMS 0x3D6u
 #define QWIFI_WMI_TAG_MLO_VDEV_CREATE_PARAMS 0x3D7u
-#define QWIFI_WMI_TAG_TX_SEND_PARAMS 1858u
+#define QWIFI_WMI_TAG_TX_SEND_PARAMS 644u
 #define QWIFI_WMI_TAG_VDEV_SET_TPC_POWER_CMD 0x3B5u
 #define QWIFI_WMI_TAG_VDEV_CH_POWER_INFO 0x3B6u
 #define QWIFI_WMI_TX_PARAMS_DWORD1_FRAME_TYPE (1u << 20)
@@ -746,14 +804,25 @@ static void print_acpi_net_resource_windows(void)
 #define QWIFI_WMI_OFFCHAN_DATA_TX_COMPLETION_EVENTID 0x7009u
 #define QWIFI_WMI_VDEV_INSTALL_KEY_COMPLETE_EVENTID 0x5003u
 #define QWIFI_WMI_PEER_CREATE_CONF_EVENTID 0x601Au
+#define QWIFI_WMI_TAG_PEER_CREATE_CONF_EVENT 0x364u
 #define QWIFI_WMI_PEER_ASSOC_CONF_EVENTID 0x6006u
 #define QWIFI_WMI_SERVICE_MGMT_TX_HTT 75u
 #define QWIFI_WMI_SERVICE_MGMT_TX_WMI 76u
+#define QWIFI_WMI_SERVICE_PEER_STATS_INFO 116u
+#define QWIFI_WMI_PDEV_SET_PARAM_CMDID 0x4003u
+#define QWIFI_WMI_TAG_PDEV_SET_PARAM_CMD 82u
+#define QWIFI_WMI_PDEV_PARAM_PEER_STATS_INFO_ENABLE 139u
+#define QWIFI_WMI_REQUEST_PEER_STATS_INFO_CMDID 0x1600Cu
+#define QWIFI_WMI_PEER_STATS_INFO_EVENTID 0x1600Bu
+#define QWIFI_WMI_TAG_REQUEST_PEER_STATS_INFO_CMD 602u
+#define QWIFI_WMI_TAG_PEER_STATS_INFO 603u
+#define QWIFI_WMI_TAG_PEER_STATS_INFO_EVENT 604u
 /* WMI service-ready bitmaps advertise four service bits in each u32. */
 #define QWIFI_WMI_SERVICE_BITS_PER_WORD 4u
 #define QWIFI_WMI_TLV_TAG_ARRAY_BYTE 17u
 #define QWIFI_WMI_TLV_TAG_MGMT_RX_HDR 44u
 #define QWIFI_WMI_MGMT_RX_BUF_LEN_OFF 16u
+#define QWIFI_WMI_MGMT_RX_STATUS_OFF 20u
 #define QWIFI_WMI_MGMT_RX_CHANNEL_OFF 0u
 #define QWIFI_WMI_MGMT_RX_RSSI_OFF 44u
 #define QWIFI_WMI_MGMT_RX_CHAN_FREQ_OFF 64u
@@ -843,6 +912,9 @@ static void print_acpi_net_resource_windows(void)
 #define QWIFI_WMI_PEER_AUTHORIZE 3u
 #define QWIFI_WMI_PEER_SET_DEFAULT_ROUTING 19u
 #define QWIFI_WMI_PEER_NEED_PTK_4_WAY 0x00000004u
+#define QWIFI_WMI_PEER_AUTH 0x00000001u
+#define QWIFI_WMI_PEER_QOS 0x00000002u
+#define QWIFI_WMI_PEER_PMF 0x08000000u
 #define QWIFI_WMI_PEER_NEED_GTK_2_WAY 0x00000010u
 #define QWIFI_WMI_KEY_PAIRWISE 0u
 #define QWIFI_WMI_KEY_GROUP 1u
@@ -852,26 +924,26 @@ static void print_acpi_net_resource_windows(void)
 #define QWIFI_WMI_MAX_KEY_LEN 32u
 #define QWIFI_WMI_VDEV_PARAM_NSS 0x22u
 #define QWIFI_WMI_VDEV_PARAM_TX_ENCAP_TYPE 0x30u
-#define QWIFI_WMI_VDEV_PARAM_RX_DECAP_TYPE 0x61u
+#define QWIFI_WMI_VDEV_PARAM_RX_DECAP_TYPE 0x5Bu
 #define QWIFI_HW_TXRX_RAW 0u
 #define QWIFI_HW_TXRX_NATIVE_WIFI 1u
 #define QWIFI_HW_TXRX_ETHERNET 2u
 #define QWIFI_HW_TXRX_UNKNOWN 0xFFFFFFFFu
 #define QWIFI_SEND_EXPLICIT_STA_MLME 1u
 #define QWIFI_MINIMAL_HOST_MLME_PREAUTH 0u
-#define QWIFI_PREAUTH_VDEV_UP 1u
+#define QWIFI_PREAUTH_VDEV_UP 0u
 #define QWIFI_WMI_MGMT_TX_LEGACY_FOR_MLME 0u
 #define QWIFI_WMI_MGMT_TX_BY_VALUE 0u
 #define QWIFI_WMI_MGMT_TX_APPEND_MLO_PARAMS 0u
 #define QWIFI_WMI_MGMT_TX_HW_LINK_ID 0xFFFFFFFFu
 #define QWIFI_WMI_MGMT_TX_COMPLETION_WAIT_ROUNDS 256u
 #define QWIFI_WMI_MGMT_TX_DIAG_LEGACY_FALLBACK 1u
-#define QWIFI_WMI_MGMT_TX_DUMP_BYTES 0u
+#define QWIFI_WMI_MGMT_TX_DUMP_BYTES 1u
 #define QWIFI_WMI_MLME_RETRY_AFTER_NO_RX 0u
 #define QWIFI_WMI_AUTH_RESPONSE_WAIT_ROUNDS 32u
 #define QWIFI_WMI_ASSOC_RESPONSE_WAIT_ROUNDS 64u
 #define QWIFI_WMI_MGMT_TX_FANOUT 1u
-#define QWIFI_WMI_MGMT_TX_ASSUME_CE_SENT 1u
+#define QWIFI_WMI_MGMT_TX_ASSUME_CE_SENT 0u
 #define QWIFI_WMI_MGMT_TX_FANOUT_WAIT_ROUNDS 4u
 #define QWIFI_WMI_MGMT_TX_FANOUT_POLL_ROUNDS 1u
 #define QWIFI_WMI_MGMT_TX_OPT_BY_VALUE 0x01u
@@ -880,13 +952,13 @@ static void print_acpi_net_resource_windows(void)
 #define QWIFI_WMI_MGMT_TX_OPT_OFFCHAN_CMD 0x08u
 #define QWIFI_WMI_MGMT_TX_OPT_LEGACY 0x10u
 #define QWIFI_WMI_MGMT_TX_RETAIN_SLOTS 16u
-#define QWIFI_WMI_PEER_CREATE_BEFORE_VDEV_START 0u
-#define QWIFI_WMI_PEER_ROUTE_BEFORE_VDEV_START 0u
-#define QWIFI_WMI_PEER_REORDER_BEFORE_VDEV_START 0u
-#define QWIFI_WMI_PEER_NONQOS_REORDER_BEFORE_VDEV_START 0u
-#define QWIFI_WMI_PEER_CREATE_BEFORE_AUTH 1u
+#if defined(__aarch64__)
+#define QWIFI_WCN7850_DELAY_STA_START 1u
+#else
+#define QWIFI_WCN7850_DELAY_STA_START 0u
+#endif
+#define QWIFI_WMI_PEER_CREATE_BEFORE_AUTH (!QWIFI_WCN7850_DELAY_STA_START)
 #define QWIFI_WMI_PEER_ROUTE_BEFORE_AUTH 0u
-#define QWIFI_WMI_PEER_REORDER_BEFORE_AUTH 0u
 #define QWIFI_WMI_DISABLE_STA_PS_BEFORE_AUTH 0u
 #define QWIFI_WMI_TX_ENCAP_BEFORE_AUTH 0u
 #define QWIFI_WMI_PREAUTH_TX_ENCAP_MODE QWIFI_HW_TXRX_NATIVE_WIFI
@@ -1044,6 +1116,7 @@ typedef struct
     uint8_t rssi_valid;
     uint8_t privacy;
     uint8_t rsn_seen;
+    uint8_t ap_rsn[257]; /* complete beacon RSNE, including element ID and length */
     uint8_t akm_8021x;
     uint8_t akm_psk;
     uint8_t akm_sae;
@@ -1088,6 +1161,7 @@ typedef struct
     uint32_t mac_id;
     uint32_t hal_ring_type;
     uint32_t hp_dwords;
+    uint32_t htt_setup_sent;
 } qwifi_dp_srng;
 
 static qwifi_mhi_chan_ctxt *g_qwifi_chan_ctxt;
@@ -1105,6 +1179,10 @@ static uint64_t g_qwifi_ce_rdp_phys;
 static qwifi_dp_srng g_qwifi_dp_rx_refill_ring;
 static qwifi_dp_srng g_qwifi_dp_tcl_data_ring;
 static qwifi_dp_srng g_qwifi_dp_tx_comp_ring;
+#if QWIFI_WCN7850_DELAY_STA_START
+static qwifi_dp_srng g_qwifi_dp_rx_release_ring;
+static uint32_t g_qwifi_dp_rx_release_ready;
+#endif
 static qwifi_dp_srng g_qwifi_dp_wbm_idle_ring;
 static qwifi_dp_srng g_qwifi_dp_rx_mac_buf_ring[QWIFI_DP_RXDMA_PER_PDEV];
 static qwifi_dp_srng g_qwifi_dp_rxdma_err_dst_ring[QWIFI_DP_RXDMA_DST_RINGS];
@@ -1151,11 +1229,24 @@ static uint32_t g_qwifi_htt_version_major;
 static uint32_t g_qwifi_htt_version_minor;
 static uint32_t g_qwifi_htt_peer_map_valid;
 static uint32_t g_qwifi_htt_peer_map_peer_id;
+#if QWIFI_WCN7850_DELAY_STA_START
+static struct {
+    uint32_t requested_mac_mask, reports, peer_reports, tried, success, last_status;
+} g_qwifi_air_tx_stats;
+static void qwifi_request_air_tx_stats(uint64_t bar);
+static uint32_t g_qwifi_peer_stats_supported;
+static uint32_t g_qwifi_peer_stats_enabled;
+static uint32_t g_qwifi_peer_stats_pending_epoch;
+static void qwifi_enable_peer_stats(uint64_t bar);
+static void qwifi_request_peer_stats(uint64_t bar);
+#endif
 static uint32_t g_qwifi_htt_peer_map_hw_peer_id;
 static uint32_t g_qwifi_htt_peer_map_ast_hash;
 static uint8_t g_qwifi_htt_peer_map_mac[6];
 static uint32_t g_qwifi_wmi_event_count;
 static uint32_t g_qwifi_wmi_last_event_id;
+static uint32_t g_qwifi_assoc_trace_active;
+static uint32_t g_qwifi_assoc_rx_trace_count;
 static uint32_t g_qwifi_wmi_recent_pos;
 static uint32_t g_qwifi_wmi_recent_seq[QWIFI_WMI_RECENT_EVENT_SLOTS];
 static uint32_t g_qwifi_wmi_recent_eid[QWIFI_WMI_RECENT_EVENT_SLOTS];
@@ -1178,6 +1269,9 @@ static uint32_t g_qwifi_wmi_service_mgmt_tx_htt;
 static uint32_t g_qwifi_wmi_service_mgmt_tx_wmi;
 static uint32_t g_qwifi_wmi_vdev_created;
 static uint32_t g_qwifi_wmi_vdev_started;
+#if QWIFI_WCN7850_DELAY_STA_START
+static uint32_t g_qwifi_wmi_vdev_start_pending;
+#endif
 static uint32_t g_qwifi_wmi_vdev_start_max_tx_power;
 static uint32_t g_qwifi_wmi_vdev_start_max_tx_power_valid;
 static uint32_t g_qwifi_wmi_vdev_up;
@@ -1192,8 +1286,24 @@ static uint32_t g_qwifi_wmi_peer_create_sent;
 static uint32_t g_qwifi_wmi_peer_assoc_sent;
 static uint32_t g_qwifi_wmi_peer_assoc_done;
 static uint32_t g_qwifi_wmi_install_key_done;
+static uint32_t g_qwifi_wmi_key_pending, g_qwifi_wmi_key_idx, g_qwifi_wmi_key_flags;
+#if QWIFI_WCN7850_DELAY_STA_START
+static uint64_t g_qwifi_wmi_key_rsc;
+static uint32_t g_qwifi_wmi_key_cipher;
+static uint32_t g_qwifi_rx_key_mask;
+static void qwifi_rx_keys_reset(void);
+#endif
+static int g_qwifi_wmi_key_result;
+static uint8_t g_qwifi_associated_ap_rsn[257];
 static uint32_t g_qwifi_wmi_pairwise_key_sent;
 static uint32_t g_qwifi_wmi_peer_authorized;
+#if QWIFI_WCN7850_DELAY_STA_START
+static uint32_t g_qwifi_data_epoch = 1u;
+static uint32_t g_qwifi_data_retry_epoch;
+static uint32_t g_qwifi_assoc_lost;
+static uint64_t g_qwifi_beacon_loss_deadline_us;
+static uint32_t g_qwifi_beacon_loss_rx_count;
+#endif
 static uint32_t g_qwifi_wmi_vdev_nss_configured;
 static uint32_t g_qwifi_wmi_vdev_tx_encap_set;
 static uint32_t g_qwifi_wmi_vdev_tx_encap_mode = QWIFI_HW_TXRX_UNKNOWN;
@@ -1237,6 +1347,23 @@ static int32_t g_qwifi_wmi_roam_rssi;
 static uint32_t g_qwifi_assoc_resp_seen;
 static uint32_t g_qwifi_assoc_resp_status;
 static uint32_t g_qwifi_assoc_resp_aid;
+/* The first eight 2.4 GHz rates go in Supported Rates and the rest in
+ * Extended Supported Rates. The basic-rate bits here are for the air frame. */
+static const uint8_t qwifi_assoc_rates_2g[] = {
+    0x82u, 0x84u, 0x8Bu, 0x96u, 0x0Cu, 0x12u, 0x18u, 0x24u, 0x30u, 0x48u, 0x60u, 0x6Cu
+};
+static const uint8_t qwifi_assoc_rates_5g[] = {0x8Cu, 0x12u, 0x98u, 0x24u, 0xB0u, 0x48u, 0x60u, 0x6Cu};
+#if defined(__aarch64__)
+typedef struct {
+    uint8_t rates[sizeof(qwifi_assoc_rates_2g)];
+    uint8_t num_rates;
+    uint8_t qos;
+    uint8_t wmm_ac[4][4]; /* AP records indexed by WMM access category. */
+    uint16_t capability;
+    uint32_t phymode;
+} qwifi_legacy_peer;
+static qwifi_legacy_peer g_qwifi_assoc_peer;
+#endif
 static uint32_t g_qwifi_auth_resp_seen;
 static uint32_t g_qwifi_auth_resp_status;
 static uint32_t g_qwifi_auth_resp_seq;
@@ -1329,6 +1456,9 @@ static void *g_qwifi_m3_virt;
 
 static uint32_t qwifi_air_assoc_done(void)
 {
+#if QWIFI_WCN7850_DELAY_STA_START
+    if (g_qwifi_assoc_lost) return 0u;
+#endif
     if (g_qwifi_assoc_resp_seen)
         return (g_qwifi_assoc_resp_status == 0u) ? 1u : 0u;
 #if QWIFI_SEND_EXPLICIT_STA_MLME
@@ -1337,6 +1467,34 @@ static uint32_t qwifi_air_assoc_done(void)
     return (g_qwifi_wmi_peer_assoc_done && g_qwifi_wmi_vdev_up) ? 1u : 0u;
 #endif
 }
+
+#if QWIFI_WCN7850_DELAY_STA_START
+static void qwifi_forget_host_keys(void)
+{
+    /* Keep the slot occupied by any old untagged WMI completion until it
+     * arrives, so it cannot confirm a new key for the same BSSID/index. */
+    if (g_qwifi_wmi_key_pending) g_qwifi_wmi_key_pending = 2u;
+    g_qwifi_wmi_key_result = 0;
+    g_qwifi_wmi_install_key_done = 0u;
+    g_qwifi_wmi_pairwise_key_sent = 0u;
+    qwifi_rx_keys_reset();
+}
+
+static void qwifi_mark_assoc_lost(const char *reason)
+{
+    if (!g_qwifi_wmi_vdev_up || !qwifi_air_assoc_done()) return;
+    g_qwifi_assoc_lost = 1u;
+    g_qwifi_wmi_peer_authorized = 0u;
+    g_qwifi_wmi_peer_assoc_done = 0u;
+    g_qwifi_wmi_peer_assoc_sent = 0u;
+    g_qwifi_assoc_resp_seen = g_qwifi_assoc_resp_aid = 0u;
+    g_qwifi_auth_resp_seen = 0u;
+    g_qwifi_beacon_loss_deadline_us = 0u;
+    qwifi_forget_host_keys();
+    terminal_print_inline("[K:QWIFI] Lost AP association: ");
+    terminal_print(reason);
+}
+#endif
 
 static const uint32_t g_qwifi_ce_shadow_reg_v3[] = {
     /* Keep the non-CE UMAC order aligned with Linux ath12k. */
@@ -1386,6 +1544,11 @@ static int qwifi_ce_send_frame(uint64_t bar0_base,
                                uint32_t payload_len,
                                int need_credit_update,
                                const char *label);
+static int qwifi_ce_send_frame_buffered(uint64_t bar0_base, uint32_t ce, uint32_t eid,
+                                        const uint8_t *payload, uint32_t payload_len,
+                                        int need_credit_update, const char *label,
+                                        uint8_t *transport, uint32_t capacity);
+static uint32_t g_qwifi_ce_tx_busy[QWIFI_CE_COUNT];
 static int qwifi_wmi_send_start_scan(uint64_t bar0_base);
 static int qwifi_wmi_send_stop_scan(uint64_t bar0_base);
 static int qwifi_wmi_send_scan_chan_list(uint64_t bar0_base);
@@ -1405,6 +1568,9 @@ static int qwifi_wmi_send_peer_default_routing(uint64_t bar0_base);
 static int qwifi_wmi_send_peer_reorder_queue(uint64_t bar0_base, uint32_t tid);
 static int qwifi_wmi_send_peer_reorder_queues(uint64_t bar0_base);
 static int qwifi_wmi_send_peer_assoc(uint64_t bar0_base);
+#if defined(__aarch64__)
+static int qwifi_wmi_send_wmm_params(uint64_t bar0_base);
+#endif
 static int qwifi_wmi_send_vdev_start(uint64_t bar0_base, const char *ssid, uint32_t chan_mhz);
 static int qwifi_wmi_wait_vdev_started(uint64_t bar0_base, uint32_t rounds);
 static int qwifi_wmi_send_vdev_tpc_power(uint64_t bar0_base, uint32_t chan_mhz);
@@ -1416,6 +1582,9 @@ static void qwifi_wmi_mgmt_tx_retain_dma(void *ptr, uint32_t len, uint32_t desc_
 static int qwifi_htt_send_version_req(uint64_t bar0_base);
 static int qwifi_htt_wait_version(uint64_t bar0_base);
 static int qwifi_dp_rxdma_setup(uint64_t bar0_base);
+#if QWIFI_WCN7850_DELAY_STA_START
+static int qwifi_dp_reo_sw1_ready(void);
+#endif
 static int qwifi_dp_tcl_setup(uint64_t bar0_base);
 static int qwifi_dp_tx_l2_ethernet(uint64_t bar0_base, const uint8_t *frame, uint32_t len);
 static uint32_t qwifi_dp_tx_comp_poll(uint64_t bar0_base, const char *phase);
@@ -1831,11 +2000,22 @@ int pci_kernel_wifi_set_peer_authorize(uint32_t authorize)
     uint32_t off = 0u;
     uint32_t value = authorize ? 1u : 0u;
 
+#if QWIFI_WCN7850_DELAY_STA_START
+    if (authorize && (!qwifi_air_assoc_done() || !g_qwifi_wmi_peer_assoc_done || !g_qwifi_wmi_vdev_up))
+        return 0;
+#endif
     if (!g_qwifi_wmi_ready_seen || !g_qwifi_htc_wmi_control_connected || !g_qwifi_ipcr_bar0_base)
         return 0;
     if (!g_qwifi_wmi_vdev_created || !g_qwifi_wmi_peer_created || !g_qwifi_connect_bssid_valid)
         return 0;
 
+#if QWIFI_WCN7850_DELAY_STA_START
+    /* Switch only TX after the four-way handshake. RX keeps its independently
+     * configured decapsulation and the descriptor bank uses the same TX mode. */
+    if (authorize && g_qwifi_wmi_pairwise_key_sent &&
+        !qwifi_wmi_configure_vdev_tx_encap(g_qwifi_ipcr_bar0_base, QWIFI_HW_TXRX_ETHERNET))
+        return 0;
+#endif
     qwifi_zero(body, sizeof(body));
     qwifi_write_le32(body + off, qwifi_wmi_tlv_cmd_hdr(QWIFI_WMI_TAG_PEER_SET_PARAM_CMD, QWIFI_WMI_PEER_SET_PARAM_CMD_BYTES));
     off += 4u;
@@ -1858,6 +2038,29 @@ int pci_kernel_wifi_set_peer_authorize(uint32_t authorize)
     if (!qwifi_wmi_send_cmd(g_qwifi_ipcr_bar0_base, QWIFI_WMI_PEER_SET_PARAM_CMDID, body, off, "WMI_PEER_SET_PARAM_CMDID"))
         return 0;
 
+#if QWIFI_WCN7850_DELAY_STA_START
+    if (value && !g_qwifi_wmi_peer_authorized) {
+#if !QWIFI_WMI_DISABLE_STA_PS_BEFORE_AUTH
+        /* The controlled port is now authorized. Its WMI credit no longer
+         * needs to be reserved for the association and key exchange. */
+        if (!qwifi_wmi_send_sta_powersave_mode(g_qwifi_ipcr_bar0_base,
+                                               QWIFI_WMI_STA_PS_MODE_DISABLED))
+            terminal_print("[K:QWIFI] post-auth STA awake command send failed");
+#endif
+        if (++g_qwifi_data_epoch == 0u)
+            ++g_qwifi_data_epoch;
+        qwifi_request_air_tx_stats(g_qwifi_ipcr_bar0_base);
+        qwifi_enable_peer_stats(g_qwifi_ipcr_bar0_base);
+        g_qwifi_wmi_peer_authorized = 1u;
+        if (g_qwifi_peer_stats_enabled) {
+            terminal_print("[K:QWIFI] AP counters before first data transmission");
+            qwifi_request_peer_stats(g_qwifi_ipcr_bar0_base);
+        }
+        return g_qwifi_wmi_peer_authorized;
+    }
+    if (!value && g_qwifi_wmi_peer_authorized)
+        qwifi_forget_host_keys();
+#endif
     g_qwifi_wmi_peer_authorized = value ? 1u : 0u;
     return 1;
 }
@@ -1887,6 +2090,11 @@ int pci_kernel_wifi_install_key(uint32_t key_idx,
         return 0;
     if (key_len && !key)
         return 0;
+#if QWIFI_WCN7850_DELAY_STA_START
+    if (!qwifi_air_assoc_done() || !g_qwifi_wmi_peer_assoc_done || !g_qwifi_wmi_vdev_up ||
+        g_qwifi_wmi_key_pending)
+        return 0;
+#endif
 
     /*
      * WCN7850 firmware follows Linux ath12k behavior: STA group keys must not
@@ -1932,10 +2140,14 @@ int pci_kernel_wifi_install_key(uint32_t key_idx,
     off += 4u;
     qwifi_write_le32(body + off, 0u); /* key_rxmic_len */
     off += 4u;
+#if QWIFI_WCN7850_DELAY_STA_START
+    off += 8u; /* Single-link STA uses key_idx; ath12k leaves both group-ID overrides zero. */
+#else
     qwifi_write_le32(body + off, (key_flags == QWIFI_WMI_KEY_GROUP) ? 1u : 0u);
     off += 4u;
     qwifi_write_le32(body + off, (key_flags == QWIFI_WMI_KEY_GROUP) ? key_idx : 0u);
     off += 4u;
+#endif
 
     qwifi_write_le32(body + off, qwifi_wmi_tlv_hdr(QWIFI_WMI_TLV_TAG_ARRAY_BYTE, key_len_aligned));
     off += 4u;
@@ -1956,12 +2168,23 @@ int pci_kernel_wifi_install_key(uint32_t key_idx,
     terminal_flush_log();
 
     g_qwifi_wmi_install_key_done = 0u;
+    g_qwifi_wmi_key_idx = key_idx;
+    g_qwifi_wmi_key_flags = key_flags;
+#if QWIFI_WCN7850_DELAY_STA_START
+    g_qwifi_wmi_key_rsc = key_rsc_counter;
+    g_qwifi_wmi_key_cipher = cipher;
+#endif
+    g_qwifi_wmi_key_result = 0;
+    g_qwifi_wmi_key_pending = 1u;
     if (!qwifi_wmi_send_cmd(g_qwifi_ipcr_bar0_base,
                             QWIFI_WMI_VDEV_INSTALL_KEY_CMDID,
                             body,
                             off,
                             "WMI_VDEV_INSTALL_KEY_CMDID"))
+    {
+        g_qwifi_wmi_key_pending = 0u;
         return 0;
+    }
 
     if (key_flags == QWIFI_WMI_KEY_PAIRWISE)
         g_qwifi_wmi_pairwise_key_sent = 1u;
@@ -2049,6 +2272,7 @@ int pci_kernel_wifi_trigger_scan(void)
 
 int pci_kernel_wifi_poll_events(uint32_t rounds)
 {
+    uint64_t poll_start = qwifi_time_us();
     uint64_t start_rx;
     uint32_t start_ssids;
     uint32_t start_scan_done;
@@ -2105,6 +2329,9 @@ int pci_kernel_wifi_poll_events(uint32_t rounds)
     start_mgmt_rx = g_qwifi_wmi_mgmt_rx_event_count;
     start_htt_rx = g_qwifi_htc_htt_rx_event_count;
 
+#if QWIFI_WCN7850_DELAY_STA_START
+    (void)qwifi_dp_tx_comp_poll(g_qwifi_ipcr_bar0_base, 0);
+#endif
     for (uint32_t i = 0u; i < rounds; ++i)
     {
         qwifi_ce_poll_rx_pipe(g_qwifi_ipcr_bar0_base, QWIFI_CE_HTC_CONTROL_RX);
@@ -2179,6 +2406,7 @@ int pci_kernel_wifi_poll_events(uint32_t rounds)
     terminal_print_inline_hex64(g_qwifi_wmi_scan_inflight ? 1u : 0u);
     terminal_flush_log();
 
+    qwifi_log_elapsed("event-poll", poll_start);
     return (g_qwifi_ce_rx_nonempty_total != start_rx) ? 1 : 0;
 }
 
@@ -2187,10 +2415,47 @@ uint32_t pci_kernel_wifi_scan_running(void)
     return g_qwifi_wmi_scan_inflight ? 1u : 0u;
 }
 
+#if QWIFI_WCN7850_DELAY_STA_START
+/* Called frequently while associated. Do not flush the USB log on idle polls. */
+void pci_kernel_wifi_poll_auth_events(void)
+{
+    if (!g_qwifi_wmi_ready_seen || !g_qwifi_htc_wmi_control_connected || !g_qwifi_ipcr_bar0_base)
+        return;
+    qwifi_ce_poll_rx_pipe(g_qwifi_ipcr_bar0_base, QWIFI_CE_HTC_CONTROL_RX);
+    qwifi_ce_poll_rx_pipe(g_qwifi_ipcr_bar0_base, QWIFI_CE_WMI_CONTROL_RX);
+    qwifi_dp_poll_rxdma_dst_ring();
+    if (g_qwifi_beacon_loss_deadline_us) {
+        if (knet_wifi_received_count() != g_qwifi_beacon_loss_rx_count)
+            g_qwifi_beacon_loss_deadline_us = 0u;
+        else if (qwifi_time_us() >= g_qwifi_beacon_loss_deadline_us)
+            qwifi_mark_assoc_lost("beacon timeout");
+    }
+    (void)qwifi_dp_tx_comp_poll(g_qwifi_ipcr_bar0_base, 0);
+}
+#endif
+
+static void qwifi_wait_assoc_event(const uint32_t *seen, uint32_t rounds)
+{
+#if QWIFI_WCN7850_DELAY_STA_START
+    /* Each flag is set by its corresponding validated RX event. Generic
+     * scan polling may run all rounds even after that event has arrived. */
+    for (uint32_t i = 0; i < rounds && !*seen; ++i) {
+        pci_kernel_wifi_poll_auth_events();
+        if (!*seen) short_delay();
+    }
+#else
+    (void)seen;
+    (void)pci_kernel_wifi_poll_events(rounds);
+#endif
+}
+
 int pci_kernel_wifi_connect_ssid(const char *ssid)
 {
+    uint64_t connect_start = qwifi_time_us();
     const qwifi_wifi_network *target = 0;
     const qwifi_wifi_network *alt_target = 0;
+    const uint8_t *target_bssid = 0;
+    uint32_t reuse_peer = 0u;
     uint32_t target_mhz = QWIFI_WMI_VDEV_START_CHAN_MHZ;
     uint32_t assoc_ready = 0u;
     uint32_t mlme_use_offchan = g_qwifi_wmi_l2_tx_use_offchan ? 1u : 0u;
@@ -2240,35 +2505,62 @@ int pci_kernel_wifi_connect_ssid(const char *ssid)
     target = g_qwifi_connect_override_chan_mhz ?
              qwifi_find_network_by_ssid_on_channel(ssid, g_qwifi_connect_override_chan_mhz) :
              qwifi_find_network_by_ssid(ssid);
-    g_qwifi_connect_bssid_valid = 0u;
-    g_qwifi_connect_chan_mhz = QWIFI_WMI_VDEV_START_CHAN_MHZ;
+    if (g_qwifi_connect_override_bssid_valid)
+        target_bssid = g_qwifi_connect_override_bssid;
+    else if (target && target->bssid_valid)
+        target_bssid = target->bssid;
+    if (g_qwifi_connect_override_chan_mhz)
+        target_mhz = g_qwifi_connect_override_chan_mhz;
+    else if (target && target->mhz)
+        target_mhz = target->mhz;
+
+#if QWIFI_WCN7850_DELAY_STA_START
+    if (g_qwifi_wmi_peer_create_sent)
+    {
+        /* Queue descriptors remain owned by REO across an MLME retry. */
+        if (!target_bssid || !qwifi_mac_eq6(target_bssid, g_qwifi_connect_bssid) ||
+            target_mhz != g_qwifi_connect_chan_mhz)
+        {
+            terminal_print("[K:QWIFI] connect requires releasing the active firmware peer before changing AP");
+            terminal_flush_log();
+            return 0;
+        }
+        if (g_qwifi_wmi_vdev_up && g_qwifi_wmi_peer_assoc_done && qwifi_air_assoc_done())
+            return 1;
+        if (g_qwifi_assoc_lost) {
+            /* Reassociate on the existing tuned vdev and firmware peer. The
+             * firmware still owns its reorder descriptors and posted buffers. */
+            uint8_t down[8] = {0};
+            qwifi_write_le32(down, qwifi_wmi_tlv_cmd_hdr(QWIFI_WMI_TAG_VDEV_DOWN_CMD,sizeof(down)));
+            if (!qwifi_wmi_send_cmd(g_qwifi_ipcr_bar0_base,QWIFI_WMI_VDEV_DOWN_CMDID,
+                                    down,sizeof(down),"WMI_VDEV_DOWN_CMDID"))
+                return 0;
+            g_qwifi_wmi_vdev_up = g_qwifi_wmi_vdev_up_aid = 0u;
+            g_qwifi_wifi_rxq_count = 0u;
+            g_qwifi_wifi_rxq_head = g_qwifi_wifi_rxq_tail;
+            g_qwifi_assoc_resp_seen = g_qwifi_auth_resp_seen = 0u;
+            g_qwifi_assoc_lost = 0u;
+        }
+        reuse_peer = 1u;
+    }
+#endif
+    if (target_bssid)
+        qwifi_copy_to_buf(g_qwifi_connect_bssid, target_bssid, 6u);
+    g_qwifi_connect_bssid_valid = target_bssid != 0;
+    g_qwifi_connect_chan_mhz = target_mhz;
+    if (!reuse_peer)
+    {
+        qwifi_zero(g_qwifi_associated_ap_rsn, sizeof(g_qwifi_associated_ap_rsn));
+        if (target && target_bssid && qwifi_mac_eq6(target->bssid, target_bssid))
+            qwifi_copy_to_buf(g_qwifi_associated_ap_rsn, target->ap_rsn, sizeof(target->ap_rsn));
+        g_qwifi_wmi_key_pending = 0u;
+        g_qwifi_wmi_key_result = 0;
+#if QWIFI_WCN7850_DELAY_STA_START
+        qwifi_rx_keys_reset();
+#endif
+    }
     g_qwifi_mgmt_tx_fail_bssid_valid = 0u;
     g_qwifi_mgmt_tx_fail_skip_log_count = 0u;
-    if (g_qwifi_connect_override_bssid_valid)
-    {
-        for (uint32_t i = 0u; i < 6u; ++i)
-            g_qwifi_connect_bssid[i] = g_qwifi_connect_override_bssid[i];
-        g_qwifi_connect_bssid_valid = 1u;
-    }
-    else if (target)
-    {
-        if (target->bssid_valid)
-        {
-            for (uint32_t i = 0u; i < 6u; ++i)
-                g_qwifi_connect_bssid[i] = target->bssid[i];
-            g_qwifi_connect_bssid_valid = 1u;
-        }
-    }
-    if (g_qwifi_connect_override_chan_mhz)
-    {
-        target_mhz = g_qwifi_connect_override_chan_mhz;
-        g_qwifi_connect_chan_mhz = g_qwifi_connect_override_chan_mhz;
-    }
-    else if (target && target->mhz)
-    {
-        target_mhz = target->mhz;
-        g_qwifi_connect_chan_mhz = target->mhz;
-    }
     if (g_qwifi_connect_auth_preference != PCI_KERNEL_WIFI_AUTH_AUTO)
     {
         g_qwifi_connect_auth_type = g_qwifi_connect_auth_preference;
@@ -2335,30 +2627,40 @@ int pci_kernel_wifi_connect_ssid(const char *ssid)
         terminal_flush_log();
     }
 
-    g_qwifi_wmi_peer_created = 0u;
-    g_qwifi_wmi_peer_routing_set = 0u;
-    g_qwifi_wmi_peer_assoc_sent = 0u;
-    g_qwifi_wmi_peer_assoc_done = 0u;
-    g_qwifi_wmi_install_key_done = 0u;
-    g_qwifi_wmi_pairwise_key_sent = 0u;
-    g_qwifi_wmi_peer_authorized = 0u;
-    g_qwifi_wmi_vdev_up = 0u;
-    g_qwifi_wmi_vdev_up_aid = 0u;
-    g_qwifi_wmi_peer_create_conf_count = 0u;
-    g_qwifi_wmi_peer_create_last_status = 0xFFFFFFFFu;
-    g_qwifi_wmi_peer_create_sent = 0u;
-    g_qwifi_wmi_peer_reorder_setup_count = 0u;
-    g_qwifi_wmi_peer_reorder_last_status = 0xFFFFFFFFu;
-    g_qwifi_wmi_vdev_tx_encap_set = 0u;
-    g_qwifi_wmi_vdev_tx_encap_mode = QWIFI_HW_TXRX_UNKNOWN;
-    g_qwifi_wmi_vdev_txrx_mode_set = 0u;
-    g_qwifi_wmi_vdev_txrx_mode = QWIFI_HW_TXRX_UNKNOWN;
-    g_qwifi_wmi_vdev_start_max_tx_power = 0u;
-    g_qwifi_wmi_vdev_start_max_tx_power_valid = 0u;
-    g_qwifi_htt_peer_map_valid = 0u;
-    g_qwifi_htt_peer_map_peer_id = 0u;
-    g_qwifi_htt_peer_map_hw_peer_id = 0u;
-    g_qwifi_htt_peer_map_ast_hash = 0u;
+    if (!reuse_peer)
+    {
+        g_qwifi_wmi_peer_created = 0u;
+        g_qwifi_wmi_peer_routing_set = 0u;
+        g_qwifi_wmi_peer_assoc_sent = 0u;
+        g_qwifi_wmi_peer_assoc_done = 0u;
+        g_qwifi_wmi_install_key_done = 0u;
+        g_qwifi_wmi_pairwise_key_sent = 0u;
+        g_qwifi_wmi_peer_authorized = 0u;
+        g_qwifi_wmi_vdev_up = 0u;
+        g_qwifi_wmi_vdev_up_aid = 0u;
+        g_qwifi_wmi_peer_create_conf_count = 0u;
+        g_qwifi_wmi_peer_create_last_status = 0xFFFFFFFFu;
+        g_qwifi_wmi_peer_create_sent = 0u;
+        g_qwifi_wmi_peer_reorder_setup_count = 0u;
+        g_qwifi_wmi_peer_reorder_last_status = 0xFFFFFFFFu;
+        g_qwifi_wmi_vdev_tx_encap_set = 0u;
+        g_qwifi_wmi_vdev_tx_encap_mode = QWIFI_HW_TXRX_UNKNOWN;
+        g_qwifi_wmi_vdev_txrx_mode_set = 0u;
+        g_qwifi_wmi_vdev_txrx_mode = QWIFI_HW_TXRX_UNKNOWN;
+        g_qwifi_wmi_vdev_start_max_tx_power = 0u;
+        g_qwifi_wmi_vdev_start_max_tx_power_valid = 0u;
+        g_qwifi_htt_peer_map_valid = 0u;
+        g_qwifi_htt_peer_map_peer_id = 0u;
+        g_qwifi_htt_peer_map_hw_peer_id = 0u;
+        g_qwifi_htt_peer_map_ast_hash = 0u;
+    }
+#if QWIFI_WCN7850_DELAY_STA_START
+    if (reuse_peer && qwifi_air_assoc_done())
+    {
+        assoc_ready = 1u;
+        goto post_assoc_checks;
+    }
+#endif
     g_qwifi_assoc_resp_seen = 0u;
     g_qwifi_assoc_resp_status = 0u;
     g_qwifi_assoc_resp_aid = 0u;
@@ -2375,76 +2677,6 @@ int pci_kernel_wifi_connect_ssid(const char *ssid)
         goto connect_log;
     }
 
-#if QWIFI_WMI_PEER_CREATE_BEFORE_VDEV_START
-    terminal_print("[K:QWIFI] peer create before vdev start");
-    terminal_flush_log();
-    if (!qwifi_wmi_send_peer_create(g_qwifi_ipcr_bar0_base))
-    {
-        terminal_print("[K:QWIFI] connect waiting: AP peer create required before vdev start");
-        terminal_flush_log();
-        goto connect_log;
-    }
-    (void)pci_kernel_wifi_poll_events(64u);
-#if QWIFI_WMI_PEER_ROUTE_BEFORE_VDEV_START
-    if (g_qwifi_wmi_peer_created)
-    {
-        if (qwifi_wmi_send_peer_default_routing(g_qwifi_ipcr_bar0_base))
-        {
-            terminal_print("[K:QWIFI] peer routing before vdev start sent");
-            terminal_flush_log();
-            (void)pci_kernel_wifi_poll_events(32u);
-        }
-        else
-        {
-            terminal_print("[K:QWIFI] peer routing before vdev start skipped/failed");
-            terminal_flush_log();
-        }
-    }
-#endif
-#if QWIFI_WMI_PEER_NONQOS_REORDER_BEFORE_VDEV_START
-    if (g_qwifi_wmi_peer_created)
-    {
-        if (qwifi_wmi_send_peer_reorder_queue(g_qwifi_ipcr_bar0_base,
-                                              QWIFI_REO_NON_QOS_TID))
-        {
-            terminal_print("[K:QWIFI] peer non-QoS reorder before vdev start sent tid=");
-            terminal_print_inline_hex64(QWIFI_REO_NON_QOS_TID);
-            terminal_print(" preserving final credit for vdev start");
-            terminal_flush_log();
-        }
-        else
-        {
-            terminal_print("[K:QWIFI] peer non-QoS reorder before vdev start failed");
-            terminal_flush_log();
-        }
-    }
-#endif
-#if QWIFI_WMI_PEER_REORDER_BEFORE_VDEV_START
-    if (g_qwifi_wmi_peer_created)
-    {
-        if (qwifi_wmi_send_peer_reorder_queues(g_qwifi_ipcr_bar0_base))
-        {
-            terminal_print("[K:QWIFI] peer reorder before vdev start sent count=");
-            terminal_print_inline_hex64(g_qwifi_wmi_peer_reorder_setup_count);
-            terminal_print(" last_status=");
-            terminal_print_inline_hex64(g_qwifi_wmi_peer_reorder_last_status);
-            terminal_flush_log();
-        }
-        else
-        {
-            terminal_print("[K:QWIFI] peer reorder before vdev start failed count=");
-            terminal_print_inline_hex64(g_qwifi_wmi_peer_reorder_setup_count);
-            terminal_print(" last_status=");
-            terminal_print_inline_hex64(g_qwifi_wmi_peer_reorder_last_status);
-            terminal_print(" continuing for mgmt probe");
-            terminal_flush_log();
-        }
-    }
-#endif
-#else
-    terminal_print("[K:QWIFI] peer create deferred until vdev start confirmed");
-    terminal_flush_log();
-#endif
 
     if (!qwifi_wmi_send_vdev_start(g_qwifi_ipcr_bar0_base, ssid, target_mhz))
         return 0;
@@ -2506,8 +2738,7 @@ int pci_kernel_wifi_connect_ssid(const char *ssid)
         terminal_flush_log();
         if (g_qwifi_htc_wmi_control_tx_credits == 0u)
         {
-            g_qwifi_htc_wmi_control_tx_credits = 1u;
-            terminal_print("[K:QWIFI] connect pre-auth TX encap: restoring one WMI credit for peer/auth path");
+            terminal_print("[K:QWIFI] waiting for firmware credit report; no synthetic credit granted");
             terminal_flush_log();
         }
     }
@@ -2555,8 +2786,7 @@ int pci_kernel_wifi_connect_ssid(const char *ssid)
         terminal_flush_log();
         if (g_qwifi_htc_wmi_control_tx_credits == 0u)
         {
-            g_qwifi_htc_wmi_control_tx_credits = 1u;
-            terminal_print("[K:QWIFI] peer create before auth: restoring one WMI credit for auth TX");
+            terminal_print("[K:QWIFI] waiting for firmware credit report; no synthetic credit granted");
             terminal_flush_log();
         }
     }
@@ -2564,8 +2794,7 @@ int pci_kernel_wifi_connect_ssid(const char *ssid)
     {
         if (g_qwifi_htc_wmi_control_tx_credits == 0u)
         {
-            g_qwifi_htc_wmi_control_tx_credits = 1u;
-            terminal_print("[K:QWIFI] peer create before auth: restoring one WMI credit while waiting for confirm");
+            terminal_print("[K:QWIFI] waiting for firmware credit report; no synthetic credit granted");
             terminal_flush_log();
         }
         terminal_print("[K:QWIFI] connect waiting: peer create confirm/HTT peer map required before auth");
@@ -2588,31 +2817,6 @@ int pci_kernel_wifi_connect_ssid(const char *ssid)
         }
     }
 #endif
-#if QWIFI_WMI_PEER_REORDER_BEFORE_AUTH
-    if (g_qwifi_wmi_peer_created)
-    {
-        if (qwifi_wmi_send_peer_reorder_queues(g_qwifi_ipcr_bar0_base))
-        {
-            terminal_print("[K:QWIFI] peer reorder before auth sent count=");
-            terminal_print_inline_hex64(g_qwifi_wmi_peer_reorder_setup_count);
-            terminal_print(" last_status=");
-            terminal_print_inline_hex64(g_qwifi_wmi_peer_reorder_last_status);
-            terminal_flush_log();
-        }
-        else
-        {
-            terminal_print("[K:QWIFI] peer reorder before auth failed count=");
-            terminal_print_inline_hex64(g_qwifi_wmi_peer_reorder_setup_count);
-            terminal_print(" last_status=");
-            terminal_print_inline_hex64(g_qwifi_wmi_peer_reorder_last_status);
-            terminal_print(" continuing for mgmt probe");
-            terminal_flush_log();
-        }
-    }
-#endif
-#else
-    terminal_print("[K:QWIFI] peer create deferred until AP assoc response");
-    terminal_flush_log();
 #endif
 
 #if QWIFI_PREAUTH_VDEV_UP
@@ -2649,8 +2853,7 @@ int pci_kernel_wifi_connect_ssid(const char *ssid)
         terminal_flush_log();
         if (g_qwifi_htc_wmi_control_tx_credits == 0u)
         {
-            g_qwifi_htc_wmi_control_tx_credits = 1u;
-            terminal_print("[K:QWIFI] connect pre-auth vdev up: restoring one WMI credit for auth TX");
+            terminal_print("[K:QWIFI] waiting for firmware credit report; no synthetic credit granted");
             terminal_flush_log();
         }
     }
@@ -2683,12 +2886,13 @@ int pci_kernel_wifi_connect_ssid(const char *ssid)
     }
     else
     {
-        (void)pci_kernel_wifi_poll_events(QWIFI_WMI_AUTH_RESPONSE_WAIT_ROUNDS);
+        qwifi_wait_assoc_event(&g_qwifi_auth_resp_seen, QWIFI_WMI_AUTH_RESPONSE_WAIT_ROUNDS);
     }
     if (!g_qwifi_auth_resp_seen)
     {
-        terminal_print("[K:QWIFI] connect note: AP auth response not parsed yet; continuing with assoc");
+        terminal_print("[K:QWIFI] connect stopped: no AP auth response; association not sent");
         terminal_flush_log();
+        goto connect_log;
     }
     else if (g_qwifi_auth_resp_status != 0u)
     {
@@ -2705,10 +2909,10 @@ int pci_kernel_wifi_connect_ssid(const char *ssid)
     }
     else
     {
-        (void)pci_kernel_wifi_poll_events(QWIFI_WMI_ASSOC_RESPONSE_WAIT_ROUNDS);
+        qwifi_wait_assoc_event(&g_qwifi_assoc_resp_seen, QWIFI_WMI_ASSOC_RESPONSE_WAIT_ROUNDS);
     }
     assoc_ready = qwifi_air_assoc_done();
-#if !QWIFI_WMI_MLME_RETRY_AFTER_NO_RX
+#if !QWIFI_WMI_MLME_RETRY_AFTER_NO_RX || QWIFI_WCN7850_DELAY_STA_START
     if (!assoc_ready)
     {
         terminal_print("[K:QWIFI] connect note: AP assoc response missing after primary auth/assoc; retry fanout disabled");
@@ -2870,13 +3074,15 @@ post_assoc_checks:
         terminal_print("[K:QWIFI] connect warning: peer assoc not confirmed");
         terminal_flush_log();
     }
-    (void)pci_kernel_wifi_poll_events(128u);
+    qwifi_wait_assoc_event(&g_qwifi_wmi_peer_assoc_done, 128u);
+#if !QWIFI_WCN7850_DELAY_STA_START
     if (!g_qwifi_wmi_peer_assoc_done && g_qwifi_wmi_peer_assoc_sent && assoc_ready)
     {
         terminal_print("[K:QWIFI] connect note: peer assoc conf missing; applying soft-complete fallback");
         terminal_flush_log();
         g_qwifi_wmi_peer_assoc_done = 1u;
     }
+#endif
     if (!g_qwifi_wmi_peer_assoc_done)
     {
         terminal_print("[K:QWIFI] connect waiting: firmware peer assoc confirmation pending");
@@ -2889,6 +3095,10 @@ post_assoc_checks:
         terminal_flush_log();
         goto connect_log;
     }
+#if defined(__aarch64__)
+    if (g_qwifi_assoc_peer.qos && !qwifi_wmi_send_wmm_params(g_qwifi_ipcr_bar0_base))
+        terminal_print("[K:QWIFI] WMM transmit queue setup send failed");
+#endif
     if (!qwifi_wmi_send_vdev_txrx_mode(g_qwifi_ipcr_bar0_base, QWIFI_HW_TXRX_ETHERNET))
     {
         terminal_print("[K:QWIFI] connect note: vdev tx/rx mode deferred (credit/timing)");
@@ -2897,6 +3107,7 @@ post_assoc_checks:
     assoc_ready = qwifi_air_assoc_done();
 
 connect_log:
+    qwifi_log_elapsed("connect", connect_start);
     terminal_print("[K:QWIFI] connect attempt sent ssid=");
     terminal_print(ssid);
     terminal_print(" chan=");
@@ -2938,6 +3149,10 @@ static int qwifi_tx_l2_frame_with_mode(const uint8_t *frame,
     uint32_t ethertype = (frame && len >= 14u) ? (((uint32_t)frame[12] << 8) | (uint32_t)frame[13]) : 0u;
     uint32_t is_eapol = (ethertype == 0x888Eu) ? 1u : 0u;
 
+#if QWIFI_WCN7850_DELAY_STA_START
+    if (!qwifi_air_assoc_done() || !g_qwifi_wmi_peer_assoc_done || !g_qwifi_wmi_vdev_up)
+        return 0;
+#endif
     if (!g_qwifi_wmi_ready_seen || !g_qwifi_htc_wmi_control_connected || !g_qwifi_ipcr_bar0_base)
         return 0;
     if (!g_qwifi_wmi_vdev_created && !qwifi_wmi_send_vdev_create(g_qwifi_ipcr_bar0_base))
@@ -2959,6 +3174,14 @@ static int qwifi_tx_l2_frame_with_mode(const uint8_t *frame,
     if (!g_qwifi_wmi_vdev_txrx_mode_set)
         (void)qwifi_wmi_send_vdev_txrx_mode(g_qwifi_ipcr_bar0_base, QWIFI_HW_TXRX_ETHERNET);
 
+#if QWIFI_WCN7850_DELAY_STA_START
+    if (skip_dp || !qwifi_dp_tx_l2_ethernet(g_qwifi_ipcr_bar0_base, frame, len))
+        return 0;
+    /* TCL owns the buffer until WBM releases it. The normal auth service
+     * polls RX and completions; do not stall every EAP reply on 128 rounds. */
+    (void)qwifi_dp_tx_comp_poll(g_qwifi_ipcr_bar0_base, 0);
+    return 1;
+#else
     if (!skip_dp && qwifi_dp_tx_l2_ethernet(g_qwifi_ipcr_bar0_base, frame, len))
     {
         uint32_t dp_advanced;
@@ -3006,6 +3229,7 @@ static int qwifi_tx_l2_frame_with_mode(const uint8_t *frame,
 
     (void)pci_kernel_wifi_poll_events(64u);
     return 1;
+#endif
 }
 
 int pci_kernel_wifi_tx_l2_frame(const uint8_t *frame, uint32_t len)
@@ -3049,6 +3273,37 @@ int pci_kernel_wifi_get_bssid(uint8_t out[6])
     return 1;
 }
 
+#if QWIFI_WCN7850_DELAY_STA_START
+uint32_t pci_kernel_wifi_data_epoch(void)
+{
+    if (!qwifi_air_assoc_done() || !g_qwifi_wmi_peer_assoc_done || !g_qwifi_wmi_vdev_up ||
+        !g_qwifi_wmi_peer_authorized || !g_qwifi_wmi_vdev_txrx_mode_set ||
+        g_qwifi_wmi_vdev_txrx_mode != QWIFI_HW_TXRX_ETHERNET)
+        return 0u;
+    return g_qwifi_data_epoch;
+}
+
+void pci_kernel_wifi_retry_data_tx(uint32_t epoch)
+{
+    if (epoch && epoch == pci_kernel_wifi_data_epoch())
+        __atomic_store_n(&g_qwifi_data_retry_epoch, epoch, __ATOMIC_RELEASE);
+}
+
+int pci_kernel_wifi_data_send(const void *frame, uint32_t len)
+{
+    if (!pci_kernel_wifi_data_epoch()) return -1;
+    return qwifi_dp_tx_l2_ethernet(g_qwifi_ipcr_bar0_base, frame, len) ? 0 : -1;
+}
+
+void pci_kernel_wifi_data_poll(void)
+{
+    if (pci_kernel_wifi_data_epoch()) {
+        qwifi_dp_poll_rxdma_dst_ring();
+        (void)qwifi_dp_tx_comp_poll(g_qwifi_ipcr_bar0_base, 0);
+    }
+}
+#endif
+
 int pci_kernel_wifi_mgmt_tx_status(uint32_t *count, uint32_t *last_desc, uint32_t *last_status)
 {
     if (!count || !last_desc || !last_status)
@@ -3068,6 +3323,16 @@ uint32_t pci_kernel_wifi_peer_assoc_done(void)
 uint32_t pci_kernel_wifi_install_key_done(void)
 {
     return g_qwifi_wmi_install_key_done ? 1u : 0u;
+}
+
+int pci_kernel_wifi_key_result(void)
+{
+    return g_qwifi_wmi_key_result;
+}
+
+const uint8_t *pci_kernel_wifi_ap_rsn(void)
+{
+    return g_qwifi_associated_ap_rsn[0] == 48u ? g_qwifi_associated_ap_rsn : 0;
 }
 
 uint32_t pci_kernel_wifi_roam_reason(void)
@@ -3400,11 +3665,15 @@ static int qwifi_ath12k_bus_wake_for_access(uint64_t bar0_base, uint32_t offset)
         return 0;
 
     wake_rc = pci_probe_mmio_write32(bar0_base + ATH12K_PCIE_SOC_WAKE_PCIE_LOCAL_REG, 1u);
+    if (wake_rc != 0)
+        return wake_rc;
     (void)pci_probe_config_read32(bar0_base + ATH12K_PCIE_SOC_WAKE_PCIE_LOCAL_REG, &wake_readback);
 
     for (uint32_t poll = 0u; poll < 10000u; ++poll)
     {
-        (void)pci_probe_config_read32(bar0_base + ATH12K_MHISTATUS, &mhistatus);
+        if (pci_probe_config_read32(bar0_base + ATH12K_MHISTATUS, &mhistatus) != 0 ||
+            (mhistatus & ATH12K_MHISTATUS_SYSERR_MASK))
+            return -1;
         mhistate = (mhistatus & ATH12K_MHISTATUS_MHISTATE_MASK) >> 8;
         if (mhistate == QWIFI_MHI_STATE_M0)
             break;
@@ -3431,6 +3700,12 @@ static int qwifi_ath12k_bus_wake_for_access(uint64_t bar0_base, uint32_t offset)
         terminal_flush_log();
     }
 
+    if (mhistate != QWIFI_MHI_STATE_M0)
+    {
+        terminal_print("[K:QWIFI] MMIO blocked: device did not reach M0 after wake");
+        terminal_flush_log();
+        return -1;
+    }
     return wake_rc;
 }
 
@@ -3866,12 +4141,39 @@ static int qwifi_ath12k_write32_quiet(uint64_t bar0_base, uint32_t offset, uint3
 {
     uint64_t addr;
     int rc;
+    uint32_t trace_assoc_doorbell = g_qwifi_assoc_trace_active &&
+                                    offset == QWIFI_HAL_SHADOW_REG(g_qwifi_ce[3u].src_shadow_idx);
+
+    if (trace_assoc_doorbell)
+    {
+        terminal_print("[K:QWIFI] ASSOC TRACE 05a resolving shadow BAR address offset=");
+        terminal_print_inline_hex64(offset);
+        terminal_flush_log();
+    }
 
     rc = qwifi_ath12k_window_addr(bar0_base, offset, &addr);
     if (rc != 0)
         return rc;
 
-    return pci_probe_mmio_write32(addr, value);
+    if (trace_assoc_doorbell)
+    {
+        terminal_print("[K:QWIFI] ASSOC TRACE 05b resolved shadow BAR address=");
+        terminal_print_inline_hex64(addr);
+        terminal_print(" value=");
+        terminal_print_inline_hex64(value);
+        terminal_flush_log();
+        terminal_print("[K:QWIFI] ASSOC TRACE 05c entering raw MMIO write");
+        terminal_flush_log();
+    }
+
+    rc = pci_probe_mmio_write32(addr, value);
+    if (trace_assoc_doorbell)
+    {
+        terminal_print("[K:QWIFI] ASSOC TRACE 05d raw MMIO write returned rc=");
+        terminal_print_inline_hex64((uint64_t)(int64_t)rc);
+        terminal_flush_log();
+    }
+    return rc;
 }
 
 static uint32_t qwifi_ce_shadow_src_idx(uint32_t ce)
@@ -6721,15 +7023,32 @@ static const char *qwifi_htc_service_name(uint32_t service_id)
     }
 }
 
-static int qwifi_wmi_ssid_is_printable_ascii(const uint8_t *ssid, uint32_t len)
+static int qwifi_wmi_ssid_is_text(const uint8_t *ssid, uint32_t len)
 {
     if (!ssid || !len || len > QWIFI_WIFI_SSID_MAX)
         return 0;
 
     for (uint32_t i = 0; i < len; ++i)
     {
-        if (ssid[i] < 0x20u || ssid[i] > 0x7Eu)
+        uint8_t first = ssid[i];
+        if (first < 0x20u || first == 0x7fu)
             return 0;
+        if (first < 0x80u)
+            continue;
+        if (first < 0xc2u || first > 0xf4u)
+            return 0;
+        uint32_t extra = first < 0xe0u ? 1u : first < 0xf0u ? 2u : 3u;
+        if (extra >= len - i)
+            return 0;
+        uint8_t second = ssid[i + 1u];
+        /* Exclude C1 controls, overlong encodings, surrogates and non-scalars. */
+        if ((first == 0xc2u && second < 0xa0u) || (first == 0xe0u && second < 0xa0u) ||
+            (first == 0xedu && second >= 0xa0u) || (first == 0xf0u && second < 0x90u) ||
+            (first == 0xf4u && second >= 0x90u))
+            return 0;
+        while (extra--)
+            if ((ssid[++i] & 0xc0u) != 0x80u)
+                return 0;
     }
 
     return 1;
@@ -6814,6 +7133,61 @@ static uint32_t qwifi_80211_find_primary_channel(const uint8_t *frame, uint32_t 
     return ds_chan;
 }
 
+#if defined(__aarch64__)
+static int qwifi_parse_legacy_peer(const uint8_t *ies, uint32_t len,
+                                   uint32_t mhz, uint16_t capability, qwifi_legacy_peer *peer)
+{
+    uint32_t mask = 0u;
+    uint32_t first = mhz < 3000u ? 0u : 4u;
+    uint32_t off = 0u;
+    qwifi_legacy_peer negotiated = {0};
+
+    while (off < len)
+    {
+        if (len - off < 2u || ies[off + 1u] > len - off - 2u)
+            return 0;
+        uint8_t id = ies[off];
+        uint8_t size = ies[off + 1u];
+        const uint8_t *data = ies + off + 2u;
+        if (id == 1u || id == 50u)
+        {
+            for (uint32_t i = 0; i < size; ++i)
+                for (uint32_t j = first; j < sizeof(qwifi_assoc_rates_2g); ++j)
+                    if ((data[i] & 0x7fu) == (qwifi_assoc_rates_2g[j] & 0x7fu))
+                        mask |= 1u << j;
+        }
+        /* A WMM AP returns the parameter element (OUI, type, subtype, version). */
+        if (id == 221u && size == 24u && data[0] == 0u && data[1] == 0x50u &&
+            data[2] == 0xf2u && data[3] == 2u && data[4] == 1u && data[5] == 1u)
+        {
+            uint32_t seen = 0u;
+            for (unsigned i = 0; i < 4; ++i) {
+                const uint8_t *record = data + 8u + i * 4u;
+                unsigned ac = (record[0] >> 5) & 3u;
+                if (!(record[0] & 15u) || (record[1] & 15u) > (record[1] >> 4))
+                    break;
+                qwifi_copy_to_buf(negotiated.wmm_ac[ac], record, 4u);
+                seen |= 1u << ac;
+            }
+            negotiated.qos = seen == 15u;
+        }
+        off += 2u + size;
+    }
+    if (!mask)
+        return 0;
+    for (uint32_t j = first; j < sizeof(qwifi_assoc_rates_2g); ++j)
+        if (mask & (1u << j))
+            /* WMI bit 7 marks CCK modulation, independent of basic-rate membership. */
+            negotiated.rates[negotiated.num_rates++] =
+                (qwifi_assoc_rates_2g[j] & 0x7fu) | (j < 4u ? 0x80u : 0u);
+    negotiated.capability = capability;
+    /* WMI MODE_11A=0, MODE_11G=1, MODE_11B=2. */
+    negotiated.phymode = first ? 0u : ((mask & ~0xfu) ? 1u : 2u);
+    *peer = negotiated;
+    return 1;
+}
+#endif
+
 static int qwifi_wmi_try_parse_assoc_resp(const uint8_t *frame, uint32_t len)
 {
     uint16_t fc;
@@ -6841,6 +7215,14 @@ static int qwifi_wmi_try_parse_assoc_resp(const uint8_t *frame, uint32_t len)
     status_code = qwifi_read_le16(frame + 26u);
     aid_field = qwifi_read_le16(frame + 28u);
     aid = (uint16_t)(aid_field & 0x3FFFu);
+
+#if defined(__aarch64__)
+    if (status_code == 0u && g_qwifi_connect_chan_mhz >= 2400u && g_qwifi_connect_chan_mhz < 5925u &&
+        (!g_qwifi_connect_bssid_valid || aid == 0u || aid > 2007u ||
+         !qwifi_parse_legacy_peer(frame + 30u, len - 30u, g_qwifi_connect_chan_mhz,
+                                  qwifi_read_le16(frame + 24u), &g_qwifi_assoc_peer)))
+        return 0;
+#endif
 
     g_qwifi_assoc_resp_seen = 1u;
     g_qwifi_assoc_resp_status = status_code;
@@ -7079,7 +7461,8 @@ static int qwifi_wmi_store_network(const uint8_t *ssid,
                                    uint32_t akm_psk,
                                    uint32_t akm_sae,
                                    uint32_t pmf_capable,
-                                   uint32_t pmf_required)
+                                   uint32_t pmf_required,
+                                   const uint8_t *ap_rsn)
 {
     qwifi_wifi_network *net;
     uint32_t auth_type = qwifi_wifi_auth_type_from_security(privacy,
@@ -7098,7 +7481,7 @@ static int qwifi_wmi_store_network(const uint8_t *ssid,
     }
     else
     {
-        if (!qwifi_wmi_ssid_is_printable_ascii(ssid, len))
+        if (!qwifi_wmi_ssid_is_text(ssid, len))
             return 0;
 
         for (uint32_t i = 0; i < g_qwifi_wifi_network_count; ++i)
@@ -7155,6 +7538,8 @@ static int qwifi_wmi_store_network(const uint8_t *ssid,
                                        existing->akm_8021x != (uint8_t)(akm_8021x ? 1u : 0u);
                     existing->privacy = privacy ? 1u : 0u;
                     existing->rsn_seen = rsn_seen ? 1u : 0u;
+                    if (ap_rsn)
+                        qwifi_copy_to_buf(existing->ap_rsn, ap_rsn, 2u + ap_rsn[1]);
                     existing->akm_8021x = akm_8021x ? 1u : 0u;
                     existing->akm_psk = akm_psk ? 1u : 0u;
                     existing->akm_sae = akm_sae ? 1u : 0u;
@@ -7225,6 +7610,8 @@ static int qwifi_wmi_store_network(const uint8_t *ssid,
     }
     net->mhz = mhz;
     net->privacy = privacy ? 1u : 0u;
+    if (ap_rsn)
+        qwifi_copy_to_buf(net->ap_rsn, ap_rsn, 2u + ap_rsn[1]);
     net->rsn_seen = rsn_seen ? 1u : 0u;
     net->akm_8021x = akm_8021x ? 1u : 0u;
     net->akm_psk = akm_psk ? 1u : 0u;
@@ -7338,6 +7725,8 @@ static void qwifi_htc_wmi_credit_tx_done(uint32_t *tx_credits,
             *tx_credits = 0u;
     }
 
+    if (!label)
+        return;
     terminal_print("[K:QWIFI] HTC WMI tx credit consume ");
     terminal_print(label ? label : "?");
     terminal_print(" eid=");
@@ -7405,6 +7794,7 @@ static int qwifi_wmi_try_store_80211_ssid_policy(const uint8_t *frame,
     uint32_t mhz;
     uint32_t mhz_reliable = 0u;
     const uint8_t *ssid = 0;
+    const uint8_t *ap_rsn = 0;
     uint32_t ssid_len = 0u;
     uint32_t privacy;
     uint32_t rsn_seen = 0u;
@@ -7460,6 +7850,7 @@ static int qwifi_wmi_try_store_80211_ssid_policy(const uint8_t *frame,
         }
         else if (elem_id == 48u)
         {
+            ap_rsn = elem - 2u;
             qwifi_wmi_parse_rsn_ie(elem,
                                    elem_len,
                                    &rsn_seen,
@@ -7488,7 +7879,8 @@ static int qwifi_wmi_try_store_80211_ssid_policy(const uint8_t *frame,
                                        akm_psk,
                                        akm_sae,
                                        pmf_capable,
-                                       pmf_required);
+                                       pmf_required,
+                                       ap_rsn);
     }
 
     return 0;
@@ -7503,6 +7895,28 @@ static int qwifi_wmi_try_store_80211_ssid(const uint8_t *frame,
     return qwifi_wmi_try_store_80211_ssid_policy(frame, len, 1u, mhz_hint, rssi_dbm, rssi_valid);
 }
 
+#if QWIFI_WCN7850_DELAY_STA_START
+static int qwifi_observe_link_mgmt(const uint8_t *frame, uint32_t len, uint32_t status, uint32_t mhz)
+{
+    if (status || len < 26u || !g_qwifi_wmi_vdev_up || !g_qwifi_connect_bssid_valid ||
+        !qwifi_air_assoc_done() || (mhz && mhz != g_qwifi_connect_chan_mhz) ||
+        !qwifi_mac_eq6(frame+10,g_qwifi_connect_bssid) || !qwifi_mac_eq6(frame+16,g_qwifi_connect_bssid))
+        return 0;
+    uint16_t fc = qwifi_read_le16(frame);
+    if ((fc & 0x070fu) || (frame[22] & 15u)) return 0;
+    uint32_t subtype = (fc >> 4) & 15u;
+    if (subtype == 8u && len >= 36u) g_qwifi_beacon_loss_deadline_us = 0u;
+    if ((subtype != 10u && subtype != 12u) || !qwifi_mac_eq6(frame+4,g_qwifi_vdev_mac)) return 0;
+    if (!(fc & 0x4000u)) {
+        terminal_print_inline("[K:QWIFI] AP disconnect reason=");
+        terminal_print_inline_hex64(qwifi_read_le16(frame + 24u));
+        terminal_print_inline("\n");
+    }
+    qwifi_mark_assoc_lost(subtype == 12u ? "deauthenticated by AP" : "disassociated by AP");
+    return 1;
+}
+#endif
+
 static void qwifi_wmi_try_mgmt_rx_ssids(const uint8_t *payload, uint32_t len)
 {
     const uint8_t *frame = 0;
@@ -7511,6 +7925,9 @@ static void qwifi_wmi_try_mgmt_rx_ssids(const uint8_t *payload, uint32_t len)
     uint32_t frame_mhz = 0u;
     int32_t frame_rssi_dbm = 0;
     uint32_t frame_rssi_valid = 0u;
+#if QWIFI_WCN7850_DELAY_STA_START
+    uint32_t frame_status = 0xffffffffu;
+#endif
     uint32_t off = 0u;
     uint32_t auth_seen_before = g_qwifi_auth_resp_seen;
     uint32_t assoc_seen_before = g_qwifi_assoc_resp_seen;
@@ -7536,6 +7953,10 @@ static void qwifi_wmi_try_mgmt_rx_ssids(const uint8_t *payload, uint32_t len)
             uint32_t chan_freq = 0u;
 
             frame_len = qwifi_read_le32(payload + data_off + QWIFI_WMI_MGMT_RX_BUF_LEN_OFF);
+#if QWIFI_WCN7850_DELAY_STA_START
+            if (tlv_len >= QWIFI_WMI_MGMT_RX_STATUS_OFF + 4u)
+                frame_status = qwifi_read_le32(payload + data_off + QWIFI_WMI_MGMT_RX_STATUS_OFF);
+#endif
             if (tlv_len >= QWIFI_WMI_MGMT_RX_CHAN_FREQ_OFF + 4u)
                 chan_freq = qwifi_read_le32(payload + data_off + QWIFI_WMI_MGMT_RX_CHAN_FREQ_OFF);
             if (tlv_len >= QWIFI_WMI_MGMT_RX_CHANNEL_OFF + 4u)
@@ -7565,6 +7986,10 @@ static void qwifi_wmi_try_mgmt_rx_ssids(const uint8_t *payload, uint32_t len)
 
     if (!frame || frame_len == 0u)
         return;
+#if QWIFI_WCN7850_DELAY_STA_START
+    if (frame_len <= frame_tlv_len && qwifi_observe_link_mgmt(frame,frame_len,frame_status,frame_mhz))
+        return;
+#endif
     if (frame_len > frame_tlv_len)
         frame_len = frame_tlv_len;
 
@@ -7582,50 +8007,73 @@ static void qwifi_wmi_try_mgmt_rx_ssids(const uint8_t *payload, uint32_t len)
 
         if (log_rx)
         {
-            terminal_print("[K:QWIFI] WMI mgmt rx frame len=");
+            terminal_print_inline("[K:QWIFI] RX decoded kind=");
+            terminal_print_inline(type != 0u ? "non-management" :
+                                  subtype == 8u ? "beacon" :
+                                  subtype == 5u ? "probe-response" :
+                                  subtype == 11u ? "authentication" :
+                                  subtype == 1u ? "association-response" :
+                                  subtype == 3u ? "reassociation-response" :
+                                  subtype == 12u ? "deauthentication" :
+                                  subtype == 10u ? "disassociation" : "other");
+            if (frame_len >= 24u)
+            {
+                terminal_print_inline(" target_bssid=");
+                terminal_print_inline_hex64(g_qwifi_connect_bssid_valid &&
+                                           qwifi_mac_eq6(frame + 16u, g_qwifi_connect_bssid));
+            }
+            if (type == 0u && frame_len >= 30u &&
+                (subtype == 11u || subtype == 1u || subtype == 3u))
+            {
+                terminal_print_inline(" status=");
+                terminal_print_inline_hex64(qwifi_read_le16(frame + (subtype == 11u ? 28u : 26u)));
+            }
+            terminal_print_inline("\n");
+            terminal_print_inline("[K:QWIFI] WMI mgmt rx frame len=");
             terminal_print_inline_hex64(frame_len);
-            terminal_print(" tlv_len=");
+            terminal_print_inline(" tlv_len=");
             terminal_print_inline_hex64(frame_tlv_len);
-            terminal_print(" mhz=");
+            terminal_print_inline(" mhz=");
             terminal_print_inline_hex64(frame_mhz);
-            terminal_print(" rssi=");
+            terminal_print_inline(" rssi=");
             terminal_print_inline_hex64(frame_rssi_valid ? (uint32_t)frame_rssi_dbm : 0xFFFFFFFFu);
-            terminal_print(" fc=");
+            terminal_print_inline(" fc=");
             terminal_print_inline_hex64(fc);
-            terminal_print(" type=");
+            terminal_print_inline(" type=");
             terminal_print_inline_hex64(type);
-            terminal_print(" subtype=");
+            terminal_print_inline(" subtype=");
             terminal_print_inline_hex64(subtype);
             if (force_print)
             {
-                terminal_print(" forced=");
+                terminal_print_inline(" forced=");
                 terminal_print_inline_hex64(g_qwifi_wmi_mgmt_rx_force_print);
                 g_qwifi_wmi_mgmt_rx_force_print--;
             }
             if (frame_len >= 24u)
             {
-                terminal_print(" a1=");
+                terminal_print_inline(" a1=");
                 for (uint32_t i = 0u; i < 6u; ++i)
                 {
                     terminal_print_inline_hex8(frame[4u + i]);
                     if (i != 5u)
-                        terminal_print(":");
+                        terminal_print_inline(":");
                 }
-                terminal_print(" a2=");
+                terminal_print_inline(" a2=");
                 for (uint32_t i = 0u; i < 6u; ++i)
                 {
                     terminal_print_inline_hex8(frame[10u + i]);
                     if (i != 5u)
-                        terminal_print(":");
+                        terminal_print_inline(":");
                 }
-                terminal_print(" a3=");
+                terminal_print_inline(" a3=");
                 for (uint32_t i = 0u; i < 6u; ++i)
                 {
                     terminal_print_inline_hex8(frame[16u + i]);
                     if (i != 5u)
-                        terminal_print(":");
+                        terminal_print_inline(":");
                 }
             }
+            terminal_print_inline("\n");
             terminal_flush_log();
         }
     }
@@ -7697,12 +8145,16 @@ static void qwifi_wmi_write_wcn7850_resource_config(uint8_t *dst)
 {
     uint32_t cfg[QWIFI_WMI_RESOURCE_CONFIG_U32S];
     uint32_t chain_mask = 3u;
+    uint32_t num_msdu_desc = QWIFI_WMI_WCN7850_NUM_MSDU_DESC;
 
     if (!dst)
         return;
 
     if (g_qwifi_wmi_num_rf_chains > 0u && g_qwifi_wmi_num_rf_chains < 32u)
         chain_mask = (1u << g_qwifi_wmi_num_rf_chains) - 1u;
+    if (g_qwifi_wmi_target_num_msdu_desc &&
+        g_qwifi_wmi_target_num_msdu_desc < num_msdu_desc)
+        num_msdu_desc = g_qwifi_wmi_target_num_msdu_desc;
 
     qwifi_zero(cfg, sizeof(cfg));
     cfg[0] = qwifi_wmi_tlv_cmd_hdr(QWIFI_WMI_TAG_RESOURCE_CONFIG, QWIFI_WMI_RESOURCE_CONFIG_BYTES);
@@ -7726,7 +8178,7 @@ static void qwifi_wmi_write_wcn7850_resource_config(uint8_t *dst)
     cfg[18] = 8u;       /* roam_offload_max_ap_profiles */
     cfg[22] = 1024u;    /* tx_dbg_log_size */
     cfg[28] = 2u;       /* gtk_offload_max_vdev */
-    cfg[29] = QWIFI_WMI_WCN7850_NUM_MSDU_DESC;
+    cfg[29] = num_msdu_desc;
     cfg[30] = 0xAu;     /* max_frag_entries */
     cfg[31] = 1u;       /* num_tdls_vdevs */
     cfg[32] = 8u;       /* num_tdls_conn_table_entries */
@@ -7753,7 +8205,9 @@ static int qwifi_wmi_cmd_uses_scan_endpoint(uint32_t cmd_id)
            cmd_id == QWIFI_WMI_VDEV_CREATE_CMDID ||
            cmd_id == QWIFI_WMI_VDEV_START_REQUEST_CMDID ||
            cmd_id == QWIFI_WMI_VDEV_UP_CMDID ||
+           cmd_id == QWIFI_WMI_VDEV_DOWN_CMDID ||
            cmd_id == QWIFI_WMI_VDEV_SET_PARAM_CMDID ||
+           cmd_id == QWIFI_WMI_VDEV_SET_WMM_PARAMS_CMDID ||
            cmd_id == QWIFI_WMI_VDEV_SET_TPC_POWER_CMDID ||
            cmd_id == QWIFI_WMI_PEER_CREATE_CMDID ||
            cmd_id == QWIFI_WMI_PEER_SET_PARAM_CMDID ||
@@ -7836,6 +8290,11 @@ static int qwifi_wmi_send_cmd(uint64_t bar0_base,
     terminal_flush_log();
 
     credit_cost = qwifi_htc_wmi_credit_cost(payload_len);
+    if (g_qwifi_assoc_trace_active)
+    {
+        terminal_print("[K:QWIFI] ASSOC TRACE 02 waiting for WMI credit");
+        terminal_flush_log();
+    }
     credit_wait_ok = qwifi_htc_wmi_wait_for_tx_credit(bar0_base,
                                                       tx_credits,
                                                       credit_cost,
@@ -7849,6 +8308,12 @@ static int qwifi_wmi_send_cmd(uint64_t bar0_base,
         return 0;
     }
 
+    if (g_qwifi_assoc_trace_active)
+    {
+        terminal_print("[K:QWIFI] ASSOC TRACE 03 credit available; submitting CE frame");
+        terminal_flush_log();
+    }
+
     sent = qwifi_ce_send_frame(bar0_base,
                                QWIFI_CE_WMI_CONTROL_TX,
                                endpoint_eid,
@@ -7856,6 +8321,12 @@ static int qwifi_wmi_send_cmd(uint64_t bar0_base,
                                payload_len,
                                1,
                                label ? label : "WMI_CMD");
+    if (g_qwifi_assoc_trace_active)
+    {
+        terminal_print("[K:QWIFI] ASSOC TRACE 08 CE frame call returned sent=");
+        terminal_print_inline_hex64(sent ? 1u : 0u);
+        terminal_flush_log();
+    }
     if (sent)
         qwifi_htc_wmi_credit_tx_done(tx_credits, endpoint_eid, payload_len, label);
 
@@ -7939,6 +8410,17 @@ static uint32_t qwifi_hal_srng_ring_id_word(uint32_t ring_id, uint32_t entry_dwo
     return ((ring_id & 0xFFu) << 8) | (entry_dwords & 0xFFu);
 }
 
+static uint32_t qwifi_dp_source_ring_id_word(const qwifi_dp_srng *ring)
+{
+#if QWIFI_WCN7850_DELAY_STA_START
+    /* WCN7850 source RING_ID registers take the stride in dwords. Only
+     * destination rings are programmed with a ring ID in bits 15:8. */
+    return ring->entry_dwords;
+#else
+    return qwifi_hal_srng_ring_id_word(ring->ring_id, ring->entry_dwords);
+#endif
+}
+
 static uint32_t qwifi_dp_hal_pmac_ring_id(uint32_t start_ring_id, uint32_t ring_num, uint32_t mac_id)
 {
     return start_ring_id + ring_num + mac_id * QWIFI_HAL_SRNG_RINGS_PER_PMAC;
@@ -7947,6 +8429,11 @@ static uint32_t qwifi_dp_hal_pmac_ring_id(uint32_t start_ring_id, uint32_t ring_
 static int qwifi_dp_alloc_ptr_tables(void)
 {
     uint32_t bytes = QWIFI_DP_PTR_DWORDS * 4u;
+#if defined(__aarch64__) || defined(__arm64__) || defined(_M_ARM64)
+    /* Once published, device head/tail writebacks own the RDP table. */
+    if (g_qwifi_dp_rdp_phys && g_qwifi_dp_wrp_phys)
+        return 1;
+#endif
 
     if (!g_qwifi_dp_rdp)
         g_qwifi_dp_rdp = (uint32_t *)qwifi_alloc_zero_lowdma(bytes);
@@ -7978,6 +8465,11 @@ static int qwifi_dp_setup_srng(qwifi_dp_srng *srng,
     idx = qwifi_dp_ring_idx(ring_id);
     if (idx >= QWIFI_DP_PTR_DWORDS || ring_id >= QWIFI_DP_PTR_DWORDS)
         return 0;
+#if QWIFI_WCN7850_DELAY_STA_START
+    if (srng->ring)
+        return srng->entries == entries && srng->entry_dwords == entry_dwords &&
+               srng->ring_id == ring_id && srng->mac_id == mac_id && srng->hal_ring_type == hal_ring_type;
+#endif
 
     ring_bytes = (uint64_t)entries * (uint64_t)entry_dwords * 4ull;
     if (!srng->ring)
@@ -7995,9 +8487,11 @@ static int qwifi_dp_setup_srng(qwifi_dp_srng *srng,
     srng->hal_ring_type = hal_ring_type;
     srng->hp_dwords = 0u;
 
+#if !QWIFI_WCN7850_DELAY_STA_START
     g_qwifi_dp_rdp[ring_id] = 0u;
-    g_qwifi_dp_wrp[idx] = 0u;
     asm_dma_clean_range(&g_qwifi_dp_rdp[ring_id], sizeof(g_qwifi_dp_rdp[ring_id]));
+#endif
+    g_qwifi_dp_wrp[idx] = 0u;
     asm_dma_clean_range(&g_qwifi_dp_wrp[idx], sizeof(g_qwifi_dp_wrp[idx]));
     return 1;
 }
@@ -8072,6 +8566,9 @@ static int qwifi_dp_post_buffers(qwifi_dp_srng *srng,
             return 0;
 
         phys = pmem_virt_to_phys(buf);
+#if defined(__aarch64__) || defined(__arm64__) || defined(_M_ARM64)
+        asm_dma_clean_range(buf, buf_bytes);
+#endif
         g_qwifi_dp_rx_bufs[buf_id] = buf;
         g_qwifi_dp_rx_buf_phys[buf_id] = phys;
         g_qwifi_dp_rx_buf_count++;
@@ -8082,8 +8579,10 @@ static int qwifi_dp_post_buffers(qwifi_dp_srng *srng,
     }
 
     srng->hp_dwords = post_entries * srng->entry_dwords;
+#if !QWIFI_WCN7850_DELAY_STA_START
     g_qwifi_dp_wrp[qwifi_dp_ring_idx(srng->ring_id)] = srng->hp_dwords;
     asm_dma_clean_range(&g_qwifi_dp_wrp[qwifi_dp_ring_idx(srng->ring_id)], sizeof(uint32_t));
+#endif
 
     terminal_print("[K:QWIFI] DP post rx buffers ");
     terminal_print(label ? label : "?");
@@ -8098,6 +8597,42 @@ static int qwifi_dp_post_buffers(qwifi_dp_srng *srng,
     terminal_flush_log();
     return 1;
 }
+
+#if QWIFI_WCN7850_DELAY_STA_START
+static int qwifi_dp_prepare_rx_buffers(void)
+{
+    if (g_qwifi_dp_rx_buf_count == QWIFI_DP_RX_BUF_MAX)
+        return 1;
+    /* No producer pointer is published until all three pools are ready.
+     * The first entries in the ownership table always belong to data RX. */
+    qwifi_dp_srng *rings[] = { &g_qwifi_dp_rx_refill_ring, &g_qwifi_dp_rx_mon_status_ring[0],
+                               &g_qwifi_dp_rx_mon_status_ring[1] };
+    for (unsigned i = 0; i < sizeof(rings) / sizeof(rings[0]); ++i) {
+        if (!qwifi_dp_post_buffers(rings[i], i ? QWIFI_DP_RX_MON_STATUS_BUF_BYTES : QWIFI_DP_RX_BUF_BYTES,
+                                   rings[i]->mac_id, i ? "mon_status" : "rx_refill")) {
+            while (g_qwifi_dp_rx_buf_count) {
+                uint32_t id = --g_qwifi_dp_rx_buf_count;
+                uint32_t bytes = id < QWIFI_DP_RX_REFILL_ENTRIES - 1u ?
+                                 QWIFI_DP_RX_BUF_BYTES : QWIFI_DP_RX_MON_STATUS_BUF_BYTES;
+                pmem_free_pages(g_qwifi_dp_rx_bufs[id], qwifi_pages_for(bytes));
+                g_qwifi_dp_rx_bufs[id] = 0;
+                g_qwifi_dp_rx_buf_phys[id] = 0;
+            }
+            for (unsigned j = 0; j <= i; ++j) {
+                rings[j]->hp_dwords = 0;
+                qwifi_zero(rings[j]->ring, rings[j]->entries * rings[j]->entry_dwords * sizeof(uint32_t));
+            }
+            return 0;
+        }
+    }
+    for (unsigned i = 0; i < sizeof(rings) / sizeof(rings[0]); ++i) {
+        uint32_t *head = &g_qwifi_dp_wrp[qwifi_dp_ring_idx(rings[i]->ring_id)];
+        *head = rings[i]->hp_dwords;
+        asm_dma_clean_range(head, sizeof(*head));
+    }
+    return 1;
+}
+#endif
 
 static int qwifi_dp_htt_ring_id_type(const qwifi_dp_srng *srng,
                                      uint32_t *htt_ring_id,
@@ -8150,7 +8685,133 @@ static int qwifi_htt_send_payload(uint64_t bar0_base,
                                label ? label : "HTT_CMD");
 }
 
-static int qwifi_dp_send_srng_setup(uint64_t bar0_base, const qwifi_dp_srng *srng, const char *label)
+#if QWIFI_WCN7850_DELAY_STA_START
+static void qwifi_enable_peer_stats(uint64_t bar)
+{
+    uint8_t body[16];
+    if (!g_qwifi_peer_stats_supported || g_qwifi_peer_stats_enabled)
+        return;
+    qwifi_write_le32(body, qwifi_wmi_tlv_cmd_hdr(QWIFI_WMI_TAG_PDEV_SET_PARAM_CMD, sizeof(body)));
+    qwifi_write_le32(body + 4u, QWIFI_WMI_SCAN_PDEV_ID);
+    qwifi_write_le32(body + 8u, QWIFI_WMI_PDEV_PARAM_PEER_STATS_INFO_ENABLE);
+    qwifi_write_le32(body + 12u, 1u);
+    g_qwifi_peer_stats_enabled = qwifi_wmi_send_cmd(bar, QWIFI_WMI_PDEV_SET_PARAM_CMDID,
+                                                    body, sizeof(body), "enable peer stats");
+}
+
+/* Consume one bounded, word-aligned WMI TLV. Firmware may append fields
+ * to the fixed parameter and per-peer record. */
+static const uint8_t *qwifi_peer_stats_tlv(const uint8_t **cursor, uint32_t *left,
+                                           uint32_t tag, uint32_t minimum, uint32_t *size)
+{
+    if (*left < 4u)
+        return 0;
+    uint32_t header = qwifi_read_le32(*cursor);
+    uint32_t bytes = header & 0xffffu;
+    if ((header >> 16) != tag || bytes < minimum || (bytes & 3u) || bytes > *left - 4u)
+        return 0;
+    const uint8_t *value = *cursor + 4u;
+    *cursor += 4u + bytes;
+    *left -= 4u + bytes;
+    if (size)
+        *size = bytes;
+    return value;
+}
+
+static void qwifi_read_peer_stats(const uint8_t *payload, uint32_t bytes)
+{
+    if (!g_qwifi_peer_stats_pending_epoch || g_qwifi_peer_stats_pending_epoch != g_qwifi_data_epoch ||
+        !g_qwifi_wmi_peer_authorized || !g_qwifi_connect_bssid_valid)
+        return;
+    const uint8_t *fixed = qwifi_peer_stats_tlv(&payload, &bytes, QWIFI_WMI_TAG_PEER_STATS_INFO_EVENT, 12u, 0);
+    if (!fixed || qwifi_read_le32(fixed) != 0u || qwifi_read_le32(fixed + 4u) != 1u)
+        return;
+    uint32_t array_bytes;
+    const uint8_t *array = qwifi_peer_stats_tlv(&payload, &bytes, QWIFI_WMI_TAG_ARRAY_STRUCT, 4u, &array_bytes);
+    if (!array)
+        return;
+    const uint8_t *peer = qwifi_peer_stats_tlv(&array, &array_bytes, QWIFI_WMI_TAG_PEER_STATS_INFO, 48u, 0);
+    if (!peer || array_bytes || !qwifi_mac_eq6(peer, g_qwifi_connect_bssid))
+        return;
+    g_qwifi_peer_stats_pending_epoch = 0u;
+    terminal_print_inline("[K:QWIFI] firmware AP TX/RX MSDUs, MPDU retries/no-ACK failures=");
+    terminal_print_inline_hex64(qwifi_read_le64(peer + 16u));
+    terminal_print_inline("/"); terminal_print_inline_hex64(qwifi_read_le64(peer + 32u));
+    terminal_print_inline("/"); terminal_print_inline_hex64(qwifi_read_le32(peer + 40u));
+    terminal_print_inline("/"); terminal_print_inline_hex64(qwifi_read_le32(peer + 44u));
+    terminal_print_inline("\n");
+}
+
+static void qwifi_request_peer_stats(uint64_t bar)
+{
+    uint8_t body[24] = {0};
+    if (!bar || !g_qwifi_wmi_peer_authorized || !g_qwifi_connect_bssid_valid || !qwifi_air_assoc_done())
+        return;
+    if (!g_qwifi_peer_stats_enabled) {
+        terminal_print(g_qwifi_peer_stats_supported ? "[K:QWIFI] firmware AP stats enable was not sent" :
+                                                     "[K:QWIFI] firmware AP stats service unavailable");
+        return;
+    }
+    qwifi_write_le32(body, qwifi_wmi_tlv_cmd_hdr(QWIFI_WMI_TAG_REQUEST_PEER_STATS_INFO_CMD, sizeof(body)));
+    qwifi_write_le32(body + 4u, 1u); /* request one peer; vdev 0, preserve counters */
+    qwifi_copy_to_buf(body + 12u, g_qwifi_connect_bssid, 6u);
+    g_qwifi_peer_stats_pending_epoch = g_qwifi_data_epoch;
+    if (qwifi_wmi_send_cmd(bar, QWIFI_WMI_REQUEST_PEER_STATS_INFO_CMDID, body, sizeof(body), "request AP stats")) {
+        uint64_t start = qwifi_time_us();
+        for (uint32_t i = 0; i < 4096u && g_qwifi_peer_stats_pending_epoch; ++i) {
+            qwifi_ce_poll_rx_pipe(bar, QWIFI_CE_WMI_CONTROL_RX);
+            if (start && qwifi_time_us() - start >= 100000u)
+                break;
+            asm_relax();
+        }
+        if (g_qwifi_peer_stats_pending_epoch)
+            terminal_print("[K:QWIFI] firmware AP stats request received no matching reply");
+    }
+    g_qwifi_peer_stats_pending_epoch = 0u;
+}
+
+static void qwifi_request_air_tx_stats(uint64_t bar)
+{
+    uint8_t payload[4];
+    qwifi_zero(&g_qwifi_air_tx_stats, sizeof(g_qwifi_air_tx_stats));
+    /* HTT reserves bit 8 for SoC statistics. Pdev 0 has two RXDMA MACs. */
+    for (uint32_t mac = 0; mac < QWIFI_DP_RXDMA_PER_PDEV; ++mac) {
+        uint32_t mac_mask = 1u << mac;
+        qwifi_write_le32(payload, 0x11u | (mac_mask << 9) | (1u << (16 + 6)));
+        if (qwifi_htt_send_payload(bar, payload, sizeof(payload), "HTT_PPDU_STATS_CFG"))
+            g_qwifi_air_tx_stats.requested_mac_mask |= mac_mask;
+    }
+}
+
+static void qwifi_read_air_tx_stats(const uint8_t *msg, uint32_t bytes)
+{
+    if (bytes < 16u || !g_qwifi_wmi_peer_authorized)
+        return;
+    uint32_t length = qwifi_read_le32(msg) >> 16;
+    if (length > bytes - 16u)
+        return;
+    ++g_qwifi_air_tx_stats.reports;
+    const uint8_t *tlv = msg + 16;
+    while (length >= 4u) {
+        uint32_t header = qwifi_read_le32(tlv);
+        uint32_t size = (header >> 12) & 0xfffu;
+        if (size > length - 4u)
+            return;
+        const uint8_t *value = tlv + 4;
+        if ((header & 0xfffu) == 6u && size >= 16u && g_qwifi_htt_peer_map_valid &&
+            qwifi_read_le16(value + 2) == g_qwifi_htt_peer_map_peer_id) {
+            ++g_qwifi_air_tx_stats.peer_reports;
+            g_qwifi_air_tx_stats.last_status = value[0];
+            g_qwifi_air_tx_stats.tried += qwifi_read_le16(value + 8);
+            g_qwifi_air_tx_stats.success += qwifi_read_le16(value + 10);
+        }
+        tlv += size + 4u;
+        length -= size + 4u;
+    }
+}
+#endif
+
+static int qwifi_dp_send_srng_setup(uint64_t bar0_base, qwifi_dp_srng *srng, const char *label)
 {
     uint8_t payload[QWIFI_HTT_SRNG_SETUP_CMD_BYTES];
     uint64_t ring_pa;
@@ -8166,6 +8827,10 @@ static int qwifi_dp_send_srng_setup(uint64_t bar0_base, const qwifi_dp_srng *srn
 
     if (!srng || !srng->ring || !qwifi_dp_htt_ring_id_type(srng, &htt_ring_id, &htt_ring_type))
         return 0;
+#if QWIFI_WCN7850_DELAY_STA_START
+    if (srng->htt_setup_sent)
+        return 1;
+#endif
 
     idx = qwifi_dp_ring_idx(srng->ring_id);
     ring_pa = pmem_virt_to_phys(srng->ring);
@@ -8224,7 +8889,12 @@ static int qwifi_dp_send_srng_setup(uint64_t bar0_base, const qwifi_dp_srng *srn
     terminal_print_inline_hex64(srng->hp_dwords);
     terminal_flush_log();
 
+#if QWIFI_WCN7850_DELAY_STA_START
+    srng->htt_setup_sent = qwifi_htt_send_payload(bar0_base, payload, sizeof(payload), label);
+    return srng->htt_setup_sent;
+#else
     return qwifi_htt_send_payload(bar0_base, payload, sizeof(payload), label);
+#endif
 }
 
 static int qwifi_dp_send_rx_ring_filter(uint64_t bar0_base, const qwifi_dp_srng *srng)
@@ -8270,6 +8940,17 @@ static int qwifi_dp_send_rx_ring_filter(uint64_t bar0_base, const qwifi_dp_srng 
     rx_mpdu_offset = (0u & 0xFFFFu) |
                      ((QWIFI_DP_WCN7850_MPDU_START_OFFSET & 0xFFFFu) << 16);
     rx_msdu_offset = (QWIFI_DP_WCN7850_MSDU_END_OFFSET & 0xFFFFu);
+#if QWIFI_WCN7850_DELAY_STA_START
+    /* HTT takes offsets to the 64-bit TLV tags. The REO decoder reads the
+     * descriptor bodies eight bytes later, as in hal_rx_desc_wcn7850. */
+    rx_mpdu_offset = QWIFI_DP_WCN7850_MPDU_START_TAG_OFFSET << 16;
+    rx_msdu_offset = QWIFI_DP_WCN7850_MSDU_END_TAG_OFFSET;
+    /* Normal data RX uses MPDU_START, MSDU_END and the payload. Management
+     * already arrives on WMI; this is the WCN7850 non-monitor RX filter. */
+    mgmt_flags0 = mgmt_flags1 = 0;
+    rx_filter &= ~QWIFI_HTT_RX_FILTER_TLV_FLAGS_PACKET_HEADER;
+    info0 |= QWIFI_HTT_RX_RING_SELECTION_INFO0_EN_RXMON;
+#endif
 
     qwifi_zero(payload, sizeof(payload));
     qwifi_write_le32(payload + 0u, info0);
@@ -8309,6 +8990,46 @@ static int qwifi_dp_send_rx_ring_filter(uint64_t bar0_base, const qwifi_dp_srng 
     return qwifi_htt_send_payload(bar0_base, payload, sizeof(payload), "HTT_RX_RING_SELECTION_CFG");
 }
 
+#if defined(__aarch64__) || defined(__arm64__) || defined(_M_ARM64)
+static int qwifi_dp_disable_cookie_bits(uint64_t bar0_base, uint32_t reg, uint32_t bits)
+{
+    uint32_t value;
+    if (qwifi_ath12k_read32_quiet(bar0_base, reg, &value) != 0 || value == UINT32_MAX)
+        return 0;
+    if (!(value & bits))
+        return 1;
+    if (qwifi_ath12k_write32_quiet(bar0_base, reg, value & ~bits) != 0)
+        return 0;
+    return qwifi_ath12k_read32_quiet(bar0_base, reg, &value) == 0 && !(value & bits);
+}
+
+static int qwifi_dp_cookie_config(uint64_t bar0_base)
+{
+    /* Our descriptors carry software buffer IDs. Hardware translation would
+     * use those IDs to fetch through a two-level DMA table we never publish. */
+    if (g_qwifi_dp_cookie_configured)
+        return 1;
+    if (!qwifi_dp_disable_cookie_bits(bar0_base,
+                                      QWIFI_HAL_SEQ_WCSS_UMAC_REO_REG + QWIFI_HAL_REO1_SW_COOKIE_CFG1,
+                                      QWIFI_REO_SW_COOKIE_CFG_GLOBAL_ENABLE | QWIFI_REO_SW_COOKIE_CFG_ENABLE) ||
+        !qwifi_dp_disable_cookie_bits(bar0_base,
+                                      QWIFI_HAL_SEQ_WCSS_UMAC_WBM_REG + QWIFI_HAL_WBM_SW_COOKIE_CONVERT_CFG,
+                                      QWIFI_WBM_SW_COOKIE_CONV_CFG_GLOBAL_EN) ||
+        !qwifi_dp_disable_cookie_bits(bar0_base,
+                                      QWIFI_HAL_SEQ_WCSS_UMAC_WBM_REG + QWIFI_HAL_WBM_SW_COOKIE_CFG2,
+                                      QWIFI_WBM_SW_COOKIE_CFG_RELEASE_PATH_EN | QWIFI_WBM_SW_COOKIE_CFG_ERR_PATH_EN |
+                                      QWIFI_WBM_SW_COOKIE_CFG_CONV_IND_EN))
+    {
+        terminal_print("[K:QWIFI] Could not verify software cookie mode before enabling RX DMA");
+        terminal_flush_log();
+        return 0;
+    }
+    g_qwifi_dp_cookie_configured = 1u;
+    terminal_print("[K:QWIFI] RX DMA using software buffer IDs");
+    terminal_flush_log();
+    return 1;
+}
+#else
 static int qwifi_dp_cookie_config(uint64_t bar0_base)
 {
     uint64_t cmem_base64;
@@ -8408,6 +9129,8 @@ static int qwifi_dp_cookie_config(uint64_t bar0_base)
     terminal_flush_log();
     return 1;
 }
+
+#endif
 
 static int qwifi_dp_wbm_idle_scatter_setup(uint64_t bar0_base,
                                            uint64_t link_pa,
@@ -8605,8 +9328,7 @@ static int qwifi_dp_wbm_idle_setup(uint64_t bar0_base)
     rc |= qwifi_ath12k_write32_quiet(bar0_base, QWIFI_HAL_SEQ_WCSS_UMAC_WBM_REG + QWIFI_HAL_WBM_IDLE_RING_BASE_MSB, ring_msb);
     rc |= qwifi_ath12k_write32_quiet(bar0_base,
                                      QWIFI_HAL_SEQ_WCSS_UMAC_WBM_REG + QWIFI_HAL_WBM_IDLE_RING_ID,
-                                     qwifi_hal_srng_ring_id_word(QWIFI_HAL_SRNG_RING_ID_WBM_IDLE_LINK,
-                                                                 QWIFI_DP_WBM_IDLE_DWORDS));
+                                     qwifi_dp_source_ring_id_word(srng));
     rc |= qwifi_ath12k_write32_quiet(bar0_base, QWIFI_HAL_SEQ_WCSS_UMAC_WBM_REG + QWIFI_HAL_WBM_IDLE_RING_CONSUMER_INT_SETUP_IX0, int_setup);
     rc |= qwifi_ath12k_write32_quiet(bar0_base, QWIFI_HAL_SEQ_WCSS_UMAC_WBM_REG + QWIFI_HAL_WBM_IDLE_RING_CONSUMER_INT_SETUP_IX1, 0u);
     rc |= qwifi_ath12k_write32_quiet(bar0_base, QWIFI_HAL_SEQ_WCSS_UMAC_WBM_REG + QWIFI_HAL_WBM_IDLE_RING_HP, 0u);
@@ -8616,7 +9338,10 @@ static int qwifi_dp_wbm_idle_setup(uint64_t bar0_base)
     if (rc != 0)
         return 0;
 
-    if (qwifi_dp_wbm_idle_scatter_setup(bar0_base, link_pa, QWIFI_DP_WBM_IDLE_ENTRIES))
+    /* The native WCN7850's idle descriptor addresses fit in the allocated
+     * contiguous ring. Match ath12k's 2 MiB cutoff for scattered lists. */
+    int use_scatter = !QWIFI_WCN7850_DELAY_STA_START || ring_bytes > 0x200000u;
+    if (use_scatter && qwifi_dp_wbm_idle_scatter_setup(bar0_base, link_pa, QWIFI_DP_WBM_IDLE_ENTRIES))
     {
         srng->hp_dwords = QWIFI_DP_WBM_IDLE_ENTRIES * QWIFI_DP_WBM_IDLE_DWORDS;
         g_qwifi_dp_wbm_idle_ready = 1u;
@@ -8635,8 +9360,10 @@ static int qwifi_dp_wbm_idle_setup(uint64_t bar0_base)
         return 1;
     }
 
-    terminal_print("[K:QWIFI] DP/WBM idle scatter setup failed; falling back to inline ring");
-    terminal_flush_log();
+    if (use_scatter) {
+        terminal_print("[K:QWIFI] DP/WBM idle scatter setup failed; falling back to inline ring");
+        terminal_flush_log();
+    }
 
     posted = QWIFI_DP_WBM_IDLE_ENTRIES - 1u;
     desc = (uint32_t *)srng->ring;
@@ -8684,9 +9411,11 @@ static int qwifi_dp_wbm_idle_setup(uint64_t bar0_base)
     return 1;
 }
 
-static int qwifi_dp_tx_comp_setup(uint64_t bar0_base)
+static int qwifi_dp_wbm_release_setup(uint64_t bar0_base, qwifi_dp_srng *srng,
+                                      uint32_t *ready, uint32_t index, uint32_t entries)
 {
-    qwifi_dp_srng *srng = &g_qwifi_dp_tx_comp_ring;
+    uint32_t r0 = QWIFI_HAL_SEQ_WCSS_UMAC_WBM_REG + index * QWIFI_HAL_WBM_RELEASE_R0_STRIDE;
+    uint32_t r2 = QWIFI_HAL_SEQ_WCSS_UMAC_WBM_REG + index * QWIFI_HAL_WBM_RELEASE_R2_STRIDE;
     uint64_t ring_pa;
     uint64_t hp_pa;
     uint64_t ring_bytes;
@@ -8697,13 +9426,13 @@ static int qwifi_dp_tx_comp_setup(uint64_t bar0_base)
     uint32_t misc;
     int rc = 0;
 
-    if (g_qwifi_dp_tx_comp_ready)
+    if (*ready)
         return 1;
     if (!bar0_base || !qwifi_dp_alloc_ptr_tables())
         return 0;
 
-    ring_id = QWIFI_HAL_SRNG_RING_ID_WBM2SW0_RELEASE;
-    ring_dwords = QWIFI_DP_TX_COMP_ENTRIES * QWIFI_DP_WBM_RELEASE_DWORDS;
+    ring_id = QWIFI_HAL_SRNG_RING_ID_WBM2SW0_RELEASE + index;
+    ring_dwords = entries * QWIFI_DP_WBM_RELEASE_DWORDS;
     ring_bytes = (uint64_t)ring_dwords * 4ull;
     if (!srng->ring)
     {
@@ -8713,43 +9442,59 @@ static int qwifi_dp_tx_comp_setup(uint64_t bar0_base)
         asm_dma_clean_range(srng->ring, ring_bytes);
     }
 
-    srng->entries = QWIFI_DP_TX_COMP_ENTRIES;
+    srng->entries = entries;
     srng->entry_dwords = QWIFI_DP_WBM_RELEASE_DWORDS;
     srng->ring_id = ring_id;
     srng->mac_id = 0u;
     srng->hal_ring_type = QWIFI_HAL_SRNG_TYPE_WBM2SW_RELEASE;
     srng->hp_dwords = 0u;
 
+#if !QWIFI_WCN7850_DELAY_STA_START
     g_qwifi_dp_rdp[ring_id] = 0u;
     asm_dma_clean_range(&g_qwifi_dp_rdp[ring_id], sizeof(g_qwifi_dp_rdp[ring_id]));
+#endif
+    /* On ARM the table is zeroed and cleaned once at allocation. WBM0
+     * and WBM3 share a device-written cache line. Never write back either
+     * slot here, including when retrying setup of the second ring. */
 
     ring_pa = pmem_virt_to_phys(srng->ring);
     hp_pa = g_qwifi_dp_rdp_phys + (uint64_t)ring_id * 4ull;
     ring_msb = (uint32_t)((ring_pa >> 32) & 0xFFu) | ((ring_dwords & 0xFFFFFu) << 8);
     int_setup = ((QWIFI_HAL_SRNG_INT_TIMER_THRESHOLD_TX >> 3u) << 16) |
                 (QWIFI_HAL_SRNG_INT_BATCH_THRESHOLD_TX * QWIFI_DP_WBM_RELEASE_DWORDS);
+#if QWIFI_WCN7850_DELAY_STA_START
+    /* The polled TX ring has 128 entries. A batch of 256 completions can
+     * never accumulate before the host must reclaim space. Request an
+     * update on the first completed descriptor, even on a quiet link. */
+    if (index == 0u)
+        int_setup = ((QWIFI_HAL_SRNG_INT_TIMER_THRESHOLD_TX >> 3u) << 16) |
+                    QWIFI_DP_WBM_RELEASE_DWORDS;
+#endif
     misc = QWIFI_HAL_WBM_RELEASE_MISC_SRNG_ENABLE;
 
-    rc |= qwifi_ath12k_write32_quiet(bar0_base, QWIFI_HAL_SEQ_WCSS_UMAC_WBM_REG + QWIFI_HAL_WBM0_RELEASE_RING_BASE_LSB, (uint32_t)ring_pa);
-    rc |= qwifi_ath12k_write32_quiet(bar0_base, QWIFI_HAL_SEQ_WCSS_UMAC_WBM_REG + QWIFI_HAL_WBM0_RELEASE_RING_BASE_MSB, ring_msb);
+    rc |= qwifi_ath12k_write32_quiet(bar0_base, r0 + QWIFI_HAL_WBM0_RELEASE_RING_BASE_LSB, (uint32_t)ring_pa);
+    rc |= qwifi_ath12k_write32_quiet(bar0_base, r0 + QWIFI_HAL_WBM0_RELEASE_RING_BASE_MSB, ring_msb);
     rc |= qwifi_ath12k_write32_quiet(bar0_base,
-                                     QWIFI_HAL_SEQ_WCSS_UMAC_WBM_REG + QWIFI_HAL_WBM0_RELEASE_RING_ID,
+                                     r0 + QWIFI_HAL_WBM0_RELEASE_RING_ID,
                                      qwifi_hal_srng_ring_id_word(ring_id, QWIFI_DP_WBM_RELEASE_DWORDS));
-    rc |= qwifi_ath12k_write32_quiet(bar0_base, QWIFI_HAL_SEQ_WCSS_UMAC_WBM_REG + QWIFI_HAL_WBM0_RELEASE_RING_PRODUCER_INT_SETUP, int_setup);
-    rc |= qwifi_ath12k_write32_quiet(bar0_base, QWIFI_HAL_SEQ_WCSS_UMAC_WBM_REG + QWIFI_HAL_WBM0_RELEASE_RING_HP_ADDR_LSB, (uint32_t)hp_pa);
-    rc |= qwifi_ath12k_write32_quiet(bar0_base, QWIFI_HAL_SEQ_WCSS_UMAC_WBM_REG + QWIFI_HAL_WBM0_RELEASE_RING_HP_ADDR_MSB, (uint32_t)(hp_pa >> 32));
-    rc |= qwifi_ath12k_write32_quiet(bar0_base, QWIFI_HAL_SEQ_WCSS_UMAC_WBM_REG + QWIFI_HAL_WBM0_RELEASE_RING_HP, 0u);
-    rc |= qwifi_ath12k_write32_quiet(bar0_base, QWIFI_HAL_SEQ_WCSS_UMAC_WBM_REG + QWIFI_HAL_WBM0_RELEASE_RING_TP, 0u);
-    rc |= qwifi_ce_shadow_write(bar0_base, QWIFI_WBM2SW0_RELEASE_SHADOW_TP_IDX, 0u);
-    rc |= qwifi_ath12k_write32_quiet(bar0_base, QWIFI_HAL_SEQ_WCSS_UMAC_WBM_REG + QWIFI_HAL_WBM0_RELEASE_RING_MISC, misc);
+    rc |= qwifi_ath12k_write32_quiet(bar0_base, r0 + QWIFI_HAL_WBM0_RELEASE_RING_PRODUCER_INT_SETUP, int_setup);
+    rc |= qwifi_ath12k_write32_quiet(bar0_base, r0 + QWIFI_HAL_WBM0_RELEASE_RING_HP_ADDR_LSB, (uint32_t)hp_pa);
+    rc |= qwifi_ath12k_write32_quiet(bar0_base, r0 + QWIFI_HAL_WBM0_RELEASE_RING_HP_ADDR_MSB, (uint32_t)(hp_pa >> 32));
+    rc |= qwifi_ath12k_write32_quiet(bar0_base, r2 + QWIFI_HAL_WBM0_RELEASE_RING_HP, 0u);
+    rc |= qwifi_ath12k_write32_quiet(bar0_base, r2 + QWIFI_HAL_WBM0_RELEASE_RING_TP, 0u);
+    rc |= qwifi_ce_shadow_write(bar0_base, QWIFI_WBM2SW0_RELEASE_SHADOW_TP_IDX + index, 0u);
+    if (rc != 0)
+        return 0;
+    rc = qwifi_ath12k_write32_quiet(bar0_base, r0 + QWIFI_HAL_WBM0_RELEASE_RING_MISC, misc);
     if (rc != 0)
         return 0;
 
-    g_qwifi_dp_tx_comp_ready = 1u;
-    terminal_print("[K:QWIFI] DP/WBM tx completion ring ready ring=");
+    *ready = 1u;
+    terminal_print(index ? "[K:QWIFI] DP/WBM RX error ring ready ring=" :
+                           "[K:QWIFI] DP/WBM tx completion ring ready ring=");
     terminal_print_inline_hex64(ring_id);
     terminal_print(" entries=");
-    terminal_print_inline_hex64(QWIFI_DP_TX_COMP_ENTRIES);
+    terminal_print_inline_hex64(entries);
     terminal_print(" base=");
     terminal_print_inline_hex64(ring_pa);
     terminal_print(" hp_ptr=");
@@ -8836,8 +9581,14 @@ static int qwifi_dp_tcl_setup(uint64_t bar0_base)
         return 0;
     if (!qwifi_dp_wbm_idle_setup(bar0_base))
         return 0;
+#if defined(__aarch64__) || defined(__arm64__) || defined(_M_ARM64)
+    if (!qwifi_dp_cookie_config(bar0_base))
+        return 0;
+#else
     (void)qwifi_dp_cookie_config(bar0_base);
-    if (!qwifi_dp_tx_comp_setup(bar0_base))
+#endif
+    if (!qwifi_dp_wbm_release_setup(bar0_base, &g_qwifi_dp_tx_comp_ring,
+                                    &g_qwifi_dp_tx_comp_ready, 0u, QWIFI_DP_TX_COMP_ENTRIES))
         return 0;
 
     ring_dwords = QWIFI_DP_TCL_DATA_ENTRIES * QWIFI_DP_TCL_DATA_DWORDS;
@@ -8866,16 +9617,17 @@ static int qwifi_dp_tcl_setup(uint64_t bar0_base)
     ring_msb = (uint32_t)((ring_pa >> 32) & 0xFFu) | ((ring_dwords & 0xFFFFFu) << 8);
     int_setup0 = (QWIFI_HAL_SRNG_INT_TIMER_THRESHOLD_OTHER << 16) |
                  (QWIFI_HAL_SRNG_INT_BATCH_THRESHOLD_OTHER * QWIFI_DP_TCL_DATA_DWORDS);
-    misc = QWIFI_HAL_TCL_MISC_MSI_RING_ID_DISABLE |
-           QWIFI_HAL_TCL_MISC_MSI_LOOPCNT_DISABLE |
+    misc = QWIFI_HAL_TCL_MISC_MSI_LOOPCNT_DISABLE |
            QWIFI_HAL_TCL_MISC_SRNG_ENABLE;
+#if !QWIFI_WCN7850_DELAY_STA_START
+    misc |= QWIFI_HAL_TCL_MISC_MSI_RING_ID_DISABLE;
+#endif
 
     rc |= qwifi_ath12k_write32_quiet(bar0_base, QWIFI_HAL_SEQ_WCSS_UMAC_TCL_REG + QWIFI_HAL_TCL1_RING_BASE_LSB, (uint32_t)ring_pa);
     rc |= qwifi_ath12k_write32_quiet(bar0_base, QWIFI_HAL_SEQ_WCSS_UMAC_TCL_REG + QWIFI_HAL_TCL1_RING_BASE_MSB, ring_msb);
     rc |= qwifi_ath12k_write32_quiet(bar0_base,
                                      QWIFI_HAL_SEQ_WCSS_UMAC_TCL_REG + QWIFI_HAL_TCL1_RING_ID,
-                                     qwifi_hal_srng_ring_id_word(QWIFI_HAL_SRNG_RING_ID_SW2TCL1,
-                                                                 QWIFI_DP_TCL_DATA_DWORDS));
+                                     qwifi_dp_source_ring_id_word(srng));
     rc |= qwifi_ath12k_write32_quiet(bar0_base, QWIFI_HAL_SEQ_WCSS_UMAC_TCL_REG + QWIFI_HAL_TCL1_RING_CONSUMER_INT_SETUP_IX0, int_setup0);
     rc |= qwifi_ath12k_write32_quiet(bar0_base, QWIFI_HAL_SEQ_WCSS_UMAC_TCL_REG + QWIFI_HAL_TCL1_RING_CONSUMER_INT_SETUP_IX1, 0u);
     rc |= qwifi_ath12k_write32_quiet(bar0_base, QWIFI_HAL_SEQ_WCSS_UMAC_TCL_REG + QWIFI_HAL_TCL1_RING_TP_ADDR_LSB, (uint32_t)tp_pa);
@@ -8917,13 +9669,18 @@ static int qwifi_dp_tcl_setup(uint64_t bar0_base)
     terminal_print(" int=");
     terminal_print_inline_hex64(int_setup0);
     terminal_print(" rid=");
-    terminal_print_inline_hex64(qwifi_hal_srng_ring_id_word(QWIFI_HAL_SRNG_RING_ID_SW2TCL1,
-                                                            QWIFI_DP_TCL_DATA_DWORDS));
+    terminal_print_inline_hex64(qwifi_dp_source_ring_id_word(srng));
     terminal_flush_log();
     return 1;
 }
 
-static int qwifi_dp_tx_l2_ethernet(uint64_t bar0_base, const uint8_t *frame, uint32_t len)
+#if QWIFI_WCN7850_DELAY_STA_START
+static uint32_t qwifi_wmi_build_80211_eapol_frame(uint8_t *out, uint32_t out_cap, const uint8_t *eth, uint32_t eth_len);
+#include "qwifi_tcl_tx.inc"
+#include "qwifi_sta_data_tx.inc"
+#endif
+
+static int qwifi_dp_tx_l2_ethernet_locked(uint64_t bar0_base, const uint8_t *frame, uint32_t len)
 {
     qwifi_dp_srng *srng = &g_qwifi_dp_tcl_data_ring;
     uint32_t ring_dwords;
@@ -8939,18 +9696,50 @@ static int qwifi_dp_tx_l2_ethernet(uint64_t bar0_base, const uint8_t *frame, uin
     uint32_t metadata;
     uint32_t bank_config;
     uint32_t info4 = 0u;
+    uint32_t bank_id = 0u;
     int hp_rc;
     int shadow_rc = -1;
 
     if (!frame || len < 14u || len > 1536u)
         return 0;
+    bank_config = (QWIFI_HW_TXRX_ETHERNET << 1) | (1u << 11) | (1u << 14);
+#if QWIFI_WCN7850_DELAY_STA_START
+    /* The data bank uses the associated AP's AST entry for every Ethernet
+     * destination, including broadcast. EAPOL keeps its control bank. */
+    int protected_data = g_qwifi_connect_auth_type != PCI_KERNEL_WIFI_AUTH_OPEN &&
+                         frame[12] == 0x08u && (frame[13] == 0u || frame[13] == 6u);
+    int host_ccmp = protected_data && g_qwifi_assoc_peer.qos &&
+                    g_qwifi_connect_auth_type == PCI_KERNEL_WIFI_AUTH_WPA2_ENTERPRISE;
+    if (protected_data && (!g_qwifi_wmi_peer_authorized || !g_qwifi_wmi_pairwise_key_sent ||
+                           !(g_qwifi_rx_key_mask & 1u) ||
+                           !qwifi_mac_eq6(frame + 6u, g_qwifi_vdev_mac)))
+        return 0;
+    if (host_ccmp) {
+        /* A separate immutable bank lets firmware control frames and already
+         * sealed data coexist in the ring without changing their encap mode. */
+        bank_id = QWIFI_TX_BANK_SEALED;
+        bank_config = (QWIFI_HW_TXRX_RAW << 1) | (QWIFI_TX_ENCRYPT_OPEN << 3) |
+                      (1u << 11) | (1u << 14);
+    } else if (g_qwifi_wmi_peer_authorized && (g_qwifi_wmi_pairwise_key_sent ||
+        !(frame[12] == 0x88u && frame[13] == 0x8eu)))
+        bank_id = 1u;
+    if (bank_id && (!g_qwifi_connect_bssid_valid || !g_qwifi_htt_peer_map_valid))
+        return 0;
+    if (host_ccmp && g_qwifi_connect_chan_mhz &&
+        __atomic_load_n(&g_qwifi_data_retry_epoch, __ATOMIC_ACQUIRE) == g_qwifi_data_epoch &&
+        qwifi_sta_data_send(bar0_base, frame, len))
+        return 1;
+#endif
     if (!qwifi_dp_tcl_setup(bar0_base))
         return 0;
-
-    bank_config = (QWIFI_HW_TXRX_ETHERNET << 1) | (1u << 11) | (1u << 14);
     if (g_qwifi_htt_peer_map_valid)
         bank_config |= (1u << 9);
+#if QWIFI_WCN7850_DELAY_STA_START
+    if (qwifi_ath12k_write32_quiet(bar0_base, QWIFI_HAL_TCL_SW_CONFIG_BANK_ADDR + 4u * bank_id, bank_config))
+        return 0;
+#else
     (void)qwifi_ath12k_write32_quiet(bar0_base, QWIFI_HAL_TCL_SW_CONFIG_BANK_ADDR, bank_config);
+#endif
 
     ring_dwords = srng->entries * srng->entry_dwords;
     if (!ring_dwords)
@@ -8960,7 +9749,11 @@ static int qwifi_dp_tx_l2_ethernet(uint64_t bar0_base, const uint8_t *frame, uin
                              sizeof(g_qwifi_dp_rdp[QWIFI_HAL_SRNG_RING_ID_SW2TCL1]));
     tail = g_qwifi_dp_rdp[QWIFI_HAL_SRNG_RING_ID_SW2TCL1];
     if (tail >= ring_dwords || (tail % srng->entry_dwords) != 0u)
+#if QWIFI_WCN7850_DELAY_STA_START
+        return 0;
+#else
         tail = 0u;
+#endif
 
     next_hp = srng->hp_dwords + srng->entry_dwords;
     if (next_hp >= ring_dwords)
@@ -8975,20 +9768,58 @@ static int qwifi_dp_tx_l2_ethernet(uint64_t bar0_base, const uint8_t *frame, uin
         return 0;
     }
 
+    idx = (srng->hp_dwords / srng->entry_dwords) % srng->entries;
+#if QWIFI_WCN7850_DELAY_STA_START
+    qwifi_tx_pending *pending = &g_qwifi_tx_pending[idx];
+    uint32_t control = frame[12] == 0x88u && frame[13] == 0x8Eu && !g_qwifi_wmi_pairwise_key_sent;
+    (void)qwifi_dp_reap_wbm_tx(bar0_base);
+    if (pending->page)
+        return 0;
+#endif
     tx_len = (len < 60u) ? 60u : len;
     clean_len = (tx_len + 3u) & ~3u;
+#if QWIFI_WCN7850_DELAY_STA_START
+    /* Reserve one page, including space for an extended descriptor and its MPDU. */
+    tx_buf = (uint8_t *)qwifi_alloc_zero_lowdma(4096u);
+#else
     tx_buf = (uint8_t *)qwifi_alloc_zero_lowdma(clean_len);
+#endif
     if (!tx_buf)
         return 0;
-    qwifi_copy_to_buf(tx_buf, frame, len);
-    asm_dma_clean_range(tx_buf, clean_len);
     tx_pa = pmem_virt_to_phys(tx_buf);
-
+#if QWIFI_WCN7850_DELAY_STA_START
+    if (control || protected_data) {
+        if (host_ccmp) {
+            uint32_t air_len = kwifi_seal_station_data(tx_buf + QWIFI_TX_MPDU_OFFSET,
+                4096u - QWIFI_TX_MPDU_OFFSET, g_qwifi_connect_bssid, frame, len);
+            tx_len = qwifi_dp_finish_raw_tx(tx_buf, tx_pa, air_len, 0);
+        } else if (protected_data)
+            tx_len = qwifi_dp_prepare_native_data_tx(tx_buf, tx_pa, frame, len);
+        else
+            tx_len = qwifi_dp_prepare_control_tx(tx_buf, tx_pa, frame, len);
+        if (!tx_len) {
+            pmem_free_pages(tx_buf, 1u);
+            return 0;
+        }
+    } else
+#endif
+    {
+        qwifi_copy_to_buf(tx_buf, frame, len);
+        asm_dma_clean_range(tx_buf, clean_len);
+    }
+#if QWIFI_WCN7850_DELAY_STA_START
+    desc_id = ((pending->cookie - pending->cookie % QWIFI_DP_TCL_DATA_ENTRIES) +
+               QWIFI_DP_TCL_DATA_ENTRIES + idx) & QWIFI_TX_COOKIE_MASK;
+    pending->cookie = desc_id;
+    pending->page = tx_buf;
+    pending->kind = control ? QWIFI_TX_CONTROL :
+                    (g_qwifi_wmi_peer_authorized ? QWIFI_TX_AUTHORIZED_DATA : QWIFI_TX_OTHER);
+#else
     desc_id = (++g_qwifi_dp_tcl_tx_seq) & 0xFFFFFu;
     if (!desc_id)
         desc_id = (++g_qwifi_dp_tcl_tx_seq) & 0xFFFFFu;
+#endif
 
-    idx = (srng->hp_dwords / srng->entry_dwords) % srng->entries;
     desc = (uint32_t *)srng->ring + (idx * srng->entry_dwords);
     metadata = 1u; /* HTT vdev metadata, vdev_id=0, pdev_id=0. */
 
@@ -8996,10 +9827,23 @@ static int qwifi_dp_tx_l2_ethernet(uint64_t bar0_base, const uint8_t *frame, uin
     desc[1] = (uint32_t)((tx_pa >> 32) & 0xFFu) |
               ((QWIFI_HAL_RX_BUF_RBM_SW0_BM & 0xFu) << 8) |
               ((desc_id & 0xFFFFFu) << 12);
-    desc[2] = 0u;                         /* direct-buffer descriptor, bank 0 */
+    desc[2] = bank_id << 2;               /* direct-buffer descriptor and bank ID */
     desc[3] = (metadata & 0xFFFFu) << 16; /* cmd/meta */
     desc[4] = tx_len & 0xFFFFu;           /* data_len, pkt_offset=0 */
-    desc[5] = 1u;                         /* TID overwrite, TID 0, PMAC 0, vdev 0 */
+#if QWIFI_WCN7850_DELAY_STA_START
+    if (control || protected_data)
+        desc[2] |= QWIFI_TX_DESC_EXT;
+    if (control || (protected_data && !host_ccmp)) {
+        desc[3] |= QWIFI_TX_HTT_META_VALID << 16;
+        desc[4] |= QWIFI_TX_TO_FW;
+    }
+#endif
+    desc[5] = 1u;                         /* TID overwrite, PMAC 0, vdev 0 */
+#if QWIFI_WCN7850_DELAY_STA_START
+    if (host_ccmp)
+        desc[5] |= KWIFI_RSN_DATA_TID << 4;
+#endif
+    /* TCL gets the AP's AST index and cache set from the peer map. */
     if (g_qwifi_htt_peer_map_valid)
     {
         info4 = (g_qwifi_htt_peer_map_hw_peer_id & 0xFFFFFu) |
@@ -9009,6 +9853,29 @@ static int qwifi_dp_tx_l2_ethernet(uint64_t bar0_base, const uint8_t *frame, uin
     desc[7] = 0u;
     asm_dma_clean_range(desc, srng->entry_dwords * 4u);
 
+#if QWIFI_WCN7850_DELAY_STA_START
+    shadow_rc = qwifi_ce_shadow_write(bar0_base, QWIFI_TCL_DATA_SHADOW_HP_IDX, next_hp);
+    if (shadow_rc != 0) {
+        pending->page = 0;
+        pmem_free_pages(tx_buf, 1u);
+        return 0;
+    }
+    srng->hp_dwords = next_hp;
+    if (pending->kind == QWIFI_TX_AUTHORIZED_DATA)
+        ++g_qwifi_data_submitted;
+    if (host_ccmp)
+        ++g_qwifi_host_ccmp_submitted;
+    else if (protected_data)
+        ++g_qwifi_native_data_submitted;
+    if (control) {
+        terminal_print_inline("[K:QWIFI] EAPOL raw ToDS submitted through TCL firmware path cookie=");
+        terminal_print_inline_hex64(desc_id);
+        terminal_print_inline("\n");
+        if (frame[15] == 1u)
+            qwifi_dp_log_start_tx();
+    }
+    return 1;
+#else
     srng->hp_dwords = next_hp;
     hp_rc = qwifi_ath12k_write32_quiet(bar0_base,
                                        QWIFI_HAL_SEQ_WCSS_UMAC_TCL_REG + QWIFI_HAL_TCL1_RING_HP,
@@ -9060,10 +9927,32 @@ static int qwifi_dp_tx_l2_ethernet(uint64_t bar0_base, const uint8_t *frame, uin
     terminal_print_inline_hex64((uint64_t)(int64_t)shadow_rc);
     terminal_flush_log();
     return 1;
+#endif
+}
+
+static int qwifi_dp_tx_l2_ethernet(uint64_t bar0_base, const uint8_t *frame, uint32_t len)
+{
+#if QWIFI_WCN7850_DELAY_STA_START
+    if (__atomic_exchange_n(&g_qwifi_tx_lock, 1u, __ATOMIC_ACQUIRE))
+        return 0;
+#endif
+    int sent = qwifi_dp_tx_l2_ethernet_locked(bar0_base, frame, len);
+#if QWIFI_WCN7850_DELAY_STA_START
+    __atomic_store_n(&g_qwifi_tx_lock, 0u, __ATOMIC_RELEASE);
+#endif
+    return sent;
 }
 
 static uint32_t qwifi_dp_tx_comp_poll(uint64_t bar0_base, const char *phase)
 {
+#if QWIFI_WCN7850_DELAY_STA_START
+    (void)phase;
+    if (__atomic_exchange_n(&g_qwifi_tx_lock, 1u, __ATOMIC_ACQUIRE))
+        return 0u;
+    uint32_t released = qwifi_dp_reap_wbm_tx(bar0_base);
+    __atomic_store_n(&g_qwifi_tx_lock, 0u, __ATOMIC_RELEASE);
+    return released;
+#else
     qwifi_dp_srng *srng = &g_qwifi_dp_tx_comp_ring;
     uint32_t ring_dwords;
     uint32_t hp = 0u;
@@ -9153,6 +10042,7 @@ static uint32_t qwifi_dp_tx_comp_poll(uint64_t bar0_base, const char *phase)
     }
     terminal_flush_log();
     return advanced;
+#endif
 }
 
 static void qwifi_dp_tcl_log_state(uint64_t bar0_base, const char *phase)
@@ -9202,6 +10092,63 @@ static void qwifi_dp_tcl_log_state(uint64_t bar0_base, const char *phase)
     terminal_flush_log();
 }
 
+#if defined(__aarch64__) || defined(__arm64__) || defined(_M_ARM64)
+static void qwifi_dp_repost_rx_buffer(uint32_t buf_id, uint64_t phys, uint32_t cookie);
+/* Sample the device registers at DHCP timeout. The normal polling path
+ * uses DMA writeback, which cannot distinguish an idle ring from a
+ * device writing its producer position to the wrong address. */
+static void qwifi_log_wbm_registers(void)
+{
+#if QWIFI_WCN7850_DELAY_STA_START
+    qwifi_ce_poll_rx_pipe(g_qwifi_ipcr_bar0_base, QWIFI_CE_HTC_CONTROL_RX);
+    qwifi_ce_poll_rx_pipe(g_qwifi_ipcr_bar0_base, QWIFI_CE_WMI_CONTROL_RX);
+    terminal_print_inline("[K:QWIFI] radio TX stats requested_mac_mask/reports/AP_reports/tried/success/last_status=");
+    terminal_print_inline_hex64(g_qwifi_air_tx_stats.requested_mac_mask);
+    terminal_print_inline("/"); terminal_print_inline_hex64(g_qwifi_air_tx_stats.reports);
+    terminal_print_inline("/"); terminal_print_inline_hex64(g_qwifi_air_tx_stats.peer_reports);
+    terminal_print_inline("/"); terminal_print_inline_hex64(g_qwifi_air_tx_stats.tried);
+    terminal_print_inline("/"); terminal_print_inline_hex64(g_qwifi_air_tx_stats.success);
+    terminal_print_inline("/"); terminal_print_inline_hex64(g_qwifi_air_tx_stats.last_status);
+    terminal_print_inline("\n");
+#endif
+    const uint32_t offsets[] = {
+        QWIFI_HAL_WBM0_RELEASE_RING_HP, QWIFI_HAL_WBM0_RELEASE_RING_TP,
+        QWIFI_HAL_WBM0_RELEASE_RING_MISC, QWIFI_HAL_WBM0_RELEASE_RING_BASE_LSB,
+        QWIFI_HAL_WBM0_RELEASE_RING_BASE_MSB, QWIFI_HAL_WBM0_RELEASE_RING_HP_ADDR_LSB,
+        QWIFI_HAL_WBM0_RELEASE_RING_HP_ADDR_MSB, QWIFI_HAL_WBM_IDLE_RING_HP,
+        QWIFI_HAL_WBM_IDLE_RING_TP
+    };
+    terminal_print_inline("[K:QWIFI] WBM hardware hp/tp/misc/base_lo/base_hi/head_addr_lo/head_addr_hi/idle_hp/idle_tp=");
+    for (size_t i = 0; i < sizeof(offsets)/sizeof(offsets[0]); ++i) {
+        uint32_t value;
+        if (i) terminal_print_inline("/");
+        if (qwifi_ath12k_read32_quiet(g_qwifi_ipcr_bar0_base,
+                                      QWIFI_HAL_SEQ_WCSS_UMAC_WBM_REG + offsets[i], &value))
+            terminal_print_inline("unreadable");
+        else
+            terminal_print_inline_hex64(value);
+    }
+    terminal_print_inline("\n");
+#if QWIFI_WCN7850_DELAY_STA_START
+    /* Linux maps the three WCN7850 TX queues to WBM0, WBM2 and WBM4.
+     * Inspect the alternate hardware cursors without consuming their data. */
+    terminal_print_inline("[K:QWIFI] WBM2/WBM4 TX hardware head=");
+    for (uint32_t index = 2u; index <= 4u; index += 2u) {
+        uint32_t value;
+        if (index > 2u) terminal_print_inline("/");
+        if (qwifi_ath12k_read32_quiet(g_qwifi_ipcr_bar0_base,
+                                     QWIFI_HAL_SEQ_WCSS_UMAC_WBM_REG + QWIFI_HAL_WBM0_RELEASE_RING_HP +
+                                     index * QWIFI_HAL_WBM_RELEASE_R2_STRIDE, &value))
+            terminal_print_inline("unreadable");
+        else
+            terminal_print_inline_hex64(value);
+    }
+    terminal_print_inline("\n");
+#endif
+}
+#include "qwifi_reo_rx.inc"
+#endif
+
 static int qwifi_dp_rxdma_setup(uint64_t bar0_base)
 {
     if (g_qwifi_dp_rxdma_ready)
@@ -9213,6 +10160,10 @@ static int qwifi_dp_rxdma_setup(uint64_t bar0_base)
         terminal_flush_log();
         return 0;
     }
+#if defined(__aarch64__) || defined(__arm64__) || defined(_M_ARM64)
+    if (!qwifi_dp_cookie_config(bar0_base))
+        return 0;
+#endif
 
     if (!qwifi_dp_alloc_ptr_tables())
     {
@@ -9220,6 +10171,18 @@ static int qwifi_dp_rxdma_setup(uint64_t bar0_base)
         terminal_flush_log();
         return 0;
     }
+#if defined(__aarch64__) || defined(__arm64__) || defined(_M_ARM64)
+    if (!qwifi_dp_reo_sw1_setup(bar0_base))
+    {
+        terminal_print("[K:QWIFI] REO2SW1 receive ring setup failed");
+        terminal_flush_log();
+        return 0;
+    }
+    if (!qwifi_dp_wbm_release_setup(bar0_base, &g_qwifi_dp_rx_release_ring,
+                                    &g_qwifi_dp_rx_release_ready, QWIFI_WBM_RX_RELEASE_INDEX,
+                                    QWIFI_DP_RX_RELEASE_ENTRIES))
+        return 0;
+#endif
 
     if (!qwifi_dp_setup_srng(&g_qwifi_dp_rx_refill_ring,
                              QWIFI_DP_RX_REFILL_ENTRIES,
@@ -9262,6 +10225,10 @@ static int qwifi_dp_rxdma_setup(uint64_t bar0_base)
             return 0;
     }
 
+#if QWIFI_WCN7850_DELAY_STA_START
+    if (!qwifi_dp_prepare_rx_buffers())
+        return 0;
+#else
     if (g_qwifi_dp_rx_buf_count == 0u)
     {
         if (!qwifi_dp_post_buffers(&g_qwifi_dp_rx_refill_ring, QWIFI_DP_RX_BUF_BYTES, 0u, "rx_refill"))
@@ -9276,6 +10243,7 @@ static int qwifi_dp_rxdma_setup(uint64_t bar0_base)
         }
     }
 
+#endif
     if (!qwifi_dp_send_srng_setup(bar0_base, &g_qwifi_dp_rx_refill_ring, "HTT_SRNG_RX_REFILL"))
         return 0;
     for (uint32_t mac = 0u; mac < QWIFI_DP_RXDMA_PER_PDEV; ++mac)
@@ -9384,6 +10352,13 @@ static void qwifi_dp_repost_rx_buffer(uint32_t buf_id, uint64_t phys, uint32_t c
 static void qwifi_dp_poll_rxdma_dst_ring(void)
 {
     static uint32_t poll_calls[QWIFI_DP_RXDMA_DST_RINGS];
+#if defined(__aarch64__) || defined(__arm64__) || defined(_M_ARM64)
+    /* REO and RXDMA-error completions return buffers to the same refill ring. */
+    if (__atomic_exchange_n(&g_qwifi_dp_rx_polling, 1u, __ATOMIC_ACQUIRE))
+        return;
+    qwifi_dp_reo_sw1_poll();
+    qwifi_dp_wbm_rx_release_poll();
+#endif
 
     for (uint32_t mac = 0u; mac < QWIFI_DP_RXDMA_DST_RINGS; ++mac)
     {
@@ -9449,11 +10424,26 @@ static void qwifi_dp_poll_rxdma_dst_ring(void)
             uint32_t idx = (srng->hp_dwords / srng->entry_dwords) % srng->entries;
             uint32_t *desc = (uint32_t *)srng->ring + idx * srng->entry_dwords;
             uint32_t buf_id = 0u;
+#if !defined(__aarch64__) && !defined(__arm64__) && !defined(_M_ARM64)
             uint64_t phys = 0u;
             uint32_t cookie = 0u;
+#endif
 
             asm_dma_invalidate_range(desc, srng->entry_dwords * 4u);
 
+#if defined(__aarch64__) || defined(__arm64__) || defined(_M_ARM64)
+            /* The first address may name a link descriptor or a direct
+             * buffer. Only a currently posted data buffer can be recycled. */
+            if (qwifi_dp_rx_buffer(desc, QWIFI_HAL_RX_BUF_RBM_SW1_BM, &buf_id))
+            {
+                if (!qwifi_dp_reo_refill_has_space())
+                    break;
+                qwifi_dp_reo_recycle(buf_id);
+                consumed++;
+            }
+            else
+                unmatched++;
+#else
             if (qwifi_dp_find_rxbuf_from_desc(desc, srng->entry_dwords, &buf_id, &phys, &cookie))
             {
                 uint8_t *buf = (uint8_t *)g_qwifi_dp_rx_bufs[buf_id];
@@ -9480,6 +10470,7 @@ static void qwifi_dp_poll_rxdma_dst_ring(void)
                     qwifi_wifi_rxq_push((const uint8_t *)desc, dump_len, 0x40000000u | (srng->ring_id & 0xFFFFu));
                 unmatched++;
             }
+#endif
 
             srng->hp_dwords += srng->entry_dwords;
             if (srng->hp_dwords >= ring_dwords)
@@ -9514,6 +10505,9 @@ static void qwifi_dp_poll_rxdma_dst_ring(void)
             terminal_flush_log();
         }
     }
+#if defined(__aarch64__) || defined(__arm64__) || defined(_M_ARM64)
+    __atomic_store_n(&g_qwifi_dp_rx_polling, 0u, __ATOMIC_RELEASE);
+#endif
 }
 
 static int qwifi_wmi_send_init(uint64_t bar0_base)
@@ -9547,7 +10541,7 @@ static int qwifi_wmi_send_init(uint64_t bar0_base)
     terminal_print(" msdu=");
     terminal_print_inline_hex64(g_qwifi_wmi_target_num_msdu_desc);
     terminal_print(" cfg_msdu=");
-    terminal_print_inline_hex64(QWIFI_WMI_WCN7850_NUM_MSDU_DESC);
+    terminal_print_inline_hex64(qwifi_read_le32(body + QWIFI_WMI_INIT_CMD_BYTES + 29u * 4u));
     terminal_flush_log();
 
     if (!qwifi_wmi_send_cmd(bar0_base, QWIFI_WMI_INIT_CMDID, body, off, "WMI_INIT_CMDID"))
@@ -10192,7 +11186,8 @@ static int qwifi_wmi_send_vdev_txrx_mode(uint64_t bar0_base, uint32_t mode)
 {
     if (!g_qwifi_wmi_vdev_created)
         return 0;
-    if (g_qwifi_wmi_vdev_txrx_mode_set && g_qwifi_wmi_vdev_txrx_mode == mode)
+    if (g_qwifi_wmi_vdev_txrx_mode_set && g_qwifi_wmi_vdev_txrx_mode == mode &&
+        g_qwifi_wmi_vdev_tx_encap_set && g_qwifi_wmi_vdev_tx_encap_mode == mode)
         return 1;
 
     if (!g_qwifi_wmi_vdev_tx_encap_set || g_qwifi_wmi_vdev_tx_encap_mode != mode)
@@ -10224,15 +11219,13 @@ static int qwifi_wmi_configure_vdev_tx_encap(uint64_t bar0_base, uint32_t mode)
     if (!qwifi_wmi_send_vdev_set_param(bar0_base,
                                        QWIFI_WMI_VDEV_PARAM_TX_ENCAP_TYPE,
                                        mode,
-                                       "tx-encap-preauth"))
+                                       "tx-encap"))
     {
         return 0;
     }
 
     g_qwifi_wmi_vdev_tx_encap_set = 1u;
     g_qwifi_wmi_vdev_tx_encap_mode = mode;
-    g_qwifi_wmi_vdev_txrx_mode_set = 0u;
-    g_qwifi_wmi_vdev_txrx_mode = QWIFI_HW_TXRX_UNKNOWN;
     terminal_print("[K:QWIFI] WMI vdev TX encapsulation configured mode=");
     terminal_print_inline_hex64(mode);
     terminal_flush_log();
@@ -10310,7 +11303,14 @@ static int qwifi_wmi_send_peer_default_routing(uint64_t bar0_base)
     uint8_t body[QWIFI_WMI_PEER_SET_PARAM_CMD_BYTES];
     uint32_t off = 0u;
     uint32_t reo_dest = 1u;
+#if QWIFI_WCN7850_DELAY_STA_START
+    /* Only REO2SW1 is provisioned. Do not hash onto other destinations. */
+    uint32_t param_value = reo_dest << 1;
+    if (!qwifi_dp_reo_sw1_ready())
+        return 0;
+#else
     uint32_t param_value = QWIFI_DP_RX_HASH_ENABLE | (reo_dest << 1);
+#endif
 
     if (!g_qwifi_wmi_vdev_created || !g_qwifi_wmi_peer_created)
         return 0;
@@ -10508,16 +11508,80 @@ static int qwifi_wmi_send_peer_reorder_queues(uint64_t bar0_base)
             return 0;
         g_qwifi_wmi_peer_reorder_setup_count++;
         (void)pci_kernel_wifi_poll_events(16u);
+        if (g_qwifi_wmi_peer_reorder_last_status != 0xFFFFFFFFu &&
+            g_qwifi_wmi_peer_reorder_last_status != 0u)
+            return 0;
     }
 
     return 1;
 }
 
+#if QWIFI_WCN7850_DELAY_STA_START
+static int qwifi_wcn7850_prepare_sta_peer(uint64_t bar0_base)
+{
+    uint64_t wait_start;
+    /* WCN7850 defers STA vdev start until its AP peer and datapath exist. */
+    if (!qwifi_wmi_send_peer_create(bar0_base))
+        return 0;
+    wait_start = qwifi_time_us();
+    for (uint32_t round = 0u; !g_qwifi_htt_peer_map_valid; ++round)
+    {
+        if ((g_qwifi_wmi_peer_create_conf_count && g_qwifi_wmi_peer_create_last_status) ||
+            (wait_start ? qwifi_time_us() - wait_start >= 1000000u : round >= 512u))
+            break;
+        qwifi_ce_poll_rx_pipe(bar0_base, QWIFI_CE_HTC_CONTROL_RX);
+        qwifi_ce_poll_rx_pipe(bar0_base, QWIFI_CE_WMI_CONTROL_RX);
+        short_delay();
+    }
+    if (!g_qwifi_htt_peer_map_valid || !g_qwifi_wmi_peer_created ||
+        (g_qwifi_wmi_peer_create_conf_count && g_qwifi_wmi_peer_create_last_status))
+    {
+        terminal_print("[K:QWIFI] STA start waiting for selected AP peer map");
+        terminal_flush_log();
+        return 0;
+    }
+    if (!qwifi_wmi_send_peer_default_routing(bar0_base) ||
+        !qwifi_wmi_send_peer_reorder_queues(bar0_base))
+    {
+        terminal_print("[K:QWIFI] STA start waiting for AP receive routing and reorder queues");
+        terminal_flush_log();
+        return 0;
+    }
+    terminal_print("[K:QWIFI] AP mapped and receive queues submitted before STA start");
+    terminal_flush_log();
+    return 1;
+}
+#endif
+
+#if defined(__aarch64__)
+static int qwifi_wmi_send_wmm_params(uint64_t bar0_base)
+{
+    /* VDEV 0, four nested WMI WMM records, then parameter type 0. */
+    uint8_t body[8u + 4u * 28u + 4u] = {0};
+    qwifi_write_le32(body, qwifi_wmi_tlv_cmd_hdr(QWIFI_WMI_TAG_VDEV_SET_WMM_PARAMS_CMD, sizeof(body)));
+    for (unsigned ac = 0; ac < 4; ++ac) {
+        const uint8_t *record = g_qwifi_assoc_peer.wmm_ac[ac];
+        uint8_t *params = body + 8u + ac * 28u;
+        qwifi_write_le32(params, qwifi_wmi_tlv_cmd_hdr(QWIFI_WMI_TAG_VDEV_SET_WMM_PARAMS_CMD, 28u));
+        qwifi_write_le32(params + 4u, (1u << (record[1] & 15u)) - 1u);
+        qwifi_write_le32(params + 8u, (1u << (record[1] >> 4)) - 1u);
+        qwifi_write_le32(params + 12u, record[0] & 15u);
+        qwifi_write_le32(params + 16u, qwifi_read_le16(record + 2u));
+        qwifi_write_le32(params + 20u, (record[0] >> 4) & 1u);
+    }
+    return qwifi_wmi_send_cmd(bar0_base, QWIFI_WMI_VDEV_SET_WMM_PARAMS_CMDID,
+                              body, sizeof(body), "WMI_VDEV_SET_WMM_PARAMS_CMDID");
+}
+#endif
+
 static int qwifi_wmi_send_peer_assoc(uint64_t bar0_base)
 {
     uint8_t body[QWIFI_WMI_PEER_ASSOC_COMPLETE_CMD_BYTES +
-                 4u + 4u + QWIFI_WMI_VHT_RATE_SET_BYTES + 4u + 4u];
+                 4u + sizeof(qwifi_assoc_rates_2g) + 4u + QWIFI_WMI_VHT_RATE_SET_BYTES + 4u * 4u];
     uint32_t off = 0u;
+    uint32_t num_rates = 0u;
+    uint32_t peer_caps = 0u;
+    uint32_t listen_interval = 0u;
     uint32_t peer_flags = QWIFI_WMI_PEER_NEED_PTK_4_WAY | QWIFI_WMI_PEER_NEED_GTK_2_WAY;
     uint32_t peer_phymode = (g_qwifi_connect_chan_mhz && g_qwifi_connect_chan_mhz < 3000u)
                                 ? QWIFI_WMI_PHY_MODE_11AX_HE20_2G
@@ -10534,6 +11598,24 @@ static int qwifi_wmi_send_peer_assoc(uint64_t bar0_base)
         return 0;
     }
 
+#if defined(__aarch64__)
+    int legacy = g_qwifi_connect_chan_mhz >= 2400u && g_qwifi_connect_chan_mhz < 5925u;
+    if (legacy)
+    {
+        if (!g_qwifi_assoc_resp_seen || g_qwifi_assoc_resp_status || !g_qwifi_assoc_peer.num_rates)
+            return 0;
+        num_rates = g_qwifi_assoc_peer.num_rates;
+        peer_caps = g_qwifi_assoc_peer.capability;
+        peer_phymode = g_qwifi_assoc_peer.phymode;
+        listen_interval = 10u; /* advertised by qwifi_wmi_send_sta_assoc_req */
+        peer_flags = g_qwifi_connect_auth_type == PCI_KERNEL_WIFI_AUTH_OPEN ?
+                     QWIFI_WMI_PEER_AUTH : QWIFI_WMI_PEER_NEED_PTK_4_WAY;
+        if (g_qwifi_connect_auth_type == PCI_KERNEL_WIFI_AUTH_WPA3_PERSONAL)
+            peer_flags |= QWIFI_WMI_PEER_PMF;
+        if (g_qwifi_assoc_peer.qos)
+            peer_flags |= QWIFI_WMI_PEER_QOS;
+    }
+#endif
     qwifi_zero(body, sizeof(body));
     qwifi_write_le32(body + off, qwifi_wmi_tlv_cmd_hdr(QWIFI_WMI_TAG_PEER_ASSOC_COMPLETE_CMD, QWIFI_WMI_PEER_ASSOC_COMPLETE_CMD_BYTES));
     off += 4u;
@@ -10549,9 +11631,9 @@ static int qwifi_wmi_send_peer_assoc(uint64_t bar0_base)
     off += 4u;
     qwifi_write_le32(body + off, peer_flags);   /* peer_flags */
     off += 4u;
-    qwifi_write_le32(body + off, 0u);           /* peer_caps */
+    qwifi_write_le32(body + off, peer_caps);
     off += 4u;
-    qwifi_write_le32(body + off, 0u);           /* peer_listen_intval */
+    qwifi_write_le32(body + off, listen_interval);
     off += 4u;
     qwifi_write_le32(body + off, 0u);           /* peer_ht_caps */
     off += 4u;
@@ -10571,7 +11653,7 @@ static int qwifi_wmi_send_peer_assoc(uint64_t bar0_base)
     off += 4u;
     qwifi_write_le32(body + off, 0u);           /* peer_ht_info[1] */
     off += 4u;
-    qwifi_write_le32(body + off, 0u);           /* num_peer_legacy_rates */
+    qwifi_write_le32(body + off, num_rates);
     off += 4u;
     qwifi_write_le32(body + off, 0u);           /* num_peer_ht_rates */
     off += 4u;
@@ -10585,8 +11667,13 @@ static int qwifi_wmi_send_peer_assoc(uint64_t bar0_base)
         off += 4u;
     }
 
-    qwifi_write_le32(body + off, qwifi_wmi_tlv_hdr(QWIFI_WMI_TLV_TAG_ARRAY_BYTE, 0u)); /* peer legacy rates */
+    qwifi_write_le32(body + off, qwifi_wmi_tlv_hdr(QWIFI_WMI_TLV_TAG_ARRAY_BYTE, qwifi_align4(num_rates)));
     off += 4u;
+#if defined(__aarch64__)
+    for (uint32_t i = 0; i < num_rates; ++i)
+        body[off + i] = g_qwifi_assoc_peer.rates[i];
+    off += qwifi_align4(num_rates);
+#endif
     qwifi_write_le32(body + off, qwifi_wmi_tlv_hdr(QWIFI_WMI_TLV_TAG_ARRAY_BYTE, 0u)); /* peer ht rates */
     off += 4u;
 
@@ -10605,13 +11692,24 @@ static int qwifi_wmi_send_peer_assoc(uint64_t bar0_base)
 
     qwifi_write_le32(body + off, qwifi_wmi_tlv_hdr(QWIFI_WMI_TAG_ARRAY_STRUCT, 0u)); /* he rate set list */
     off += 4u;
-    qwifi_write_le32(body + off, qwifi_wmi_tlv_hdr(QWIFI_WMI_TAG_ARRAY_STRUCT, 0u)); /* eht/ml rate set list */
+    qwifi_write_le32(body + off, qwifi_wmi_tlv_hdr(QWIFI_WMI_TAG_ARRAY_STRUCT, 0u)); /* MLO params */
     off += 4u;
+#if defined(__aarch64__)
+    if (legacy)
+    {
+        qwifi_write_le32(body + off, qwifi_wmi_tlv_hdr(QWIFI_WMI_TAG_ARRAY_STRUCT, 0u)); /* EHT rates */
+        off += 4u;
+        qwifi_write_le32(body + off, qwifi_wmi_tlv_hdr(QWIFI_WMI_TAG_ARRAY_STRUCT, 0u)); /* MLO partners */
+        off += 4u;
+    }
+#endif
 
     terminal_print("[K:QWIFI] WMI peer assoc send vdev=0 flags=");
     terminal_print_inline_hex64(peer_flags);
     terminal_print(" phymode=");
     terminal_print_inline_hex64(peer_phymode);
+    terminal_print(" legacy_rates=");
+    terminal_print_inline_hex64(num_rates);
     terminal_print(" aid=");
     terminal_print_inline_hex64(g_qwifi_assoc_resp_seen ? g_qwifi_assoc_resp_aid : 0u);
     terminal_print(" bytes=");
@@ -10711,9 +11809,6 @@ static int qwifi_wmi_send_sta_assoc_req(uint64_t bar0_base, const char *ssid, ui
         0x00u, 0x0Fu, 0xACu, 0x08u,           /* AKM: SAE */
         0xC0u, 0x00u                          /* RSN capabilities: PMF capable+required */
     };
-    static const uint8_t rates_5g[] = {0x8Cu, 0x12u, 0x98u, 0x24u, 0xB0u, 0x48u, 0x60u, 0x6Cu};
-    static const uint8_t rates_2g[] = {0x82u, 0x84u, 0x8Bu, 0x96u, 0x0Cu, 0x12u, 0x18u, 0x24u};
-    static const uint8_t ext_rates_2g[] = {0x30u, 0x48u, 0x60u, 0x6Cu};
     static const uint8_t wmm_info_ie[] = {
         0x00u, 0x50u, 0xF2u, /* OUI */
         0x02u,               /* WME OUI type */
@@ -10811,13 +11906,13 @@ static int qwifi_wmi_send_sta_assoc_req(uint64_t bar0_base, const char *ssid, ui
 
     if (is_2g)
     {
-        rates = rates_2g;
-        rates_len = sizeof(rates_2g);
+        rates = qwifi_assoc_rates_2g;
+        rates_len = 8u;
     }
     else
     {
-        rates = rates_5g;
-        rates_len = sizeof(rates_5g);
+        rates = qwifi_assoc_rates_5g;
+        rates_len = sizeof(qwifi_assoc_rates_5g);
     }
 
     next = qwifi_80211_assoc_append_ie(frame, off, sizeof(frame), 1u, rates, rates_len);
@@ -10827,7 +11922,8 @@ static int qwifi_wmi_send_sta_assoc_req(uint64_t bar0_base, const char *ssid, ui
 
     if (is_2g)
     {
-        next = qwifi_80211_assoc_append_ie(frame, off, sizeof(frame), 50u, ext_rates_2g, sizeof(ext_rates_2g));
+        next = qwifi_80211_assoc_append_ie(frame, off, sizeof(frame), 50u, qwifi_assoc_rates_2g + 8u,
+                                           sizeof(qwifi_assoc_rates_2g) - 8u);
         if (!next)
             return 0;
         off = next;
@@ -10843,6 +11939,15 @@ static int qwifi_wmi_send_sta_assoc_req(uint64_t bar0_base, const char *ssid, ui
         return 0;
     off = next;
 
+    /* Put RSN before QoS capability and vendor-specific WMM. */
+    if (rsn_ie && rsn_ie_len)
+    {
+        next = qwifi_80211_assoc_append_ie(frame, off, sizeof(frame), 48u, rsn_ie, rsn_ie_len);
+        if (!next)
+            return 0;
+        off = next;
+    }
+
     next = qwifi_80211_assoc_append_ie(frame, off, sizeof(frame), 46u, &qos_cap_ie, 1u);
     if (!next)
         return 0;
@@ -10853,15 +11958,12 @@ static int qwifi_wmi_send_sta_assoc_req(uint64_t bar0_base, const char *ssid, ui
         return 0;
     off = next;
 
-    if (rsn_ie && rsn_ie_len)
-    {
-        next = qwifi_80211_assoc_append_ie(frame, off, sizeof(frame), 48u, rsn_ie, rsn_ie_len);
-        if (!next)
-            return 0;
-        off = next;
-    }
-
     terminal_print("[K:QWIFI] WMI STA assoc req send ssid=");
+    terminal_print_inline("[state vdev_up=");
+    terminal_print_inline_hex64(g_qwifi_wmi_vdev_up);
+    terminal_print_inline(" aid=");
+    terminal_print_inline_hex64(g_qwifi_wmi_vdev_up_aid);
+    terminal_print_inline("] ");
     terminal_print(ssid);
     terminal_print(" len=");
     terminal_print_inline_hex64(off);
@@ -10879,7 +11981,26 @@ static int qwifi_wmi_send_sta_assoc_req(uint64_t bar0_base, const char *ssid, ui
     terminal_print(use_offchan ? "offchan" : "mgmt");
     terminal_flush_log();
 
+#if QWIFI_WCN7850_DELAY_STA_START
+    /* Synchronous USB trace flushes here can delay VDEV_UP by seconds
+     * after the AP has already sent its association response. */
     return qwifi_wmi_send_mgmt_tx(bar0_base, frame, off, use_offchan ? 1u : 0u);
+#else
+    {
+        int sent;
+
+        g_qwifi_assoc_trace_active = 1u;
+        g_qwifi_assoc_rx_trace_count = 0u;
+        terminal_print("[K:QWIFI] ASSOC TRACE 01 frame built; entering management TX");
+        terminal_flush_log();
+        sent = qwifi_wmi_send_mgmt_tx(bar0_base, frame, off, use_offchan ? 1u : 0u);
+        terminal_print("[K:QWIFI] ASSOC TRACE 12 management TX returned sent=");
+        terminal_print_inline_hex64(sent ? 1u : 0u);
+        terminal_flush_log();
+        g_qwifi_assoc_trace_active = 0u;
+        return sent;
+    }
+#endif
 }
 
 static int qwifi_wmi_send_vdev_up(uint64_t bar0_base)
@@ -10890,7 +12011,16 @@ static int qwifi_wmi_send_vdev_up(uint64_t bar0_base)
 
     if (!g_qwifi_wmi_vdev_created || !g_qwifi_wmi_vdev_started)
         return 0;
-    aid = g_qwifi_assoc_resp_seen ? g_qwifi_assoc_resp_aid : 0u;
+    /* STA VDEV_UP commits an associated BSS, not just a tuned channel.
+     * Never tell firmware it is connected before the AP assigns an AID. */
+    if (!qwifi_air_assoc_done() || !g_qwifi_connect_bssid_valid ||
+        g_qwifi_assoc_resp_aid == 0u || g_qwifi_assoc_resp_aid > 2007u)
+    {
+        terminal_print("[K:QWIFI] VDEV_UP blocked: successful AP association and valid AID required");
+        terminal_flush_log();
+        return 0;
+    }
+    aid = g_qwifi_assoc_resp_aid;
     if (g_qwifi_wmi_vdev_up && g_qwifi_wmi_vdev_up_aid == aid)
         return 1;
 
@@ -10901,35 +12031,15 @@ static int qwifi_wmi_send_vdev_up(uint64_t bar0_base)
     off += 4u;
     qwifi_write_le32(body + off, aid); /* assoc_id */
     off += 4u;
-    if (g_qwifi_connect_bssid_valid)
-    {
-        for (uint32_t i = 0u; i < 6u; ++i)
-            body[off + i] = g_qwifi_connect_bssid[i];
-    }
-    else
-    {
-        body[off + 0u] = g_qwifi_vdev_mac[0];
-        body[off + 1u] = g_qwifi_vdev_mac[1];
-        body[off + 2u] = g_qwifi_vdev_mac[2];
-        body[off + 3u] = g_qwifi_vdev_mac[3];
-        body[off + 4u] = g_qwifi_vdev_mac[4];
-        body[off + 5u] = g_qwifi_vdev_mac[5];
-    }
+    for (uint32_t i = 0u; i < 6u; ++i)
+        body[off + i] = g_qwifi_connect_bssid[i];
     off += 8u;                        /* vdev_bssid (6 + 2 pad) */
-    if (g_qwifi_connect_bssid_valid)
-    {
-        for (uint32_t i = 0u; i < 6u; ++i)
-            body[off + i] = g_qwifi_connect_bssid[i];
-    }
-    else
-    {
-        body[off + 0u] = g_qwifi_vdev_mac[0];
-        body[off + 1u] = g_qwifi_vdev_mac[1];
-        body[off + 2u] = g_qwifi_vdev_mac[2];
-        body[off + 3u] = g_qwifi_vdev_mac[3];
-        body[off + 4u] = g_qwifi_vdev_mac[4];
-        body[off + 5u] = g_qwifi_vdev_mac[5];
-    }
+    /* The native scan cache selects advertised BSSIDs directly. Firmware
+     * expects tx_vdev_bssid and both profile fields to be zero for these. */
+#if !QWIFI_WCN7850_DELAY_STA_START
+    for (uint32_t i = 0u; i < 6u; ++i)
+        body[off + i] = g_qwifi_connect_bssid[i];
+#endif
     off += 8u;                        /* tx_vdev_bssid (6 + 2 pad) */
     qwifi_write_le32(body + off, 0u); /* profile_idx */
     off += 4u;
@@ -11045,6 +12155,7 @@ static int qwifi_wmi_wait_mgmt_tx_completion(uint64_t bar0_base,
                                              uint32_t rounds,
                                              const char *label)
 {
+    uint64_t wait_start = qwifi_time_us();
     uint32_t used_rounds = 0u;
     uint32_t done = 0u;
     uint32_t start_wmi_events = g_qwifi_wmi_event_count;
@@ -11060,10 +12171,30 @@ static int qwifi_wmi_wait_mgmt_tx_completion(uint64_t bar0_base,
 
     g_qwifi_wmi_diag_force_print = 1u;
     g_qwifi_wmi_mgmt_rx_force_print = 16u;
-    for (uint32_t round = 0u; round < rounds; ++round)
+    for (uint32_t round = 0u;
+         wait_start ? (qwifi_time_us() - wait_start < 500000u) : (round < rounds);
+         ++round)
     {
+        if (g_qwifi_assoc_trace_active && round < 4u)
+        {
+            terminal_print("[K:QWIFI] ASSOC TRACE 09 before CE1 RX poll round=");
+            terminal_print_inline_hex64(round);
+            terminal_flush_log();
+        }
         qwifi_ce_poll_rx_pipe(bar0_base, QWIFI_CE_HTC_CONTROL_RX);
+        if (g_qwifi_assoc_trace_active && round < 4u)
+        {
+            terminal_print("[K:QWIFI] ASSOC TRACE 10 before CE2 RX poll round=");
+            terminal_print_inline_hex64(round);
+            terminal_flush_log();
+        }
         qwifi_ce_poll_rx_pipe(bar0_base, QWIFI_CE_WMI_CONTROL_RX);
+        if (g_qwifi_assoc_trace_active && round < 4u)
+        {
+            terminal_print("[K:QWIFI] ASSOC TRACE 11 after CE2 RX poll round=");
+            terminal_print_inline_hex64(round);
+            terminal_flush_log();
+        }
         used_rounds = round + 1u;
         if (g_qwifi_wmi_mgmt_tx_event_count != start_count &&
             (desc_id == 0u || g_qwifi_wmi_mgmt_tx_last_desc == desc_id))
@@ -11071,7 +12202,8 @@ static int qwifi_wmi_wait_mgmt_tx_completion(uint64_t bar0_base,
             done = 1u;
             break;
         }
-        short_delay();
+        if (!wait_start)
+            short_delay();
     }
 
     if (!done)
@@ -11140,10 +12272,9 @@ static int qwifi_wmi_wait_mgmt_tx_completion(uint64_t bar0_base,
         g_qwifi_htc_wmi_credit_report_count == start_wmi_credit_reports &&
         g_qwifi_wmi_event_count == start_wmi_events)
     {
-        g_qwifi_htc_wmi_control_tx_credits = 1u;
-        terminal_print("[K:QWIFI] WMI credit recovery: no completion/events/credit report during ");
+        terminal_print("[K:QWIFI] WMI credit unchanged: no completion/events/credit report during ");
         terminal_print(label ? label : "?");
-        terminal_print("; restoring one control credit for fallback/retry");
+        terminal_print("; no synthetic credit granted");
         terminal_flush_log();
     }
 
@@ -11153,7 +12284,7 @@ static int qwifi_wmi_wait_mgmt_tx_completion(uint64_t bar0_base,
          g_qwifi_wmi_mgmt_rx_event_count != start_mgmt_rx ||
          g_qwifi_ce_rx_nonempty_total != start_ce_rx))
     {
-        terminal_print("[K:QWIFI] WMI l2 tx soft-complete: firmware activity without completion label=");
+        terminal_print("[K:QWIFI] WMI l2 tx unconfirmed: unrelated firmware activity label=");
         terminal_print(label ? label : "?");
         terminal_print(" wmi_events=");
         terminal_print_inline_hex64(g_qwifi_wmi_event_count - start_wmi_events);
@@ -11162,12 +12293,11 @@ static int qwifi_wmi_wait_mgmt_tx_completion(uint64_t bar0_base,
         terminal_print(" mgmt_rx=");
         terminal_print_inline_hex64(g_qwifi_wmi_mgmt_rx_event_count - start_mgmt_rx);
         terminal_flush_log();
-        done = 1u;
     }
 
     qwifi_wmi_debug_print_recent_events(label, start_wmi_events);
-
-    return done ? 1 : 0;
+    qwifi_log_elapsed("mgmt-tx-wait", wait_start);
+    return done && g_qwifi_wmi_mgmt_tx_last_status == 0u ? 1 : 0;
 }
 
 static int qwifi_wmi_send_mgmt_tx_legacy(uint64_t bar0_base,
@@ -11360,9 +12490,14 @@ static int qwifi_wmi_send_mgmt_tx_once(uint64_t bar0_base,
         frame_pa = pmem_virt_to_phys(frame_dma);
     }
 
+#if QWIFI_WCN7850_DELAY_STA_START
+    desc_id = qwifi_next_mgmt_id(g_qwifi_wmi_mgmt_tx_desc_seq);
+    g_qwifi_wmi_mgmt_tx_desc_seq = desc_id;
+#else
     desc_id = ++g_qwifi_wmi_mgmt_tx_desc_seq;
     if (desc_id == 0u)
         desc_id = ++g_qwifi_wmi_mgmt_tx_desc_seq;
+#endif
 
     if (use_offchan || force_chan)
     {
@@ -11418,6 +12553,9 @@ static int qwifi_wmi_send_mgmt_tx_once(uint64_t bar0_base,
 
     qwifi_zero(body, sizeof(body));
     qwifi_write_le32(body + off, qwifi_wmi_tlv_cmd_hdr(tag_id, 36u));
+    terminal_print_inline("[K:QWIFI] mgmt wire fixed_tlv=");
+    terminal_print_inline_hex64(qwifi_read_le32(body));
+    terminal_print_inline("\n");
     off += 4u;
     qwifi_write_le32(body + off, 0u); /* vdev_id */
     off += 4u;
@@ -11507,7 +12645,7 @@ static int qwifi_wmi_send_mgmt_tx_once(uint64_t bar0_base,
     terminal_flush_log();
 
 #if QWIFI_WMI_MGMT_TX_DUMP_BYTES
-    if (is_mgmt_frame)
+    if (is_mgmt_frame && ((tx_frame[0] >> 4) & 0xFu) == 0u)
     {
         qwifi_diag_dump_bytes("WMI mgmt body", body, off, 128u);
         qwifi_diag_dump_bytes("WMI mgmt frame", tx_frame, tx_len, 128u);
@@ -11545,7 +12683,11 @@ static int qwifi_wmi_send_mgmt_tx_once(uint64_t bar0_base,
 
     if (is_mgmt_frame)
     {
-        if (!tx_completed && (g_qwifi_auth_resp_seen || g_qwifi_assoc_resp_seen))
+        if (!tx_completed &&
+            ((((tx_frame[0] >> 4) & 0xFu) == 11u && g_qwifi_auth_resp_seen &&
+              g_qwifi_auth_resp_status == 0u) ||
+             (((tx_frame[0] >> 4) & 0xFu) == 0u && g_qwifi_assoc_resp_seen &&
+              g_qwifi_assoc_resp_status == 0u)))
         {
             terminal_print("[K:QWIFI] WMI l2 tx continuing: response frame seen despite missing tx completion auth=");
             terminal_print_inline_hex64(g_qwifi_auth_resp_seen ? 1u : 0u);
@@ -11677,12 +12819,13 @@ static int qwifi_wmi_send_mgmt_tx(uint64_t bar0_base,
     {
         uint32_t attempt_offchan = use_offchan || attempts[i].explicit_offchan;
         uint32_t opts = attempts[i].opts;
+        const char *attempt_label = attempts[i].label;
 
         if (use_offchan)
             opts |= QWIFI_WMI_MGMT_TX_OPT_FORCE_CHAN;
 
         terminal_print("[K:QWIFI] WMI mgmt tx fanout try ");
-        terminal_print(attempts[i].label);
+        terminal_print(attempt_label);
         terminal_print(" idx=");
         terminal_print_inline_hex64(i);
         terminal_flush_log();
@@ -11693,20 +12836,25 @@ static int qwifi_wmi_send_mgmt_tx(uint64_t bar0_base,
                                         attempt_offchan,
                                         opts,
                                         QWIFI_WMI_MGMT_TX_FANOUT_WAIT_ROUNDS,
-                                        attempts[i].label))
+                                        attempt_label))
         {
             any_queued = 1u;
             terminal_print("[K:QWIFI] WMI mgmt tx fanout queued ");
-            terminal_print(attempts[i].label);
+            terminal_print(attempt_label);
             terminal_flush_log();
         }
 
-        (void)pci_kernel_wifi_poll_events(QWIFI_WMI_MGMT_TX_FANOUT_POLL_ROUNDS);
-        if ((g_qwifi_auth_resp_seen && !start_auth_seen) ||
-            (g_qwifi_assoc_resp_seen && !start_assoc_seen))
+        if ((frame[0] & 0xfcu) == 0xb0u && !start_auth_seen)
+            qwifi_wait_assoc_event(&g_qwifi_auth_resp_seen, QWIFI_WMI_MGMT_TX_FANOUT_POLL_ROUNDS);
+        else if ((frame[0] & 0xfcu) == 0x00u && !start_assoc_seen)
+            qwifi_wait_assoc_event(&g_qwifi_assoc_resp_seen, QWIFI_WMI_MGMT_TX_FANOUT_POLL_ROUNDS);
+        else
+            (void)pci_kernel_wifi_poll_events(QWIFI_WMI_MGMT_TX_FANOUT_POLL_ROUNDS);
+        if ((g_qwifi_auth_resp_seen && !start_auth_seen && g_qwifi_auth_resp_status == 0u) ||
+            (g_qwifi_assoc_resp_seen && !start_assoc_seen && g_qwifi_assoc_resp_status == 0u))
         {
             terminal_print("[K:QWIFI] WMI mgmt tx fanout response after ");
-            terminal_print(attempts[i].label);
+            terminal_print(attempt_label);
             terminal_print(" auth=");
             terminal_print_inline_hex64(g_qwifi_auth_resp_seen ? 1u : 0u);
             terminal_print(" assoc=");
@@ -11816,6 +12964,12 @@ static int qwifi_wmi_send_vdev_start(uint64_t bar0_base, const char *ssid, uint3
         return 0;
     if (g_qwifi_wmi_vdev_started)
         return 1;
+#if QWIFI_WCN7850_DELAY_STA_START
+    if (g_qwifi_wmi_vdev_start_pending)
+        return 1;
+    if (!qwifi_wcn7850_prepare_sta_peer(bar0_base))
+        return 0;
+#endif
     if (!chan_mhz)
         chan_mhz = QWIFI_WMI_VDEV_START_CHAN_MHZ;
     passive_scan_chan = qwifi_wmi_scan_chan_is_passive(chan_mhz) ? 1u : 0u;
@@ -11945,6 +13099,9 @@ static int qwifi_wmi_send_vdev_start(uint64_t bar0_base, const char *ssid, uint3
     g_qwifi_wmi_vdev_start_max_tx_power_valid = 0u;
     if (!qwifi_wmi_send_cmd(bar0_base, QWIFI_WMI_VDEV_START_REQUEST_CMDID, body, off, "WMI_VDEV_START_REQUEST_CMDID"))
         return 0;
+#if QWIFI_WCN7850_DELAY_STA_START
+    g_qwifi_wmi_vdev_start_pending = 1u;
+#endif
 
     return 1;
 }
@@ -12058,6 +13215,11 @@ static void qwifi_wmi_parse_service_ready(const uint8_t *payload, uint32_t len)
 
     g_qwifi_wmi_service_mgmt_tx_htt = 0u;
     g_qwifi_wmi_service_mgmt_tx_wmi = 0u;
+#if QWIFI_WCN7850_DELAY_STA_START
+    g_qwifi_peer_stats_supported = 0u;
+    g_qwifi_peer_stats_enabled = 0u;
+    g_qwifi_peer_stats_pending_epoch = 0u;
+#endif
     off = 4u;
     while (off + 4u <= len)
     {
@@ -12082,6 +13244,13 @@ static void qwifi_wmi_parse_service_ready(const uint8_t *payload, uint32_t len)
                 QWIFI_WMI_SERVICE_MGMT_TX_WMI % QWIFI_WMI_SERVICE_BITS_PER_WORD;
 
             service_bitmap_words = item_len / 4u;
+#if QWIFI_WCN7850_DELAY_STA_START
+            uint32_t stats_word = QWIFI_WMI_SERVICE_PEER_STATS_INFO / QWIFI_WMI_SERVICE_BITS_PER_WORD;
+            if (stats_word < service_bitmap_words)
+                g_qwifi_peer_stats_supported =
+                    (qwifi_read_le32(payload + data_off + 4u * stats_word) >>
+                     (QWIFI_WMI_SERVICE_PEER_STATS_INFO % QWIFI_WMI_SERVICE_BITS_PER_WORD)) & 1u;
+#endif
             if (mgmt_htt_index < service_bitmap_words)
             {
                 mgmt_htt_word = qwifi_read_le32(payload + data_off + mgmt_htt_index * 4u);
@@ -12450,6 +13619,12 @@ static void qwifi_wmi_parse_diag_event(const uint8_t *payload, uint32_t len)
         {
             uint32_t force_dump = g_qwifi_wmi_diag_force_print ? 1u : 0u;
 
+#if QWIFI_WCN7850_DELAY_STA_START
+            /* Firmware streams these opaque debug records while associated.
+             * Avoid synchronous USB log writes in the authentication window. */
+            if (g_qwifi_wmi_vdev_up && !force_dump)
+                return;
+#endif
             if (g_qwifi_wmi_diag_event_count <= 3u ||
                 (g_qwifi_wmi_diag_event_count & 0x0Fu) == 0u ||
                 force_dump)
@@ -12536,6 +13711,21 @@ static void qwifi_wmi_parse_event(uint32_t eid, const uint8_t *payload, uint32_t
         return;
 
     event_id = qwifi_read_le32(payload);
+#if QWIFI_WCN7850_DELAY_STA_START
+    if (event_id == QWIFI_WMI_MGMT_TX_COMPLETION_EVENTID &&
+        qwifi_sta_data_complete(payload + 4u, len - 4u))
+        return;
+#endif
+    if (g_qwifi_assoc_trace_active &&
+        (event_id == QWIFI_WMI_MGMT_RX_EVENTID ||
+         event_id == QWIFI_WMI_MGMT_TX_COMPLETION_EVENTID))
+    {
+        terminal_print("[K:QWIFI] ASSOC TRACE WMI event before dispatch id=");
+        terminal_print_inline_hex64(event_id);
+        terminal_print(" len=");
+        terminal_print_inline_hex64(len);
+        terminal_flush_log();
+    }
     g_qwifi_wmi_last_event_id = event_id;
     event_seq = g_qwifi_wmi_event_count + 1u;
     g_qwifi_wmi_event_count = event_seq;
@@ -12557,6 +13747,10 @@ static void qwifi_wmi_parse_event(uint32_t eid, const uint8_t *payload, uint32_t
     }
     else if (event_id == QWIFI_WMI_SERVICE_READY_EXT_EVENTID)
         g_qwifi_wmi_service_ready_ext_seen = 1u;
+#if QWIFI_WCN7850_DELAY_STA_START
+    else if (event_id == QWIFI_WMI_PEER_STATS_INFO_EVENTID)
+        qwifi_read_peer_stats(payload + 4u, len - 4u);
+#endif
     else if (event_id == QWIFI_WMI_READY_EVENTID)
     {
         qwifi_wmi_parse_ready(payload, len);
@@ -12597,6 +13791,18 @@ static void qwifi_wmi_parse_event(uint32_t eid, const uint8_t *payload, uint32_t
             g_qwifi_wmi_scan_inflight = 0u;
         }
 
+#if QWIFI_WCN7850_DELAY_STA_START
+        /* Keep scan state and counters for every event. Per-channel USB
+         * flushes stall the polling loop on busy school networks. */
+        if (scan_event & (QWIFI_WMI_SCAN_EVENT_STARTED | QWIFI_WMI_SCAN_EVENT_TERMINAL)) {
+            terminal_print_inline("[K:QWIFI] scan event/reason/frequency=");
+            terminal_print_inline_hex64(scan_event);
+            terminal_print_inline("/"); terminal_print_inline_hex64(scan_reason);
+            terminal_print_inline("/"); terminal_print_inline_hex64(scan_freq);
+            terminal_print_inline("\n");
+        }
+        log_event_line = 0u;
+#else
         terminal_print("[K:QWIFI] WMI scan event tlv_tag=");
         terminal_print_inline_hex64(tlv_tag);
         terminal_print(" tlv_len=");
@@ -12616,6 +13822,7 @@ static void qwifi_wmi_parse_event(uint32_t eid, const uint8_t *payload, uint32_t
         terminal_print(" raw2=");
         terminal_print_inline_hex64(raw2);
         terminal_flush_log();
+#endif
     }
     else if (event_id == QWIFI_WMI_DIAG_EVENTID && len > 8u)
     {
@@ -12743,6 +13950,16 @@ static void qwifi_wmi_parse_event(uint32_t eid, const uint8_t *payload, uint32_t
 
         if (tag == QWIFI_WMI_TAG_ROAM_EVENT)
         {
+#if QWIFI_WCN7850_DELAY_STA_START
+            if (vdev_id || (tlv & 0xffffu) < 12u || (tlv & 0xffffu) > len - 8u)
+                return;
+            reason &= 15u;
+            if (reason == QWIFI_WMI_ROAM_REASON_BEACON_MISS && g_qwifi_wmi_peer_authorized &&
+                g_qwifi_wmi_vdev_up && !g_qwifi_beacon_loss_deadline_us) {
+                g_qwifi_beacon_loss_rx_count = knet_wifi_received_count();
+                g_qwifi_beacon_loss_deadline_us = qwifi_time_us() + 3000000u;
+            }
+#endif
             g_qwifi_wmi_roam_reason = reason;
             g_qwifi_wmi_roam_rssi = rssi;
             terminal_print("[K:QWIFI] WMI roam event vdev=");
@@ -12769,6 +13986,11 @@ static void qwifi_wmi_parse_event(uint32_t eid, const uint8_t *payload, uint32_t
 
         if (tlv_len >= 16u)
         {
+#if QWIFI_WCN7850_DELAY_STA_START
+            if (vdev_id != 0u)
+                return;
+            g_qwifi_wmi_vdev_start_pending = 0u;
+#endif
             if (tlv_len >= 40u && len >= 48u)
                 max_tx_power = qwifi_read_le32(payload + 44u);
             g_qwifi_wmi_last_cmd_status = status;
@@ -12792,6 +14014,12 @@ static void qwifi_wmi_parse_event(uint32_t eid, const uint8_t *payload, uint32_t
     else if (event_id == QWIFI_WMI_PEER_ASSOC_CONF_EVENTID && len >= 12u)
     {
         uint32_t vdev_id = qwifi_read_le32(payload + 8u);
+#if QWIFI_WCN7850_DELAY_STA_START
+        if (len < 20u || vdev_id != 0u || !g_qwifi_wmi_peer_assoc_sent ||
+            (qwifi_read_le32(payload + 4u) & 0xFFFFu) < 12u ||
+            !g_qwifi_connect_bssid_valid || !qwifi_mac_eq6(payload + 12u, g_qwifi_connect_bssid))
+            return;
+#endif
         g_qwifi_wmi_peer_assoc_done = 1u;
         terminal_print("[K:QWIFI] WMI peer assoc conf vdev=");
         terminal_print_inline_hex64(vdev_id);
@@ -12802,10 +14030,23 @@ static void qwifi_wmi_parse_event(uint32_t eid, const uint8_t *payload, uint32_t
     }
     else if (event_id == QWIFI_WMI_PEER_CREATE_CONF_EVENTID && len >= 20u)
     {
+#if QWIFI_WCN7850_DELAY_STA_START
+        if (len < 24u || (qwifi_read_le32(payload + 4u) >> 16) != QWIFI_WMI_TAG_PEER_CREATE_CONF_EVENT ||
+            (qwifi_read_le32(payload + 4u) & 0xFFFFu) < 16u || qwifi_read_le32(payload + 8u) != 0u ||
+            !g_qwifi_wmi_peer_create_sent || !g_qwifi_connect_bssid_valid ||
+            !qwifi_mac_eq6(payload + 12u, g_qwifi_connect_bssid))
+            return;
+        uint32_t status = qwifi_read_le32(payload + 20u);
+#else
         uint32_t status = qwifi_read_le32(payload + 8u);
+#endif
         g_qwifi_wmi_peer_create_conf_count++;
         g_qwifi_wmi_peer_create_last_status = status;
         g_qwifi_wmi_peer_created = (status == 0u) ? 1u : 0u;
+#if QWIFI_WCN7850_DELAY_STA_START
+        if (status != 0u && !g_qwifi_htt_peer_map_valid)
+            g_qwifi_wmi_peer_create_sent = 0u;
+#endif
         terminal_print("[K:QWIFI] WMI peer create conf status=");
         terminal_print_inline_hex64(status);
         terminal_print(" mac=");
@@ -12821,10 +14062,30 @@ static void qwifi_wmi_parse_event(uint32_t eid, const uint8_t *payload, uint32_t
         log_event_line = 1u;
     }
     else if (event_id == QWIFI_WMI_VDEV_INSTALL_KEY_COMPLETE_EVENTID &&
-             len >= 24u &&
+             len >= 32u &&
              (qwifi_read_le32(payload + 4u) >> 16) == QWIFI_WMI_TAG_VDEV_INSTALL_KEY_COMPLETE_EVENT)
     {
-        uint32_t status = qwifi_read_le32(payload + 20u);
+        if (!g_qwifi_wmi_key_pending || (qwifi_read_le32(payload + 4u) & 0xffffu) < 24u ||
+            qwifi_read_le32(payload + 8u) != 0u || !qwifi_mac_eq6(payload + 12u, g_qwifi_connect_bssid) ||
+            qwifi_read_le32(payload + 20u) != g_qwifi_wmi_key_idx ||
+            qwifi_read_le32(payload + 24u) != g_qwifi_wmi_key_flags)
+            return;
+        uint32_t status = qwifi_read_le32(payload + 28u);
+#if QWIFI_WCN7850_DELAY_STA_START
+        if (g_qwifi_wmi_key_pending == 2u) {
+            g_qwifi_wmi_key_pending = 0u;
+            return;
+        }
+        if (!status) {
+            uint32_t slot = g_qwifi_wmi_key_flags == QWIFI_WMI_KEY_PAIRWISE ? 0u : g_qwifi_wmi_key_idx + 1u;
+            if (g_qwifi_wmi_key_cipher == QWIFI_WMI_CIPHER_AES_CCM)
+                qwifi_rx_key_confirmed(g_qwifi_wmi_key_idx, g_qwifi_wmi_key_flags, g_qwifi_wmi_key_rsc);
+            else if (slot < 5u)
+                g_qwifi_rx_key_mask &= ~(1u << slot);
+        }
+#endif
+        g_qwifi_wmi_key_pending = 0u;
+        g_qwifi_wmi_key_result = status ? -1 : 1;
         g_qwifi_wmi_install_key_done = (status == 0u) ? 1u : 0u;
         g_qwifi_wmi_last_cmd_status = status;
         terminal_print("[K:QWIFI] WMI install key complete status=");
@@ -12851,13 +14112,16 @@ static void qwifi_wmi_parse_event(uint32_t eid, const uint8_t *payload, uint32_t
     {
         uint32_t cmd_status = qwifi_read_le32(payload + 4u);
         g_qwifi_wmi_last_cmd_status = cmd_status;
+#if !QWIFI_WCN7850_DELAY_STA_START
         if (event_id == QWIFI_WMI_PEER_SET_PARAM_CMDID)
             g_qwifi_wmi_peer_routing_set = (cmd_status == 0u) ? 1u : 0u;
         else if (event_id == QWIFI_WMI_PEER_REORDER_QUEUE_SETUP_CMDID)
             g_qwifi_wmi_peer_reorder_last_status = cmd_status;
         else if (event_id == QWIFI_WMI_PEER_ASSOC_CMDID)
             g_qwifi_wmi_peer_assoc_done = (cmd_status == 0u) ? 1u : 0u;
-        else if (event_id == QWIFI_WMI_VDEV_INSTALL_KEY_CMDID)
+        else
+#endif
+        if (event_id == QWIFI_WMI_VDEV_INSTALL_KEY_CMDID)
             g_qwifi_wmi_install_key_done = (cmd_status == 0u) ? g_qwifi_wmi_install_key_done : 0u;
         terminal_print("[K:QWIFI] WMI cmd status id=");
         terminal_print_inline_hex64(event_id);
@@ -12876,6 +14140,11 @@ static void qwifi_wmi_parse_event(uint32_t eid, const uint8_t *payload, uint32_t
         terminal_flush_log();
     }
 
+#if QWIFI_WCN7850_DELAY_STA_START
+    if (g_qwifi_wmi_vdev_up &&
+        (event_id == QWIFI_WMI_DIAG_EVENTID || event_id == QWIFI_WMI_MGMT_RX_EVENTID))
+        log_event_line = 0u; /* Frame-specific handlers below still run. */
+#endif
     if (log_event_line)
     {
         terminal_print("[K:QWIFI] WMI event eid=");
@@ -12929,6 +14198,15 @@ static int qwifi_ce_send_frame(uint64_t bar0_base,
                                int need_credit_update,
                                const char *label)
 {
+    return qwifi_ce_send_frame_buffered(bar0_base, ce, eid, payload, payload_len,
+                                        need_credit_update, label, 0, 0u);
+}
+
+static int qwifi_ce_send_frame_buffered(uint64_t bar0_base, uint32_t ce, uint32_t eid,
+                                        const uint8_t *payload, uint32_t payload_len,
+                                        int need_credit_update, const char *label,
+                                        uint8_t *transport, uint32_t capacity)
+{
     qwifi_ce_pipe *pipe;
     qwifi_ce_src_desc *src;
     uint8_t *frame;
@@ -12938,13 +14216,14 @@ static int qwifi_ce_send_frame(uint64_t bar0_base,
     uint32_t ring_dwords;
     uint32_t idx;
     uint32_t src_base;
+    uint32_t next_wp;
     uint32_t htc_flags = 0;
     uint32_t ctrl_info = 0;
     int rc;
 
     if (ce >= QWIFI_CE_COUNT || eid >= QWIFI_HTC_MAX_EP)
         return 0;
-    if (payload_len + 8u > QWIFI_HTC_MAX_FRAME_BYTES)
+    if (payload_len > QWIFI_HTC_MAX_FRAME_BYTES - 8u || (payload_len && !payload))
         return 0;
 
     pipe = &g_qwifi_ce[ce];
@@ -12953,9 +14232,22 @@ static int qwifi_ce_send_frame(uint64_t bar0_base,
 
     frame_len = payload_len + 8u;
     clean_len = (frame_len + 3u) & ~3u;
-    frame = (uint8_t *)qwifi_alloc_zero_lowdma(clean_len);
-    if (!frame)
+    if ((transport && clean_len > capacity) ||
+        __atomic_exchange_n(&g_qwifi_ce_tx_busy[ce], 1u, __ATOMIC_ACQUIRE))
         return 0;
+    ring_dwords = qwifi_ce_ring_dwords(pipe->src_entries, QWIFI_CE_SRC_DESC_DWORDS);
+    if (pipe->src_wp >= ring_dwords || pipe->src_wp % QWIFI_CE_SRC_DESC_DWORDS)
+    {
+        __atomic_store_n(&g_qwifi_ce_tx_busy[ce], 0u, __ATOMIC_RELEASE);
+        terminal_print("[K:QWIFI] CE TX blocked: invalid source ring pointer");
+        terminal_flush_log();
+        return 0;
+    }
+    frame = transport ? transport : (uint8_t *)qwifi_alloc_zero_lowdma(clean_len);
+    if (!frame) {
+        __atomic_store_n(&g_qwifi_ce_tx_busy[ce], 0u, __ATOMIC_RELEASE);
+        return 0;
+    }
 
     if (need_credit_update)
         htc_flags |= QWIFI_HTC_FLAG_NEED_CREDIT_UPDATE;
@@ -12978,13 +14270,64 @@ static int qwifi_ce_send_frame(uint64_t bar0_base,
     src[idx].flags = 0u;
     asm_dma_clean_range(&src[idx], sizeof(src[idx]));
 
-    pipe->src_wp += QWIFI_CE_SRC_DESC_DWORDS;
-    if (pipe->src_wp >= ring_dwords)
-        pipe->src_wp = 0u;
+    if (g_qwifi_assoc_trace_active)
+    {
+        terminal_print("[K:QWIFI] ASSOC TRACE 04 descriptor clean pa=");
+        terminal_print_inline_hex64(frame_pa);
+        terminal_print(" idx=");
+        terminal_print_inline_hex64(idx);
+        terminal_flush_log();
+    }
 
-    src_base = qwifi_ce_reg_src(ce);
-    rc = qwifi_ath12k_write32_quiet(bar0_base, src_base + QWIFI_CE_R2_HP, pipe->src_wp);
-    rc |= qwifi_ce_shadow_write(bar0_base, pipe->src_shadow_idx, pipe->src_wp);
+    next_wp = pipe->src_wp + QWIFI_CE_SRC_DESC_DWORDS;
+    if (next_wp >= ring_dwords)
+        next_wp = 0u;
+
+    /* A configured shadow register replaces the direct doorbell, not a second
+     * notification after it. Avoid touching the target register unnecessarily. */
+#if QWIFI_CE_USE_SHADOW_REGS
+    if (pipe->src_shadow_idx != QWIFI_CE_SHADOW_INVALID)
+    {
+        if (g_qwifi_assoc_trace_active)
+        {
+            terminal_print("[K:QWIFI] ASSOC TRACE 05 before shadow doorbell hp=");
+            terminal_print_inline_hex64(next_wp);
+            terminal_flush_log();
+        }
+        rc = qwifi_ce_shadow_write(bar0_base, pipe->src_shadow_idx, next_wp);
+        if (g_qwifi_assoc_trace_active)
+        {
+            terminal_print("[K:QWIFI] ASSOC TRACE 06 shadow doorbell returned rc=");
+            terminal_print_inline_hex64((uint64_t)(int64_t)rc);
+            terminal_flush_log();
+        }
+    }
+    else
+#endif
+    {
+        src_base = qwifi_ce_reg_src(ce);
+        rc = qwifi_ath12k_write32_quiet(bar0_base, src_base + QWIFI_CE_R2_HP, next_wp);
+        if (g_qwifi_assoc_trace_active)
+        {
+            terminal_print("[K:QWIFI] ASSOC TRACE 06 direct doorbell returned rc=");
+            terminal_print_inline_hex64((uint64_t)(int64_t)rc);
+            terminal_flush_log();
+        }
+    }
+
+    if (rc == 0)
+        pipe->src_wp = next_wp;
+    else if (!transport)
+        pmem_free_pages(frame, qwifi_pages_for(clean_len));
+    __atomic_store_n(&g_qwifi_ce_tx_busy[ce], 0u, __ATOMIC_RELEASE);
+    if (transport)
+        return rc == 0;
+
+    if (g_qwifi_assoc_trace_active)
+    {
+        terminal_print("[K:QWIFI] ASSOC TRACE 07 leaving CE submission");
+        terminal_flush_log();
+    }
 
     terminal_print("[K:QWIFI] CE TX ");
     terminal_print(label ? label : "frame");
@@ -13001,7 +14344,7 @@ static int qwifi_ce_send_frame(uint64_t bar0_base,
     terminal_print(" idx=");
     terminal_print_inline_hex64(idx);
     terminal_print(" hp=");
-    terminal_print_inline_hex64(pipe->src_wp);
+    terminal_print_inline_hex64(next_wp);
     terminal_print(" rc=");
     terminal_print_inline_hex64((uint64_t)(int64_t)rc);
     terminal_flush_log();
@@ -13158,6 +14501,10 @@ static void qwifi_htt_try_peer_map(const uint8_t *payload, uint32_t len)
     w3 = qwifi_read_le32(payload + 12u);
     vdev_id = (w0 >> 8) & 0xFFu;
 
+#if QWIFI_WCN7850_DELAY_STA_START
+    if (!g_qwifi_wmi_peer_create_sent || !g_qwifi_connect_bssid_valid)
+        return;
+#endif
     mac[0] = (uint8_t)(w1 & 0xFFu);
     mac[1] = (uint8_t)((w1 >> 8) & 0xFFu);
     mac[2] = (uint8_t)((w1 >> 16) & 0xFFu);
@@ -13362,6 +14709,12 @@ static void qwifi_ce_parse_htc_frame(uint32_t ce, const uint8_t *buf, uint32_t l
         if (eid == g_qwifi_htc_htt_data_eid)
         {
             g_qwifi_htc_htt_rx_event_count++;
+#if QWIFI_WCN7850_DELAY_STA_START
+            if (app_payload_len >= 4u && buf[8] == 0x1du) {
+                qwifi_read_air_tx_stats(buf + 8, app_payload_len);
+                return;
+            }
+#endif
             if (app_payload_len > 0u)
             {
                 uint32_t kind = 0x20000000u;
@@ -13530,6 +14883,16 @@ static void qwifi_ce_poll_rx_pipe(uint64_t bar0_base, uint32_t ce)
 
         if (rx_idx < QWIFI_CE_MAX_RX_POST && pipe->rx_buf[rx_idx] && len <= pipe->buf_sz)
         {
+            if (g_qwifi_assoc_trace_active && ce == QWIFI_CE_WMI_CONTROL_RX &&
+                g_qwifi_assoc_rx_trace_count < 16u)
+            {
+                g_qwifi_assoc_rx_trace_count++;
+                terminal_print("[K:QWIFI] ASSOC TRACE RX before WMI buffer parse st=");
+                terminal_print_inline_hex64(status_idx);
+                terminal_print(" len=");
+                terminal_print_inline_hex64(len);
+                terminal_flush_log();
+            }
             asm_dma_invalidate_range(pipe->rx_buf[rx_idx], pipe->buf_sz);
             qwifi_ce_parse_htc_frame(ce, (const uint8_t *)pipe->rx_buf[rx_idx], len);
         }

@@ -13,6 +13,11 @@
 #error Only one explicitly selected extra CA is supported
 #endif
 #define TLS_WIRE_CAPACITY 32768u
+const uint8_t *knet_tls_builtin_ca_pem(size_t *size)
+{
+    *size = sizeof(dihos_tls_ca_pem);
+    return dihos_tls_ca_pem;
+}
 static mbedtls_ssl_context session;
 static mbedtls_ssl_config configuration;
 static mbedtls_x509_crt roots;

@@ -11,6 +11,19 @@ int knet_link_recv_frame(void *frame, uint32_t capacity, uint32_t *bytes);
 uint32_t knet_link_pending_frames(void);
 void knet_link_discard_pending_frames(void);
 int knet_link_is_hyperv(void);
+#if defined(KERNEL_ARCH_AA64)
+#define KNET_NATIVE_WIFI 1
+int knet_link_is_wifi(void);
+uint32_t knet_link_generation(void);
+int knet_link_background_enabled(void);
+#endif
+static inline int knet_link_is_polled(void)
+{
+#if defined(KNET_NATIVE_WIFI)
+    if (knet_link_is_wifi()) return 1;
+#endif
+    return knet_link_is_hyperv();
+}
 
 void knet_link_diag_print(void);
 

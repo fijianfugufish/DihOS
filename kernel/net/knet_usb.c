@@ -1,5 +1,10 @@
 #include "net/knet_usb.h"
 #include "net/knet_link.h"
+#if defined(KNET_NATIVE_WIFI)
+#include "wifi/kwifi.h"
+#include "net/knet_wifi.h"
+#include "pci/pci_kernel_nic_probe.h"
+#endif
 #include "system/kwork.h"
 #include "usb/usbh.h"
 #include "terminal/terminal_api.h"
@@ -106,6 +111,23 @@ static void knet_record_timeout(void)
 
 static uint64_t knet_now_ms(void);
 static uint32_t g_dhcp_xid = KNET_DHCP_XID;
+static uint16_t g_dhcp_discover_secs;
+#if defined(KNET_NATIVE_WIFI)
+static uint64_t g_wifi_discover_started;
+static int g_wifi_discover_unicast;
+static uint32_t g_wifi_rejected_hint_epoch;
+#endif
+
+static uint32_t dhcp_reply_wait_seconds(uint32_t attempt)
+{
+#if defined(KNET_NATIVE_WIFI)
+    if (knet_link_is_wifi())
+        return 2u << (attempt < 2u ? attempt : 2u);
+#else
+    (void)attempt;
+#endif
+    return 1u;
+}
 
 static uint8_t knet_fetch_cancelled(void)
 {
@@ -323,9 +345,27 @@ static void print_ip_inline(uint32_t ip)
     print_dec_inline(ip & 0xFFu);
 }
 
+static uint32_t g_auto_phase, g_auto_attempts;
+enum { DHCP_IDLE, DHCP_DISCOVER, DHCP_SELECT, DHCP_CONFIRM_PREVIOUS };
+static uint32_t g_auto_tx_ok, g_auto_rx_frames;
+static uint64_t g_auto_deadline, g_auto_renew, g_auto_dispatch;
+
 static int knet_refresh_link(void)
 {
-    g_knet.link_online = knet_link_online() ? 1u : 0u;
+    uint8_t online = knet_link_online() ? 1u : 0u;
+#if defined(KNET_NATIVE_WIFI)
+    static uint32_t generation;
+    if (generation != knet_link_generation()) {
+        generation = knet_link_generation();
+        memset(&g_knet, 0, sizeof(g_knet));
+        memset(g_dns_cache, 0, sizeof(g_dns_cache));
+        g_dns_cache_next = 0u;
+        g_auto_phase = 0u;
+        g_auto_renew = 0u;
+        g_auto_deadline = 0u;
+    }
+#endif
+    g_knet.link_online = online;
     if (!g_knet.link_online)
     {
         knet_copy(g_knet.detail, sizeof(g_knet.detail), "Ethernet offline");
@@ -387,7 +427,8 @@ static uint32_t build_udp_ipv4(uint8_t *out,
     return frame_len;
 }
 
-static uint32_t build_dhcp(uint8_t *out, uint8_t msg_type, uint32_t requested_ip, uint32_t server_id)
+static uint32_t build_dhcp(uint8_t *out, uint8_t msg_type, uint32_t requested_ip, uint32_t server_id,
+                           int unicast_reply)
 {
     uint32_t p = 0u;
     for (uint32_t i = 0u; i < 548u; ++i)
@@ -398,8 +439,8 @@ static uint32_t build_dhcp(uint8_t *out, uint8_t msg_type, uint32_t requested_ip
     out[2] = 6u;
     out[3] = 0u;
     put_be32(out + 4u, g_dhcp_xid);
-    put_be16(out + 8u, 0u);
-    put_be16(out + 10u, 0x8000u);
+    put_be16(out + 8u, g_dhcp_discover_secs);
+    put_be16(out + 10u, unicast_reply ? 0u : 0x8000u);
     for (uint32_t i = 0u; i < 6u; ++i)
         out[28u + i] = g_knet.mac[i];
     put_be32(out + 236u, KNET_DHCP_MAGIC);
@@ -461,9 +502,22 @@ typedef struct dhcp_parse_result
     uint32_t lease_seconds;
 } dhcp_parse_result;
 
-static uint32_t g_auto_phase, g_auto_attempts;
-static uint64_t g_auto_deadline, g_auto_renew, g_auto_dispatch;
 static dhcp_parse_result g_auto_offer;
+
+#if defined(KNET_NATIVE_WIFI)
+static uint32_t dhcp_wifi_previous(uint32_t epoch)
+{
+    if (!epoch || epoch == g_wifi_rejected_hint_epoch || !knet_link_is_wifi()) return 0u;
+    uint32_t previous = knet_wifi_previous_ipv4(g_knet.mac);
+    if (previous) {
+        pci_kernel_wifi_retry_data_tx(epoch);
+        terminal_print_inline("net: DHCP confirming previous address ");
+        print_ip_inline(previous);
+        terminal_print("");
+    }
+    return previous;
+}
+#endif
 
 
 static int parse_dhcp_packet(const uint8_t *frame, uint32_t len, dhcp_parse_result *out)
@@ -478,15 +532,21 @@ static int parse_dhcp_packet(const uint8_t *frame, uint32_t len, dhcp_parse_resu
         return -1;
     if (get_be16(frame + 12u) != KNET_ETH_TYPE_IPV4)
         return -1;
-    if ((frame[ip_off] >> 4) != 4u || frame[ip_off + 9u] != KNET_IP_PROTO_UDP)
+    if ((frame[ip_off] >> 4) != 4u || (frame[ip_off] & 15u) < 5u ||
+        frame[ip_off + 9u] != KNET_IP_PROTO_UDP || (get_be16(frame + ip_off + 6u) & 0x3fffu))
         return -1;
     udp_off = ip_off + ((uint32_t)(frame[ip_off] & 0x0Fu) * 4u);
-    if (udp_off + 8u + 240u > len)
+    uint32_t ip_end = ip_off + get_be16(frame + ip_off + 2u);
+    if (ip_end > len || udp_off + 8u + 240u > ip_end)
         return -1;
-    if (get_be16(frame + udp_off + 2u) != KNET_DHCP_CLIENT_PORT)
+    end = udp_off + get_be16(frame + udp_off + 4u);
+    if (end > ip_end || end < udp_off + 8u + 240u ||
+        get_be16(frame + udp_off) != KNET_DHCP_SERVER_PORT ||
+        get_be16(frame + udp_off + 2u) != KNET_DHCP_CLIENT_PORT)
         return -1;
     dhcp_off = udp_off + 8u;
-    if (frame[dhcp_off] != 2u || get_be32(frame + dhcp_off + 4u) != g_dhcp_xid)
+    if (frame[dhcp_off] != 2u || frame[dhcp_off + 1u] != 1u || frame[dhcp_off + 2u] != 6u ||
+        get_be32(frame + dhcp_off + 4u) != g_dhcp_xid || memcmp(frame + dhcp_off + 28u, g_knet.mac, 6))
         return -1;
     if (get_be32(frame + dhcp_off + 236u) != KNET_DHCP_MAGIC)
         return -1;
@@ -494,7 +554,6 @@ static int parse_dhcp_packet(const uint8_t *frame, uint32_t len, dhcp_parse_resu
     memset(out, 0, sizeof(*out));
     out->yiaddr = get_be32(frame + dhcp_off + 16u);
     opts = dhcp_off + 240u;
-    end = len;
     while (opts + 1u < end)
     {
         uint8_t opt = frame[opts++];
@@ -507,7 +566,7 @@ static int parse_dhcp_packet(const uint8_t *frame, uint32_t len, dhcp_parse_resu
             break;
         opt_len = frame[opts++];
         if (opts + opt_len > end)
-            break;
+            return -1;
         if (opt == 53u && opt_len >= 1u)
             out->msg_type = frame[opts];
         else if (opt == 54u && opt_len >= 4u)
@@ -524,18 +583,57 @@ static int parse_dhcp_packet(const uint8_t *frame, uint32_t len, dhcp_parse_resu
     return out->msg_type ? 0 : -1;
 }
 
-static int dhcp_send(uint8_t msg_type, uint32_t requested_ip, uint32_t server_id)
+static int dhcp_send(uint8_t msg_type, uint32_t requested_ip, uint32_t server_id, uint32_t attempt)
 {
     static const uint8_t bcast[6] = {0xFFu, 0xFFu, 0xFFu, 0xFFu, 0xFFu, 0xFFu};
     uint8_t dhcp[548];
-    uint32_t dhcp_len = build_dhcp(dhcp, msg_type, requested_ip, server_id);
+    int unicast_reply = 0;
+    if (msg_type == 1u)
+        g_dhcp_discover_secs = 0u;
+#if defined(KNET_NATIVE_WIFI)
+    unicast_reply = knet_link_is_wifi() && attempt < 2u;
+    if (knet_link_is_wifi() && msg_type == 1u) {
+        uint64_t now = knet_now_ms();
+        g_wifi_discover_unicast = unicast_reply;
+        if (attempt == 0u)
+            g_wifi_discover_started = now;
+        if (attempt == 1u)
+            pci_kernel_wifi_retry_data_tx(knet_wifi_epoch());
+        uint64_t elapsed = (now - g_wifi_discover_started) / 1000u;
+        /* A selecting REQUEST repeats the secs field of its DISCOVER. */
+        g_dhcp_discover_secs = (uint16_t)(elapsed > 65535u ? 65535u : elapsed);
+    }
+    if (msg_type == 3u && !server_id) {
+        g_dhcp_discover_secs = 0;
+        unicast_reply = 0;
+    } else if (msg_type == 3u && !g_wifi_discover_unicast)
+        unicast_reply = 0;
+#else
+    (void)attempt;
+#endif
+    uint32_t dhcp_len = build_dhcp(dhcp, msg_type, requested_ip, server_id, unicast_reply);
     uint32_t frame_len = build_udp_ipv4(g_tx, bcast, 0u, 0xFFFFFFFFu,
                                         KNET_DHCP_CLIENT_PORT, KNET_DHCP_SERVER_PORT,
                                         dhcp, (uint16_t)dhcp_len);
     return knet_link_send_frame(g_tx, frame_len);
 }
 
-static int dhcp_wait(uint8_t want_type, dhcp_parse_result *out, uint32_t rounds)
+#if defined(KNET_NATIVE_WIFI)
+static int dhcp_wifi_link_changed(uint32_t epoch)
+{
+    if (knet_link_online() && knet_link_is_wifi() && knet_wifi_epoch() == epoch)
+        return 0;
+    (void)knet_refresh_link();
+    knet_copy(g_knet.detail, sizeof(g_knet.detail), "Wi-Fi link changed during DHCP");
+    terminal_warn(g_knet.detail);
+    return 1;
+}
+#endif
+
+enum { DHCP_WAIT_LINK_CHANGED = -2, DHCP_WAIT_NAK = -3 };
+
+static int dhcp_wait(uint8_t want_type, dhcp_parse_result *out, uint32_t rounds, uint32_t wifi_epoch,
+                     uint32_t expected_ip, uint32_t expected_server)
 {
     uint32_t frames = 0u;
     uint32_t ipv4 = 0u;
@@ -554,12 +652,28 @@ static int dhcp_wait(uint8_t want_type, dhcp_parse_result *out, uint32_t rounds)
     uint32_t scanned = 0u;
     uint64_t wait_started = knet_now_ms();
     uint64_t deadline = wait_started + (uint64_t)(rounds ? rounds : 1u) * 1000u;
+#if defined(KNET_NATIVE_WIFI)
+    uint64_t next_auth_poll = wait_started;
+#else
+    (void)wifi_epoch;
+#endif
 
     /* Synthetic receive is nonblocking: empty polls must not consume the USB
      * poll budget before a response has had time to arrive. The wall-clock
      * deadline and cancellation still bound every wait. */
-    while (!knet_fetch_cancelled() && knet_now_ms() < deadline && (knet_link_is_hyperv() || scanned < 256u))
+    while (!knet_fetch_cancelled() && (knet_link_is_polled() || scanned < 256u))
     {
+        uint64_t now = knet_now_ms();
+        if (now >= deadline) break;
+#if defined(KNET_NATIVE_WIFI)
+        /* A synchronous DHCP command can own the UI core for several seconds.
+         * Service firmware control events and EAPOL rekeys as well as data RX. */
+        if (wifi_epoch && now >= next_auth_poll) {
+            next_auth_poll = now + 20u;
+            kwifi_poll_native_auth();
+            if (dhcp_wifi_link_changed(wifi_epoch)) return DHCP_WAIT_LINK_CHANGED;
+        }
+#endif
         uint32_t got = 0u;
         uint8_t from_pending = knet_link_pending_frames() ? 1u : 0u;
         ++scanned;
@@ -570,11 +684,12 @@ static int dhcp_wait(uint8_t want_type, dhcp_parse_result *out, uint32_t rounds)
             last_len = got;
             if (got >= 14u)
                 last_eth = get_be16(g_rx + 12u);
+            if (got >= 14u + 20u && last_eth == KNET_ETH_TYPE_IPV4 && (g_rx[14u] >> 4) == 4u)
+                ++ipv4;
             if (got >= 14u + 20u + 8u && last_eth == KNET_ETH_TYPE_IPV4 &&
                 (g_rx[14u] >> 4) == 4u && g_rx[23u] == KNET_IP_PROTO_UDP)
             {
                 uint32_t udp_off = 14u + ((uint32_t)(g_rx[14u] & 0x0Fu) * 4u);
-                ipv4++;
                 udp++;
                 last_src_ip = get_be32(g_rx + 26u);
                 if (udp_off + 8u <= got)
@@ -595,13 +710,19 @@ static int dhcp_wait(uint8_t want_type, dhcp_parse_result *out, uint32_t rounds)
                     }
                 }
             }
-            if (parse_dhcp_packet(g_rx, got, &r) == 0 && r.msg_type == want_type)
-            {
-                *out = r;
-                return 0;
-            }
-            if (parse_dhcp_packet(g_rx, got, &r) == 0)
+            if (parse_dhcp_packet(g_rx, got, &r) == 0) {
                 type_seen = r.msg_type;
+                int server_ok = r.server_id && (!expected_server || r.server_id == expected_server);
+                if (r.msg_type == 6u && want_type == 5u && server_ok) return DHCP_WAIT_NAK;
+                if (r.msg_type == want_type && server_ok && r.yiaddr &&
+                    (!expected_ip || r.yiaddr == expected_ip)) {
+#if defined(KNET_NATIVE_WIFI)
+                    if (wifi_epoch && dhcp_wifi_link_changed(wifi_epoch)) return DHCP_WAIT_LINK_CHANGED;
+#endif
+                    *out = r;
+                    return 0;
+                }
+            }
         }
         if (!from_pending)
             ++usb_polls;
@@ -700,7 +821,7 @@ static int arp_resolve(uint32_t target_ip, uint8_t out_mac[6], uint32_t rounds)
     if (arp_send_request(target_ip) != 0)
         return -1;
     retry_at = knet_now_ms() + 500u;
-    while (!knet_fetch_cancelled() && knet_now_ms() < deadline && (knet_link_is_hyperv() || scanned < 256u))
+    while (!knet_fetch_cancelled() && knet_now_ms() < deadline && (knet_link_is_polled() || scanned < 256u))
     {
         uint32_t got = 0u;
         uint8_t from_pending = knet_link_pending_frames() ? 1u : 0u;
@@ -722,10 +843,11 @@ static int arp_resolve(uint32_t target_ip, uint8_t out_mac[6], uint32_t rounds)
 
 static int knet_dhcp_locked(uint32_t rounds)
 {
-    dhcp_parse_result offer;
+    dhcp_parse_result offer = {0};
     dhcp_parse_result ack;
     uint8_t offer_received = 0u;
     uint8_t ack_received = 0u;
+    uint32_t wifi_epoch = 0u;
 
     if (rounds == 0u)
         rounds = 4u;
@@ -743,6 +865,9 @@ static int knet_dhcp_locked(uint32_t rounds)
         return -1;
     }
 
+#if defined(KNET_NATIVE_WIFI)
+    if (knet_link_is_wifi()) wifi_epoch = knet_wifi_epoch();
+#endif
     g_dhcp_xid = KNET_DHCP_XID ^ (uint32_t)knet_now_ms();
     if (knet_link_prepare_receive() != 0)
     {
@@ -750,18 +875,34 @@ static int knet_dhcp_locked(uint32_t rounds)
         terminal_warn(g_knet.detail);
         return -1;
     }
-    terminal_success("net: Ethernet receive path ready");
+    terminal_success("net: link receive path ready");
 
+#if defined(KNET_NATIVE_WIFI)
+    uint32_t previous = dhcp_wifi_previous(wifi_epoch);
+    if (previous) {
+        /* The previous address is a hint. All configuration comes from the
+         * server's fresh acknowledgment, including the address itself. */
+        if (dhcp_send(3u, previous, 0u, 0u) == 0) {
+            int result = dhcp_wait(5u, &ack, dhcp_reply_wait_seconds(0), wifi_epoch, previous, 0u);
+            if (result == DHCP_WAIT_LINK_CHANGED) return -1;
+            if (result == DHCP_WAIT_NAK) g_wifi_rejected_hint_epoch = wifi_epoch;
+            if (!result) goto lease_confirmed;
+        }
+        ++g_dhcp_xid;
+    }
+#endif
     for (uint32_t attempt = 0u; attempt < rounds && !knet_fetch_cancelled(); ++attempt)
     {
         terminal_print("net: DHCP discover");
-        if (dhcp_send(1u, 0u, 0u) != 0)
+        if (dhcp_send(1u, 0u, 0u, attempt) != 0)
         {
             knet_copy(g_knet.detail, sizeof(g_knet.detail), "DHCP discover transmit failed");
             terminal_warn(g_knet.detail);
             return -1;
         }
-        if (dhcp_wait(2u, &offer, 1u) == 0)
+        int result = dhcp_wait(2u, &offer, dhcp_reply_wait_seconds(attempt), wifi_epoch, 0u, 0u);
+        if (result == DHCP_WAIT_LINK_CHANGED) return -1;
+        if (result == 0)
         {
             offer_received = 1u;
             break;
@@ -781,13 +922,17 @@ static int knet_dhcp_locked(uint32_t rounds)
 
     for (uint32_t attempt = 0u; attempt < rounds && !knet_fetch_cancelled(); ++attempt)
     {
-        if (dhcp_send(3u, offer.yiaddr, offer.server_id) != 0)
+        if (dhcp_send(3u, offer.yiaddr, offer.server_id, attempt) != 0)
         {
             knet_copy(g_knet.detail, sizeof(g_knet.detail), "DHCP request transmit failed");
             terminal_warn(g_knet.detail);
             return -1;
         }
-        if (dhcp_wait(5u, &ack, 1u) == 0)
+        int result = dhcp_wait(5u, &ack, dhcp_reply_wait_seconds(attempt), wifi_epoch,
+                               offer.yiaddr, offer.server_id);
+        if (result == DHCP_WAIT_LINK_CHANGED) return -1;
+        if (result == DHCP_WAIT_NAK) break;
+        if (result == 0)
         {
             ack_received = 1u;
             break;
@@ -797,9 +942,13 @@ static int knet_dhcp_locked(uint32_t rounds)
     {
         knet_copy(g_knet.detail, sizeof(g_knet.detail), "DHCP ack timeout");
         terminal_warn(g_knet.detail);
+        knet_link_diag_print();
         return -1;
     }
 
+#if defined(KNET_NATIVE_WIFI)
+lease_confirmed:
+#endif
     g_knet.ip = ack.yiaddr ? ack.yiaddr : offer.yiaddr;
     g_knet.mask = ack.mask ? ack.mask : offer.mask;
     g_knet.router = ack.router ? ack.router : offer.router;
@@ -948,6 +1097,9 @@ static int knet_usb_request_url(const char *url, uint32_t max_bytes,
     if (max_bytes > (g_fetch_output ? g_fetch_capacity : 65536u))
         max_bytes = g_fetch_output ? g_fetch_capacity : 65536u;
     g_fetch_phase="DHCP/link";g_fetch_tcp_packets=g_fetch_noncontiguous=0;
+#if defined(KNET_NATIVE_WIFI)
+    if (knet_refresh_link() != 0) return -1;
+#endif
     reused_configuration = g_knet.configured;
     if (!g_knet.configured && knet_dhcp_locked(4u) != 0)
         return -1;
@@ -1085,7 +1237,7 @@ static int knet_usb_request_url(const char *url, uint32_t max_bytes,
         uint64_t dns_deadline = knet_now_ms() + 8000u;
         uint64_t dns_retry_at = knet_now_ms() + 1000u;
         uint32_t dns_retries = 0u;
-        while (!knet_fetch_cancelled() && knet_now_ms() < dns_deadline && !server_ip && (knet_link_is_hyperv() || dns_scanned < 1024u))
+        while (!knet_fetch_cancelled() && knet_now_ms() < dns_deadline && !server_ip && (knet_link_is_polled() || dns_scanned < 1024u))
         {
             uint32_t got = 0u;
             uint32_t ip_off = 14u;
@@ -1262,7 +1414,7 @@ static int knet_usb_request_url(const char *url, uint32_t max_bytes,
     uint64_t tcp_deadline = knet_now_ms() + 8000u;
     uint64_t tcp_retry_at = knet_now_ms() + 1000u;
     uint32_t tcp_retries = 0u;
-    while (!knet_fetch_cancelled() && knet_now_ms() < tcp_deadline && (knet_link_is_hyperv() || tcp_scanned < 1024u))
+    while (!knet_fetch_cancelled() && knet_now_ms() < tcp_deadline && (knet_link_is_polled() || tcp_scanned < 1024u))
     {
         tcp_packet packet;
         uint8_t ok;
@@ -1413,7 +1565,7 @@ static int knet_usb_request_url(const char *url, uint32_t max_bytes,
         /* Synthetic receive can return thousands of empty polls within one
          * network round trip. Bound TLS by time, not polling speed. */
         for (uint32_t guard = 0u; !knet_fetch_cancelled() &&
-             knet_now_ms() < tls_deadline && (knet_link_is_hyperv() || guard < 8192u); ++guard)
+             knet_now_ms() < tls_deadline && (knet_link_is_polled() || guard < 8192u); ++guard)
         {
             unsigned state = br_ssl_engine_current_state(&g_tls_client.eng);
             size_t tls_len = 0u;
@@ -1616,7 +1768,7 @@ static int knet_usb_request_url(const char *url, uint32_t max_bytes,
     uint32_t http_polls = 0u;
     uint32_t http_scanned = 0u;
     uint64_t http_deadline = knet_now_ms() + 30000u;
-    while (!knet_fetch_cancelled() && knet_now_ms() < http_deadline && (knet_link_is_hyperv() || http_scanned < 4096u))
+    while (!knet_fetch_cancelled() && knet_now_ms() < http_deadline && (knet_link_is_polled() || http_scanned < 4096u))
     {
         tcp_packet packet;
         uint8_t ok;
@@ -1725,7 +1877,11 @@ int knet_usb_fetch_request_headers(const char *url, const char *method,
     g_fetch_truncated = 0u;
     g_fetch_cancelled = cancelled;
     g_fetch_deadline = knet_now_ms() + (uint64_t)(timeout_ms ? timeout_ms : 45000u);
-    if (!knet_link_is_hyperv()) usbh_background_network_set(1u);
+#if defined(KNET_NATIVE_WIFI)
+    (void)knet_refresh_link();
+#endif
+    int use_usb_background = !knet_link_is_polled();
+    if (use_usb_background) usbh_background_network_set(1u);
     terminal_print("net: request begin");
     terminal_flush_log();
     rc = knet_usb_request_url(url, capacity, method, body, body_size, content_type,headers,header_bytes);
@@ -1754,7 +1910,7 @@ int knet_usb_fetch_request_headers(const char *url, const char *method,
     g_fetch_cancelled = 0;
     g_stream_stopped=0;
     g_fetch_deadline = 0u;
-    if (!knet_link_is_hyperv()) usbh_background_network_set(0u);
+    if (use_usb_background) usbh_background_network_set(0u);
     __atomic_store_n(&g_fetch_busy, 0u, __ATOMIC_RELEASE);
     terminal_flush_log();
     return was_cancelled ? -3 : (timed_out ? -4 : rc);
@@ -1780,6 +1936,24 @@ int knet_usb_dhcp(uint32_t rounds)
 {
     uint32_t expected=0;
     if (!__atomic_compare_exchange_n(&g_fetch_busy,&expected,1,0,__ATOMIC_ACQ_REL,__ATOMIC_ACQUIRE)) return -2;
+#if defined(KNET_NATIVE_WIFI)
+    if (!knet_link_online() && kwifi_native_auth_pending()) {
+        terminal_print("net: waiting for Wi-Fi authorization before DHCP");
+        /* The supplicant enforces its own inactivity timeout. Bound this
+         * manual command as well if the exchange keeps making slow progress. */
+        uint64_t deadline = knet_now_ms() + 180000u;
+        while (kwifi_native_auth_pending() && knet_now_ms() < deadline) {
+            knet_link_checkpoint();
+            kwifi_poll_native_auth();
+            if (knet_link_online()) break;
+        }
+        if (!knet_link_online()) {
+            terminal_warn(kwifi_current_status());
+            __atomic_store_n(&g_fetch_busy,0,__ATOMIC_RELEASE);
+            return -1;
+        }
+    }
+#endif
     int rc=knet_dhcp_locked(rounds);
     __atomic_store_n(&g_fetch_busy,0,__ATOMIC_RELEASE);
     return rc;
@@ -1793,6 +1967,13 @@ static void knet_idle_arp(void)
         if (knet_receive_frame(g_rx,sizeof(g_rx),&got)) break;
 }
 
+static void knet_auto_dhcp_send(void)
+{
+    int rc = g_auto_phase == DHCP_DISCOVER ? dhcp_send(1,0,0,g_auto_attempts) :
+                                 dhcp_send(3,g_auto_offer.yiaddr,g_auto_offer.server_id,g_auto_attempts);
+    if (!rc) ++g_auto_tx_ok;
+}
+
 /* One resumable state-machine step. The ordinary fetch lock also protects the
  * NIC rings and shared DHCP/DNS/TCP buffers against app/terminal requests. */
 static void knet_auto_step(void *ctx)
@@ -1801,32 +1982,56 @@ static void knet_auto_step(void *ctx)
     uint32_t expected=0, got=0;
     uint64_t now=dihos_time_monotonic_ms();
     if (!__atomic_compare_exchange_n(&g_fetch_busy,&expected,1,0,__ATOMIC_ACQ_REL,__ATOMIC_ACQUIRE)) return;
-    if (!knet_link_online()) {
+    if (knet_refresh_link() != 0) {
         g_knet.link_online=g_knet.configured=g_knet.router_mac_valid=0;
         g_auto_phase=0; g_auto_deadline=now+1000;
         knet_copy(g_knet.detail,sizeof(g_knet.detail),"Ethernet disconnected; waiting for link");
         goto done;
     }
-    g_knet.link_online=1;
-    (void)knet_link_get_mac(g_knet.mac);
+#if defined(KNET_NATIVE_WIFI)
+    if (!knet_link_is_polled()) goto done;
+#endif
     if (g_knet.configured && !g_auto_phase && (!g_auto_renew || now < g_auto_renew)) { knet_idle_arp(); goto done; }
     if (!g_auto_phase && now >= g_auto_deadline) {
         g_dhcp_xid=KNET_DHCP_XID^(uint32_t)now;
-        g_auto_phase=1; g_auto_attempts=0;
+        g_auto_phase=DHCP_DISCOVER; g_auto_attempts=0;
+        g_auto_tx_ok=0; g_auto_rx_frames=0;
         knet_copy(g_knet.detail,sizeof(g_knet.detail),"DHCP discovering");
-        (void)dhcp_send(1,0,0); g_auto_deadline=now+1000;
+#if defined(KNET_NATIVE_WIFI)
+        if (!g_knet.configured && knet_link_is_wifi()) {
+            uint32_t previous = dhcp_wifi_previous(knet_wifi_epoch());
+            if (previous) {
+                memset(&g_auto_offer, 0, sizeof(g_auto_offer));
+                g_auto_offer.yiaddr = previous;
+                g_auto_phase = DHCP_CONFIRM_PREVIOUS;
+                knet_copy(g_knet.detail,sizeof(g_knet.detail),"DHCP confirming previous address");
+            }
+        }
+#endif
+        knet_auto_dhcp_send(); g_auto_deadline=now+1000u*dhcp_reply_wait_seconds(g_auto_attempts);
     }
     for (uint32_t i=0;i<32 && g_auto_phase;++i) {
         dhcp_parse_result reply;
         if (knet_receive_frame(g_rx,sizeof(g_rx),&got)) break;
+        ++g_auto_rx_frames;
         if (parse_dhcp_packet(g_rx,got,&reply)) continue;
-        if (reply.msg_type == 6) { g_knet.configured=0; g_auto_phase=0; g_auto_deadline=now+1000; break; }
-        if (g_auto_phase == 1 && reply.msg_type == 2) {
-            g_auto_offer=reply; g_auto_phase=2; g_auto_attempts=0;
-            (void)dhcp_send(3,reply.yiaddr,reply.server_id); g_auto_deadline=now+1000;
-        } else if (g_auto_phase == 2 && reply.msg_type == 5) {
-            if (reply.server_id && reply.server_id != g_auto_offer.server_id) continue;
-            g_knet.ip=reply.yiaddr ? reply.yiaddr : g_auto_offer.yiaddr;
+        if (reply.msg_type == 6 && reply.server_id) {
+#if defined(KNET_NATIVE_WIFI)
+            if (g_auto_phase == DHCP_CONFIRM_PREVIOUS) {
+                g_wifi_rejected_hint_epoch = knet_wifi_epoch();
+                g_auto_deadline = now;
+                break;
+            }
+#endif
+            g_knet.configured=0; g_auto_phase=DHCP_IDLE; g_auto_deadline=now+1000; break;
+        }
+        if (g_auto_phase == DHCP_DISCOVER && reply.msg_type == 2 && reply.server_id && reply.yiaddr) {
+            g_auto_offer=reply; g_auto_phase=DHCP_SELECT; g_auto_attempts=0;
+            knet_auto_dhcp_send(); g_auto_deadline=now+1000u*dhcp_reply_wait_seconds(g_auto_attempts);
+        } else if ((g_auto_phase == DHCP_SELECT || g_auto_phase == DHCP_CONFIRM_PREVIOUS) && reply.msg_type == 5) {
+            if (!reply.server_id || reply.yiaddr != g_auto_offer.yiaddr ||
+                (g_auto_offer.server_id && reply.server_id != g_auto_offer.server_id)) continue;
+            g_knet.ip=reply.yiaddr;
             g_knet.mask=reply.mask ? reply.mask : g_auto_offer.mask;
             g_knet.router=reply.router ? reply.router : g_auto_offer.router;
             g_knet.dns=reply.dns ? reply.dns : g_auto_offer.dns;
@@ -1835,16 +2040,35 @@ static void knet_auto_step(void *ctx)
             uint32_t lease=reply.lease_seconds ? reply.lease_seconds : 3600;
             g_auto_renew=now+(uint64_t)lease*500; /* reacquire at T1, outside active requests */
             g_auto_phase=0;
-            knet_copy(g_knet.detail,sizeof(g_knet.detail),"DHCP configured (Hyper-V)");
+            knet_copy(g_knet.detail,sizeof(g_knet.detail),knet_link_is_hyperv() ? "DHCP configured (Hyper-V)" : "DHCP configured (Wi-Fi)");
         }
     }
-    if (g_auto_phase && now >= g_auto_deadline) {
+    if (g_auto_phase == DHCP_CONFIRM_PREVIOUS && now >= g_auto_deadline) {
+        ++g_dhcp_xid;
+        g_auto_phase = DHCP_DISCOVER;
+        g_auto_attempts = 0;
+        knet_copy(g_knet.detail,sizeof(g_knet.detail),"DHCP discovering");
+        knet_auto_dhcp_send();
+        g_auto_deadline = now + 1000u * dhcp_reply_wait_seconds(0);
+    } else if (g_auto_phase && now >= g_auto_deadline) {
         if (++g_auto_attempts >= 4) {
+#if defined(KNET_NATIVE_WIFI)
+            if (knet_link_is_wifi()) {
+                terminal_print_inline(g_auto_phase == 1 ? "[K:WIFI] DHCP waiting for OFFER" :
+                                                          "[K:WIFI] DHCP waiting for ACK");
+                terminal_print_inline(" driver accepted sends=");
+                terminal_print_inline_hex32(g_auto_tx_ok);
+                terminal_print_inline(" received ARP/IPv4 frames=");
+                terminal_print_inline_hex32(g_auto_rx_frames);
+                terminal_print("");
+                knet_link_diag_print();
+            }
+#endif
             g_auto_phase=0; g_knet.configured=0; g_auto_deadline=now+30000;
             knet_copy(g_knet.detail,sizeof(g_knet.detail),"DHCP timed out; retrying in 30 seconds");
         } else {
-            (void)dhcp_send(g_auto_phase == 1 ? 1 : 3,g_auto_offer.yiaddr,g_auto_offer.server_id);
-            g_auto_deadline=now+1000;
+            knet_auto_dhcp_send();
+            g_auto_deadline=now+1000u*dhcp_reply_wait_seconds(g_auto_attempts);
         }
     }
 done:
@@ -1853,7 +2077,15 @@ done:
 
 void knet_usb_background_poll(void)
 {
+#if defined(KNET_NATIVE_WIFI)
+    /* The UI's core-0 network continuation owns this poll. Authentication
+     * can progress before the controlled port becomes available to DHCP. */
+    if (!knet_link_is_hyperv())
+        kwifi_poll_native_auth();
+    if (!knet_link_background_enabled()) return;
+#else
     if (!knet_link_is_hyperv()) return;
+#endif
     uint64_t now=dihos_time_monotonic_ms();
     if (now < g_auto_dispatch) return;
     g_auto_dispatch=now+50;

@@ -2740,6 +2740,10 @@ static int dihos_cmd_wifi_connect(dihos_shell_stage *stage)
 
     if (automate)
     {
+#if defined(__aarch64__)
+        if (username && username[0])
+            (void)kwifi_set_supplicant_ready(1u);
+#endif
         for (uint32_t i = 0u; i < 4u; ++i)
             (void)kwifi_poll_connection(8u);
 
@@ -2755,6 +2759,7 @@ static int dihos_cmd_wifi_connect(dihos_shell_stage *stage)
 
 static int dihos_cmd_wifi_current(dihos_shell_stage *stage)
 {
+    kwifi_poll_native_auth();
     const char *ssid = kwifi_current_ssid();
     const char *username = kwifi_current_username();
     const char *status = kwifi_current_status();

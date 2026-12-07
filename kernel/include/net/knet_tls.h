@@ -3,6 +3,7 @@
 #include <stddef.h>
 /* Core-0 transport-owned TLS engine. No app pointers or socket operations. */
 int knet_tls_begin(const char* host);
+const uint8_t *knet_tls_builtin_ca_pem(size_t *size);
 void knet_tls_end(void);
 int knet_tls_handshake(void); /* 0=complete, 1=needs transport, negative=failure */
 int knet_tls_authenticated(void);

@@ -371,18 +371,40 @@ void kwifi_md4(const uint8_t *data, uint32_t len, uint8_t out[16])
     md4_final(&ctx, out);
 }
 
-void kwifi_mschapv2_nt_password_hash(const char *password, uint8_t out[16])
+int kwifi_mschapv2_nt_password_hash(const char *password, uint8_t out[16])
 {
-    uint8_t unicode[256];
-    uint32_t pass_len = kcstr_len_cap(password, 128u);
-
-    for (uint32_t i = 0u; i < pass_len; ++i)
-    {
-        unicode[i * 2u] = (uint8_t)password[i];
-        unicode[i * 2u + 1u] = 0u;
+    uint8_t unicode[512];
+    const uint8_t *p = (const uint8_t *)password;
+    uint32_t used = 0;
+    if (!out) return -1;
+    kzero(out, 16);
+    if (!p) return -1;
+    while (*p) {
+        uint32_t cp = *p++;
+        unsigned tail = 0, minimum = 0;
+        if (cp >= 0xf0 && cp <= 0xf4) { cp &= 7; tail = 3; minimum = 0x10000; }
+        else if (cp >= 0xe0 && cp <= 0xef) { cp &= 15; tail = 2; minimum = 0x800; }
+        else if (cp >= 0xc2 && cp <= 0xdf) { cp &= 31; tail = 1; minimum = 0x80; }
+        else if (cp >= 0x80) return -1;
+        while (tail--) {
+            if ((*p & 0xc0) != 0x80) return -1;
+            cp = (cp << 6) | (*p++ & 63u);
+        }
+        if (cp < minimum || cp > 0x10ffff || (cp >= 0xd800 && cp <= 0xdfff))
+            return -1;
+        if (used + (cp >= 0x10000 ? 4u : 2u) > sizeof(unicode)) return -1;
+        if (cp >= 0x10000) {
+            cp -= 0x10000;
+            uint32_t high = 0xd800 | (cp >> 10);
+            unicode[used++] = (uint8_t)high;
+            unicode[used++] = (uint8_t)(high >> 8);
+            cp = 0xdc00 | (cp & 0x3ff);
+        }
+        unicode[used++] = (uint8_t)cp;
+        unicode[used++] = (uint8_t)(cp >> 8);
     }
-
-    kwifi_md4(unicode, pass_len * 2u, out);
+    kwifi_md4(unicode, used, out);
+    return 0;
 }
 
 static const uint8_t kwifi_des_ip[64] = {
@@ -629,6 +651,14 @@ void kwifi_mschapv2_challenge_hash(const uint8_t peer_challenge[16],
     sha1_init(&ctx);
     sha1_update(&ctx, peer_challenge, 16u);
     sha1_update(&ctx, authenticator_challenge, 16u);
+    /* RFC 2759 8.2 omits only the DOMAIN\ prefix. A UPN keeps its realm. */
+    for (uint32_t i = 0; i < username_len; ++i) {
+        if (username[i] == '\\') {
+            username += i + 1;
+            username_len -= i + 1;
+            break;
+        }
+    }
     if (username && username_len)
         sha1_update(&ctx, (const uint8_t *)username, username_len);
     sha1_final(&ctx, digest);
@@ -654,7 +684,7 @@ void kwifi_mschapv2_challenge_response(const uint8_t challenge[8],
     kwifi_des_encrypt_7byte_key(challenge, z_hash + 14u, out + 16u);
 }
 
-void kwifi_mschapv2_generate_nt_response(const uint8_t authenticator_challenge[16],
+int kwifi_mschapv2_generate_nt_response(const uint8_t authenticator_challenge[16],
                                          const uint8_t peer_challenge[16],
                                          const char *username,
                                          const char *password,
@@ -664,14 +694,14 @@ void kwifi_mschapv2_generate_nt_response(const uint8_t authenticator_challenge[1
     uint8_t nt_hash[16];
 
     if (!out)
-        return;
+        return -1;
     kzero(out, 24u);
-    if (!authenticator_challenge || !peer_challenge)
-        return;
+    if (!authenticator_challenge || !peer_challenge || kwifi_mschapv2_nt_password_hash(password, nt_hash))
+        return -1;
 
     kwifi_mschapv2_challenge_hash(peer_challenge, authenticator_challenge, username, challenge);
-    kwifi_mschapv2_nt_password_hash(password, nt_hash);
     kwifi_mschapv2_challenge_response(challenge, nt_hash, out);
+    return 0;
 }
 
 void kwifi_mschapv2_generate_authenticator_response(const char *password,
@@ -705,7 +735,7 @@ void kwifi_mschapv2_generate_authenticator_response(const char *password,
     if (!nt_response || !peer_challenge || !authenticator_challenge)
         return;
 
-    kwifi_mschapv2_nt_password_hash(password, nt_hash);
+    if (kwifi_mschapv2_nt_password_hash(password, nt_hash)) return;
     kwifi_mschapv2_hash_nt_password_hash(nt_hash, nt_hash_hash);
 
     sha1_init(&ctx);

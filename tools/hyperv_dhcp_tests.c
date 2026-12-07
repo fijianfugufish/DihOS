@@ -16,16 +16,18 @@ static uint32_t wire_sum(const uint8_t *p,uint32_t n,uint32_t sum) {
     while (sum>>16) sum=(sum&65535)+(sum>>16);
     return sum;
 }
-void knet_link_diag_print(void) {}
 static uint8_t fixture_mac[6]={2,1,2,3,4,5};
 uint64_t dihos_time_monotonic_ms(void) { return now; }
+#ifndef QWIFI_LINK_TEST
+void knet_link_diag_print(void) {}
 int knet_link_is_hyperv(void) { return 1; }
 uint32_t knet_link_online(void) { return online; }
 int knet_link_get_mac(uint8_t mac[6]) { memcpy(mac,fixture_mac,6);return 0; }
+#endif
 #ifdef HYPERV_TLS_TEST
 static int tls_fixture_send(const void *data,uint32_t n);
 #endif
-int knet_link_send_frame(const void *data,uint32_t n)
+static int fixture_dhcp_send(const void *data,uint32_t n)
 {
     const uint8_t *p=data; ++sent;
 #ifdef HYPERV_TLS_TEST
@@ -53,7 +55,7 @@ int knet_link_send_frame(const void *data,uint32_t n)
     reply_lengths[slot]=build_udp_ipv4(reply_frames[slot],fixture_mac,0x0a000001,0xffffffff,67,68,bootp,240+sizeof(options));
     return 0;
 }
-int knet_link_recv_frame(void *p,uint32_t cap,uint32_t *n) {
+static int fixture_dhcp_receive(void *p,uint32_t cap,uint32_t *n) {
     if (!reply_count || delay_polls) { if (delay_polls) --delay_polls; ++empty_polls; ++now; *n=0;return 1; }
     *n=reply_lengths[reply_head];assert(cap>=*n);memcpy(p,reply_frames[reply_head],*n);
     reply_head=(reply_head+1)%4;--reply_count;return 0;
@@ -61,10 +63,14 @@ int knet_link_recv_frame(void *p,uint32_t cap,uint32_t *n) {
 int kwork_submit(kwork_fn fn,void *ctx,uint32_t flags,uint32_t *out) { (void)fn;(void)ctx;(void)flags;*out=1;return 0; }
 uint32_t kwork_status(uint32_t job) { (void)job;return KWORK_STATUS_DONE; }
 uint64_t dihos_time_ticks(void) { return now*DIHOS_TIME_TICKS_PER_SECOND/1000; }
+#ifndef QWIFI_LINK_TEST
+int knet_link_send_frame(const void *data,uint32_t n) { return fixture_dhcp_send(data,n); }
+int knet_link_recv_frame(void *p,uint32_t cap,uint32_t *n) { return fixture_dhcp_receive(p,cap,n); }
 uint32_t knet_link_pending_frames(void) { return reply_count; }
 void knet_link_discard_pending_frames(void) { reply_count=0; }
 int knet_link_prepare_receive(void) { return online ? 0:-1; }
 void knet_link_get_status(knet_link_status *s) { memset(s,0,sizeof(*s));s->online=(uint8_t)online;memcpy(s->mac,fixture_mac,6); }
+#endif
 void asm_dma_invalidate_range(const void *p,uint64_t n) { (void)p;(void)n; }
 #undef terminal_print
 #undef terminal_print_inline
@@ -80,7 +86,7 @@ void terminal_warn(const char *s) { (void)s; }
 void terminal_success(const char *s) { (void)s; }
 void terminal_print_inline_hex32(uint32_t v) { (void)v; }
 void terminal_flush_log(void) {}
-#ifndef HYPERV_TLS_TEST
+#if !defined(HYPERV_TLS_TEST) && !defined(QWIFI_LINK_TEST)
 int main(void)
 {
     knet_auto_step(0);
@@ -98,11 +104,11 @@ int main(void)
     /* Regression: 500 empty nonblocking polls must not terminate a 1s wait. */
     now=50000; delay_polls=500; empty_polls=0;
     dhcp_parse_result delayed;
-    assert(!dhcp_send(1,0,0) && !dhcp_wait(2,&delayed,1));
+    assert(!dhcp_send(1,0,0,0) && !dhcp_wait(2,&delayed,1,0,0,0));
     assert(empty_polls==500 && now==50500 && delayed.yiaddr==0x0a000002);
     drop_replies=1;empty_polls=0;now=60000;
-    assert(!dhcp_send(1,0,0));
-    assert(dhcp_wait(2,&delayed,1)<0 && now>=61000 && now<61100 && empty_polls>=1000);
+    assert(!dhcp_send(1,0,0,0));
+    assert(dhcp_wait(2,&delayed,1,0,0,0)<0 && now>=61000 && now<61100 && empty_polls>=1000);
     puts("PASS: delayed DHCP after 500 empty polls, elapsed-time timeout, wire checksums; production automatic DHCP discover/offer/request/ack, gateway/DNS, T1 reacquisition, link recovery, timeout backoff and retry");
     return 0;
 }
