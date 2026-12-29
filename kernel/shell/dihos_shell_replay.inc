@@ -13,7 +13,7 @@ int dihos_replay_append(dihos_replay_buffer *out, const dihos_replay_header *hea
     return 0;
 }
 
-static int dihos_replay_next(const dihos_replay_buffer *input, uint32_t *offset,
+int dihos_replay_next(const dihos_replay_buffer *input, uint32_t *offset,
                              dihos_replay_header *header, const char **payload)
 {
     if (*offset >= input->length) return 0;
@@ -26,7 +26,7 @@ static int dihos_replay_next(const dihos_replay_buffer *input, uint32_t *offset,
     return 1;
 }
 
-static int dihos_replay_cells(const dihos_replay_header *header, const char *data, const char **cells)
+int dihos_replay_cells(const dihos_replay_header *header, const char *data, const char **cells)
 {
     if (!header->columns || header->columns > DIHOS_TABLE_COLS) return -1;
     uint32_t byte = 0;
@@ -38,6 +38,67 @@ static int dihos_replay_cells(const dihos_replay_header *header, const char *dat
         if (byte++ >= header->bytes) return -1;
     }
     return 0;
+}
+
+static void dihos_json_string(const char *value)
+{
+    static const char hex[] = "0123456789abcdef";
+    char chunk[128];
+    unsigned used = 0;
+    chunk[used++] = '"';
+    for (const unsigned char *p = (const unsigned char *)value; *p; ++p)
+    {
+        if (used + 6 >= sizeof(chunk))
+        {
+            chunk[used] = 0;
+            terminal_print_inline(chunk);
+            used = 0;
+        }
+        if (*p < 32)
+        {
+            chunk[used++] = '\\';
+            chunk[used++] = 'u';
+            chunk[used++] = '0';
+            chunk[used++] = '0';
+            chunk[used++] = hex[*p >> 4];
+            chunk[used++] = hex[*p & 15];
+        }
+        else
+        {
+            if (*p == '"' || *p == '\\') chunk[used++] = '\\';
+            chunk[used++] = (char)*p;
+        }
+    }
+    chunk[used] = 0;
+    terminal_print_inline(chunk);
+    terminal_print_inline("\"");
+}
+
+// Preserve exact digits without converting through a floating-point value.
+// Numeric columns may also contain placeholders such as "-" or formatted text.
+static int dihos_json_number(const char *s)
+{
+    if (*s == '-') ++s;
+    if (*s == '0') ++s;
+    else
+    {
+        if (*s < '1' || *s > '9') return 0;
+        do { ++s; } while (*s >= '0' && *s <= '9');
+    }
+    if (*s == '.')
+    {
+        ++s;
+        if (*s < '0' || *s > '9') return 0;
+        do { ++s; } while (*s >= '0' && *s <= '9');
+    }
+    if (*s == 'e' || *s == 'E')
+    {
+        ++s;
+        if (*s == '+' || *s == '-') ++s;
+        if (*s < '0' || *s > '9') return 0;
+        do { ++s; } while (*s >= '0' && *s <= '9');
+    }
+    return !*s;
 }
 
 static void dihos_csv_row(const char *const *cells, uint32_t count)
@@ -114,6 +175,7 @@ static int dihos_emit_transformed(dihos_shell_stage *stage, const dihos_replay_h
     {
         const uint32_t len = (uint32_t)strlen(cells[i]) + 1u;
         if (len > sizeof(data) - size) return -1;
+        encoded.types[i] = columns[i].type;
         encoded.widths[i] = (uint8_t)columns[i].width;
         if (columns[i].right) encoded.right |= (uint8_t)(1u << i);
         else encoded.right &= (uint8_t)~(1u << i);
@@ -154,11 +216,32 @@ static int dihos_match_cell(const char *text, const char *needle, int folded)
     return folded ? dihos_strstr_ci(text, needle) : strstr(text, needle) != 0;
 }
 
+#include "dihos_shell_aggregate.inc"
+#include "dihos_shell_query.inc"
+
+static int dihos_column_rows(dihos_shell_stage *stage, const dihos_replay_buffer *input);
+static int dihos_join_rows(dihos_shell_stage *stage);
+
 static int dihos_transform_replay(dihos_shell_stage *stage)
 {
+    if (!strcmp(stage->name, "rows compute") || !strcmp(stage->name, "rows schema") ||
+        !strcmp(stage->name, "rows transpose")) return dihos_column_rows(stage, stage->replayed);
+    if (!strcmp(stage->name, "rows join") || !strcmp(stage->name, "rows rename"))
+        return dihos_join_rows(stage);
+    if (!strcmp(stage->name, "rows sort") || !strcmp(stage->name, "rows take") ||
+        !strcmp(stage->name, "rows filter") || !strcmp(stage->name, "rows distinct"))
+        return dihos_query_rows(stage);
+    if (!strcmp(stage->name, "rows group") || !strcmp(stage->name, "rows aggregate"))
+        return dihos_group_rows(stage);
     const int match = strcmp(stage->name, "text match") == 0;
     const int select = strcmp(stage->name, "rows select") == 0;
     const int csv = strcmp(stage->name, "rows csv") == 0;
+    const int json = strcmp(stage->name, "rows json") == 0;
+    if (json && (stage->positional_count || stage->named_count))
+    {
+        terminal_error("rows json takes no arguments. Use rows select to choose columns.");
+        return -1;
+    }
     const int names = strcmp(stage->name, "rows names") == 0;
     const int values = strcmp(stage->name, "rows values") == 0;
     const char *column = dihos_stage_named(stage, "column");
@@ -178,14 +261,14 @@ static int dihos_transform_replay(dihos_shell_stage *stage)
     if (match && !needle) needle = dihos_stage_named(stage, "match");
     if (match && !needle && stage->positional_count) needle = stage->positional[0];
     if ((match && (!needle || !*needle)) || (select && (!wanted || !*wanted)) ||
-        (!match && !select && !csv && !names && !values))
+        (!match && !select && !csv && !json && !names && !values))
     {
         terminal_error("missing or unsupported retained-output options");
         return -1;
     }
 
-    /* Validate schemas before printing any CSV or projections. */
-    if (csv || select || names || values)
+    /* Validate schemas before printing any export or projection. */
+    if (csv || json || select || names || values)
     {
         uint32_t scan = 0u;
         dihos_replay_header check, schema = {0};
@@ -195,14 +278,26 @@ static int dihos_transform_replay(dihos_shell_stage *stage)
         {
             if (check.kind == DIHOS_REPLAY_TEXT)
                 goto schema_error;
-            if (check.kind != DIHOS_REPLAY_HEADER) continue;
             const char *labels[DIHOS_TABLE_COLS];
+            if (check.kind != DIHOS_REPLAY_HEADER)
+            {
+                if (json && (check.kind != DIHOS_REPLAY_ROW || check.columns != schema.columns ||
+                             dihos_replay_cells(&check, payload, labels))) goto schema_error;
+                continue;
+            }
             uint8_t ids[DIHOS_TABLE_COLS];
             if (dihos_replay_cells(&check, payload, labels)) goto schema_error;
             const char *projection = names ? "name" : select ? wanted : values ? column : 0;
             if (projection && dihos_column_ids(projection, labels, check.columns, ids) < 1)
                 goto schema_error;
-            if (csv && first_schema && (schema.columns != check.columns || schema.bytes != check.bytes ||
+            if (json)
+            {
+                for (unsigned i = 0; i < check.columns; ++i)
+                    for (unsigned j = 0; j < i; ++j)
+                        if (!strcmp(labels[i], labels[j])) goto schema_error;
+                if (first_schema && schema.right != check.right) goto schema_error;
+            }
+            if ((csv || json) && first_schema && (schema.columns != check.columns || schema.bytes != check.bytes ||
                                        memcmp(first_schema, payload, check.bytes))) goto schema_error;
             if (!first_schema) { first_schema = payload; schema = check; }
         }
@@ -216,6 +311,7 @@ static int dihos_transform_replay(dihos_shell_stage *stage)
     uint8_t indices[DIHOS_TABLE_COLS];
     uint32_t result_cols = 0;
     int seen_header = 0, table_printed = 0;
+    if (json) terminal_print_inline("[");
     int next;
     const char *payload;
     while ((next = dihos_replay_next(stage->replayed, &offset, &header, &payload)) > 0)
@@ -287,7 +383,29 @@ static int dihos_transform_replay(dihos_shell_stage *stage)
             if (found == invert) continue;
         }
         const char *cells[DIHOS_TABLE_COLS];
-        for (uint32_t i = 0; i < result_cols; ++i) cells[i] = fields[indices[i]];
+        for (uint32_t i = 0; i < result_cols; ++i)
+        {
+            cells[i] = fields[indices[i]];
+            columns[i].type = header.types[indices[i]];
+        }
+        if (json)
+        {
+            terminal_print_inline(row_index++ ? ",{" : "{");
+            for (unsigned i = 0; i < result_cols; ++i)
+            {
+                if (i) terminal_print_inline(",");
+                dihos_json_string(labels[i]);
+                terminal_print_inline(":");
+                unsigned type = columns[i].type;
+                if (type == DIHOS_CELL_NULL) terminal_print_inline("null");
+                else if (type == DIHOS_CELL_BOOL) terminal_print_inline(!strcmp(cells[i], "true") ? "true" : "false");
+                else if ((type == DIHOS_CELL_NUMBER || (type == DIHOS_CELL_AUTO && columns[i].right)) &&
+                         dihos_json_number(cells[i])) terminal_print_inline(cells[i]);
+                else dihos_json_string(cells[i]);
+            }
+            terminal_print_inline("}");
+            continue;
+        }
         if (csv) { dihos_csv_row(cells, result_cols); continue; }
         if (names || (values && column)) { terminal_print(cells[0]); continue; }
         if (values)
@@ -307,6 +425,7 @@ static int dihos_transform_replay(dihos_shell_stage *stage)
         if (dihos_emit_transformed(stage, &header, cells, columns, 0)) goto limit_error;
     }
     if (next < 0) goto limit_error;
+    if (json) terminal_print("]");
     if (row_number > row_index)
     {
         terminal_error("table row is out of range");
@@ -396,7 +515,7 @@ static int dihos_output_write(dihos_output_file *out, const char *text, uint32_t
     return length && (f_write(&out->file, text, length, &written) != FR_OK || written != length);
 }
 
-static int dihos_output_close(dihos_output_file *out, int failed)
+static int dihos_output_close_impl(dihos_output_file *out, int failed, int cancelled)
 {
     if (!failed && f_sync(&out->file) != FR_OK) failed = 1;
     if (failed && out->append)
@@ -409,10 +528,69 @@ static int dihos_output_close(dihos_output_file *out, int failed)
     if (failed)
     {
         if (!out->append && kfile_unlink(out->path) != 0) terminal_warn("partial output file remains on disk");
-        terminal_error("could not finish writing output");
+        if (!cancelled) terminal_error("could not finish writing output");
         return -1;
     }
     return 0;
+}
+
+static int dihos_output_close(dihos_output_file *out, int failed)
+{
+    return dihos_output_close_impl(out, failed, 0);
+}
+
+// Diagnostics commit even on command failure. Only an actual log I/O
+// failure rolls back the log. Keep it separate from stdout capture buffers.
+typedef struct dihos_diagnostic_log
+{
+    dihos_output_file file;
+    int failed;
+} dihos_diagnostic_log;
+
+enum { DIHOS_LOG_PAGES = (sizeof(dihos_diagnostic_log) + 4095) / 4096 };
+
+static dihos_diagnostic_log *dihos_diagnostic_open(const char *path, int append, int override,
+                                                  const char *output, const char *input)
+{
+    char friendly[DIHOS_SHELL_PATH_CAP], raw[DIHOS_SHELL_PATH_CAP], other[DIHOS_SHELL_PATH_CAP];
+    if (!*path || dihos_resolve_raw_path(path, friendly, raw))
+    {
+        terminal_error("invalid error log path");
+        return 0;
+    }
+    const char *paths[] = {output, input};
+    for (unsigned i = 0; i < 2; ++i)
+        if (paths[i] && !dihos_resolve_raw_path(paths[i], friendly, other) &&
+            strlen(raw) == strlen(other) && dihos_strstr_ci(raw, other))
+        {
+            terminal_error("use a separate file for the error log");
+            return 0;
+        }
+    dihos_diagnostic_log *log = pmem_alloc_pages(DIHOS_LOG_PAGES);
+    if (!log) { terminal_error("could not allocate error log"); return 0; }
+    if (dihos_output_open(&log->file, path, append, override, 0))
+    {
+        pmem_free_pages(log, DIHOS_LOG_PAGES);
+        return 0;
+    }
+    log->failed = 0;
+    return log;
+}
+
+static int dihos_diagnostic_write(dihos_diagnostic_log *log, const char *prefix, const char *text)
+{
+    if (!text) text = "";
+    if (log->failed || dihos_output_write(&log->file, prefix, strlen(prefix)) ||
+        dihos_output_write(&log->file, text, strlen(text)) || dihos_output_write(&log->file, "\n", 1))
+        return log->failed = 1;
+    return 0;
+}
+
+static int dihos_diagnostic_close(dihos_diagnostic_log *log)
+{
+    int rc = dihos_output_close(&log->file, log->failed);
+    pmem_free_pages(log, DIHOS_LOG_PAGES);
+    return rc;
 }
 
 static int dihos_redirect_output(const char *path, int append, int override, const char *text, uint32_t length)

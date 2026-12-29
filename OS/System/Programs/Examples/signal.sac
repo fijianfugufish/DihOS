@@ -1,0 +1,34 @@
+# This generator repeats forever. The consumer stops after six readings.
+fn sensor()
+    let sample = 0
+    while true
+        yield sample
+        sample += 1
+        if sample == 10
+            sample = 0
+        end
+    end
+end
+
+# A custom pipeline stage can read typed values from stdin.
+fn above(floorValue: int)
+    for reading in stdin
+        if reading > floorValue
+            yield reading
+        end
+    end
+end
+
+# Keep 7, 8 and 9, scale them, then group into two sets of three.
+stream generate sensor() |
+    above 6 |
+    stream map {x => x * 10} |
+    stream take 6 |
+    stream batch 3 -> packets
+
+system echo "Packets: ${packets.length}"
+for packet in packets
+    system echo "Samples: $packet   Peak: ${max(packet)}"
+end
+stream from $packets | stream flatten | math sum -> checksum
+system echo "Sample total: $checksum"

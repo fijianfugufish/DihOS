@@ -1,0 +1,20 @@
+# Enter a number at the prompt. Only numeric guesses count.
+rand number 100
+let guesses = 0
+while true
+    input guess "Guess a number from 0 to 100: "
+    try
+        let value = guess + 0
+        guesses += 1
+        if value == number
+            system echo Correct! Guesses: $guesses
+            break
+        else if value > number
+            system echo Too high.
+        else
+            system echo Too low.
+        end
+    catch
+        system echo Enter a number.
+    end
+end

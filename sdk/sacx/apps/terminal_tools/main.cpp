@@ -1,5 +1,5 @@
 #include "sacx_api.h"
-#include "../../../../kernel/include/shell/sac_edit.h"
+#include "../../../../kernel/include/shell/sac_editor_view.hpp"
 
 extern "C" void *memset(void *dst, int value, size_t count)
 {
@@ -15,6 +15,8 @@ extern "C" void *memcpy(void *dst, const void *src, size_t count)
     for (size_t i = 0; i < count; ++i) out[i] = in[i];
     return dst;
 }
+
+#include "../../../../kernel/include/shell/sac_edit_history.hpp"
 
 #ifndef TERMINAL_TOOL
 #define TERMINAL_TOOL 1
@@ -37,20 +39,12 @@ char data[cap + 1u], path[path_cap], folder[path_cap], editor_folder[path_cap];
 char entry[path_cap], pattern[96], status[path_cap];
 uint32_t bytes, caret, anchor, top, left, goal_column, entry_length;
 char suggestion[256], clipboard[16384], paste[cap];
-struct Edit
-{
-    uint32_t offset, start, removed, inserted;
-    uint32_t before_caret, before_anchor, after_caret, after_anchor;
-    uint64_t before_revision, after_revision;
-};
-constexpr uint32_t history_limit = 128;
-Edit history[history_limit];
-char history_text[2u * cap];
-uint32_t history_count, history_position, history_used;
-uint64_t revision, saved_revision, next_revision;
+SacFold fold;
+SacEditHistory<cap> journal;
+uint64_t saved_revision;
 uint32_t cols, rows, selection, browser_top, count, monitor_top;
 uint64_t original_hash, next_sample;
-bool vertical_motion;
+bool vertical_motion, showing_hint;
 sacx_dirent entries[entry_cap];
 sacx_terminal_monitor monitor;
 
@@ -127,8 +121,9 @@ bool Load(const char *file, bool allow_new)
 {
     bytes = caret = anchor = top = left = goal_column = 0;
     suggestion[0] = data[0] = 0;
-    history_count = history_position = history_used = 0;
-    revision = saved_revision = next_revision = 0;
+    fold = {};
+    journal.Reset();
+    saved_revision = 0;
     dirty = exists = crlf = vertical_motion = quit_after_save = false;
     status[0] = 0;
     prompt = Prompt::None;
@@ -187,7 +182,7 @@ bool Save(const char *target)
         return false;
     }
     Copy(path, sizeof(path), target);
-    saved_revision = revision;
+    saved_revision = journal.revision;
     dirty = false;
     exists = true;
     original_hash = Hash(data, bytes);
@@ -256,95 +251,28 @@ uint32_t LineNumber(uint32_t end)
 uint32_t SelectionStart() { return caret < anchor ? caret : anchor; }
 uint32_t SelectionEnd() { return caret > anchor ? caret : anchor; }
 
-void ReplaceBytes(uint32_t begin, uint32_t end, const char *text, uint32_t n)
-{
-    const uint32_t retained = bytes - (end - begin);
-    if (begin + n > end)
-        for (uint32_t i = bytes; i > end; --i) data[begin + n + i - end - 1u] = data[i - 1u];
-    else
-        for (uint32_t i = end; i < bytes; ++i) data[begin + n + i - end] = data[i];
-    if (n) memcpy(data + begin, text, n);
-    bytes = retained + n;
-    data[bytes] = 0;
-    caret = anchor = begin + n;
-}
-
 bool Replace(uint32_t begin, uint32_t end, const char *text, uint32_t n)
 {
-    const uint32_t removed = end - begin;
-    if (n > cap - (bytes - removed))
+    fold = {};
+    if (!journal.Replace({data, bytes, caret, anchor}, begin, end, text, n))
     {
         Copy(status, sizeof(status), "Document limit reached.");
         return false;
     }
-    if (!removed && !n) return true;
-
-    if (history_position < history_count)
-    {
-        history_used = history[history_position].offset;
-        history_count = history_position;
-    }
-
-    const uint32_t needed = removed + n;
-    uint32_t discard = history_count == history_limit ? history_limit / 4u : 0u;
-    uint32_t freed = discard ? history[discard].offset : 0u;
-    while (needed > sizeof(history_text) - (history_used - freed))
-    {
-        const auto &oldest = history[discard++];
-        freed = oldest.offset + oldest.removed + oldest.inserted;
-    }
-    if (discard)
-    {
-        history_used -= freed;
-        for (uint32_t i = 0; i < history_used; ++i) history_text[i] = history_text[freed + i];
-        history_count -= discard;
-        for (uint32_t i = 0; i < history_count; ++i)
-        {
-            history[i] = history[i + discard];
-            history[i].offset -= freed;
-        }
-    }
-
-    auto &edit = history[history_count++];
-    edit = {history_used, begin, removed, n, caret, anchor, begin + n, begin + n,
-            revision, ++next_revision};
-    if (removed) memcpy(history_text + history_used, data + begin, removed);
-    if (n) memcpy(history_text + history_used + removed, text, n);
-    history_used += needed;
-    history_position = history_count;
-    ReplaceBytes(begin, end, text, n);
-    revision = edit.after_revision;
-    dirty = revision != saved_revision;
+    dirty = journal.revision != saved_revision;
     return true;
 }
 
 void RememberEditSelection()
 {
-    auto &edit = history[history_position - 1u];
-    edit.after_caret = caret;
-    edit.after_anchor = anchor;
+    journal.RememberEditSelection(caret, anchor);
 }
 
 void ReplayEdit(bool redo)
 {
-    if (redo ? history_position == history_count : !history_position) return;
-    const auto &edit = history[redo ? history_position++ : --history_position];
-    if (redo)
-    {
-        ReplaceBytes(edit.start, edit.start + edit.removed,
-                     history_text + edit.offset + edit.removed, edit.inserted);
-        caret = edit.after_caret;
-        anchor = edit.after_anchor;
-        revision = edit.after_revision;
-    }
-    else
-    {
-        ReplaceBytes(edit.start, edit.start + edit.inserted, history_text + edit.offset, edit.removed);
-        caret = edit.before_caret;
-        anchor = edit.before_anchor;
-        revision = edit.before_revision;
-    }
-    dirty = revision != saved_revision;
+    fold = {};
+    journal.ReplayEdit({data, bytes, caret, anchor}, redo);
+    dirty = journal.revision != saved_revision;
     vertical_motion = false;
     status[0] = 0;
 }
@@ -423,7 +351,8 @@ void DrawEditor()
 {
     const bool preview = view == View::Preview;
     const bool sac = SacFile();
-    const uint32_t caret_line = LineNumber(caret);
+    const uint32_t physical = LineNumber(caret);
+    const uint32_t caret_line = physical - (caret > fold.close ? fold.hidden : 0u);
     const uint32_t col = Column(LineStart(caret), caret);
     if (!preview)
     {
@@ -436,7 +365,7 @@ void DrawEditor()
     Text(preview ? 9u : dirty ? 8u : 6u, 0, path[0] ? path : "Untitled", ink, band);
     uint32_t i = 0;
     for (uint32_t line = 0; line < top && i < bytes; ++line)
-        i = Next(LineEnd(i));
+        i = Next(LineEnd(fold.Last(i)));
     for (uint32_t y = 1; y <= BodyRows() && y + 1 < rows; ++y)
     {
         const uint32_t start = i, end = LineEnd(i);
@@ -464,18 +393,23 @@ void DrawEditor()
         {
             if (end == caret || (end >= first && end < last))
                 Cell(column - left, y, ' ', ink, selected);
-            if (end == caret && suggestion[0])
+            if (fold.hidden && start == fold.start)
+                Text(column - left, y, " [+]", dim, paper);
+            else if (end == caret && suggestion[0])
                 Text(column - left, y, suggestion, dim, selected);
         }
-        if (end == bytes) break;
-        i = Next(end);
+        const uint32_t bottom = LineEnd(fold.Last(start));
+        if (bottom == bytes) break;
+        i = Next(bottom);
     }
     if (rows < 3) return;
-    Bar(rows - 2, status, warning);
-    if (!status[0] && !preview)
+    const uint32_t line = LineStart(caret);
+    const char *issue = sac && !preview ? sac_line_issue(data + line, LineEnd(line) - line) : nullptr;
+    Bar(rows - 2, status[0] || !issue ? status : issue, warning);
+    if (!status[0] && !preview && !issue)
     {
         uint32_t x = Text(0, rows - 2, "Line ", dim, band);
-        x = Number(x, rows - 2, caret_line + 1u);
+        x = Number(x, rows - 2, physical + 1u);
         x = Text(x, rows - 2, "  Col ", dim, band);
         Number(x, rows - 2, col + 1u);
     }
@@ -548,7 +482,7 @@ void DrawMonitor()
         Text(x, 1, " MiB", dim, band);
     }
     static const char *const sacx_states[] = {"unused", "ready", "sleep", "exited", "fault"};
-    static const char *const job_states[] = {"?", "copying", "done", "failed", "cancelled", "running", "waiting input"};
+    static const char *const job_states[] = {"?", "copying", "done", "failed", "cancelled", "running", "waiting input", "paused"};
     static const char *const user_states[] = {"empty", "ready", "sleep", "exited", "fault", "stopped", "loading"};
     for (uint32_t y = 2; y + 1 < rows && monitor_top + y - 2 < monitor.task_count; ++y)
     {
@@ -682,6 +616,24 @@ void EditorKey(const sacx_terminal_event &key)
     const bool shift = (key.modifiers & SACX_TERMINAL_SHIFT) != 0;
     const bool ctrl = (key.modifiers & SACX_TERMINAL_CTRL) != 0;
     const bool sac = SacFile();
+    if (showing_hint) { showing_hint = false; status[0] = 0; }
+    if (sac && key.usage == SACX_KEY_F2)
+    {
+        showing_hint = true;
+        if (!sac_local_signature(data, bytes, LineStart(caret), status, sizeof(status)))
+            Copy(status, sizeof(status), "No local function on this line.");
+        return;
+    }
+    if (sac && key.usage == SACX_KEY_F6)
+    {
+        fold.Toggle(data, bytes, LineStart(caret));
+        anchor = caret;
+        suggestion[0] = 0;
+        return;
+    }
+    if (shift || (key.usage != SACX_KEY_HOME && (key.usage != SACX_KEY_END || ctrl) &&
+                  key.usage != SACX_KEY_UP && key.usage != SACX_KEY_DOWN &&
+                  key.usage != SACX_KEY_PAGEUP && key.usage != SACX_KEY_PAGEDOWN)) fold = {};
     if (key.usage != SACX_KEY_TAB || !sac || shift) suggestion[0] = 0;
     if (ctrl)
     {
@@ -715,11 +667,11 @@ void EditorKey(const sacx_terminal_event &key)
             if (up)
             {
                 if (!start) break;
-                start = LineStart(Previous(start));
+                start = fold.First(LineStart(Previous(start)));
             }
             else
             {
-                uint32_t end = LineEnd(start);
+                uint32_t end = LineEnd(fold.Last(start));
                 if (end == bytes) break;
                 start = Next(end);
             }

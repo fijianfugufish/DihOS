@@ -68,6 +68,7 @@ void Terminal::PresentTable(const char *text, const dihos_table_column *columns,
                 }
                 memcpy(record->payload + record->header.bytes, cell, len);
                 record->header.bytes += (uint16_t)len;
+                record->header.types[i] = columns[i].type;
                 record->header.widths[i] = (uint8_t)columns[i].width;
                 if (columns[i].right) record->header.right |= (uint8_t)(1u << i);
             }

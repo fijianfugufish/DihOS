@@ -56,12 +56,13 @@ static void script_complete_file_members(const char *cwd, const char *path, cons
             if (kind == SCRIPT_BLOCK_FN && !depth)
             {
                 char *cursor = body + 2;
+                char *paren = strchr(cursor, '(');
+                if (paren) *paren = 0;
                 const char *name = script_next_token(&cursor);
                 if (script_var_declaration_valid(name) && strlen(name) < DIHOS_SCRIPT_FUNC_NAME_CAP)
                     script_complete_candidate(match, alias, name);
             }
-            if (kind == SCRIPT_BLOCK_FN || kind == SCRIPT_BLOCK_IF ||
-                kind == SCRIPT_BLOCK_WHILE || kind == SCRIPT_BLOCK_FOR) ++depth;
+            if (script_is_block_start(kind)) ++depth;
             if (kind == SCRIPT_BLOCK_END && depth) --depth;
             used = 0u;
             if (++lines >= DIHOS_SCRIPT_MAX_LINES) break;

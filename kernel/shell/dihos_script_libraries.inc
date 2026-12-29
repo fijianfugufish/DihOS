@@ -132,9 +132,44 @@ static int script_equal_path(const char *a, const char *b)
     return *a == *b;
 }
 
+// Join before resolving declarations. Keep the consumed rows as blanks so
+// block targets and diagnostics still use physical source line numbers.
+static int script_join_pipelines(dihos_script_runner *runner, uint8_t source)
+{
+    const dihos_script_module *module = &runner->modules[source];
+    for (uint32_t i = module->start; i < module->end; ++i)
+    {
+        char *line = runner->lines[i];
+        uint32_t length = (uint32_t)strlen(line);
+        while (sac_trailing_pipe(line, length))
+        {
+            char *next = i + 1 < module->end ? script_trim(runner->lines[i+1]) : NULL;
+            if (!next || !*next || *next == '#' || script_keyword(next, "end") ||
+                script_keyword(next, "else") || script_keyword(next, "fn") || script_keyword(next, "include"))
+            {
+                script_source_error(runner, source, i, "expected a pipeline stage on the next line");
+                return -1;
+            }
+            while (length && script_is_space(line[length-1])) --length;
+            const uint32_t extra = (uint32_t)strlen(next);
+            if (length + 1u + extra >= DIHOS_SCRIPT_LINE_CAP)
+            {
+                script_source_error(runner, source, i+1, "continued pipeline exceeds the script line limit");
+                return -1;
+            }
+            line[length++] = ' ';
+            memcpy(line + length, next, extra + 1u);
+            length += extra;
+            runner->lines[++i][0] = 0;
+        }
+    }
+    return 0;
+}
+
 static int script_load_imports(dihos_script_runner *runner, uint8_t source, script_import_workspace *scratch)
 {
     dihos_script_module *module = &runner->modules[source];
+    if (script_join_pipelines(runner, source)) return -1;
     module->loading = 1u;
     uint32_t depth = 0u;
     for (uint32_t i = module->start; i < module->end; ++i)
@@ -144,8 +179,7 @@ static int script_load_imports(dihos_script_runner *runner, uint8_t source, scri
         if (!script_keyword(line, "include"))
         {
             const int kind = script_line_kind(line);
-            if (kind == SCRIPT_BLOCK_FN || kind == SCRIPT_BLOCK_IF ||
-                kind == SCRIPT_BLOCK_WHILE || kind == SCRIPT_BLOCK_FOR) ++depth;
+            if (script_is_block_start(kind)) ++depth;
             if (kind == SCRIPT_BLOCK_END && depth) --depth;
             continue;
         }

@@ -93,7 +93,8 @@ void Enter(bool sac)
     // Only add a closing statement at the end of the document.
     const bool close = block && first == last && last == bytes;
     const uint32_t newline = crlf ? 2u : 1u;
-    const uint32_t body = newline + indent + (block || branch ? 4u : 0u);
+    const bool pipeline = sac && sac_pipe_indent(data, start, first);
+    const uint32_t body = newline + indent + (block || branch || pipeline ? 4u : 0u);
     const uint32_t size = body + (close ? newline + indent + 3u : 0u);
     if (size > sizeof(paste))
     {

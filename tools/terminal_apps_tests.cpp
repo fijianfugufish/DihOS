@@ -229,9 +229,34 @@ extern "C" int terminal_apps_checks()
     Key(SACX_KEY_V, 0, SACX_TERMINAL_CTRL);
     Key(SACX_KEY_Z, 0, SACX_TERMINAL_CTRL);
     if (!Equal(data, "while true\n    \nend") || caret != 15) return 40;
-    for (uint32_t i = 0; i < history_limit + 1u; ++i) Insert("a", 1);
+    for (uint32_t i = 0; i < journal.history_limit + 1u; ++i) Insert("a", 1);
     ReplayEdit(false);
-    if (data[caret] != '\n' || history_count > history_limit) return 41;
+    if (data[caret] != '\n' || journal.history_count > journal.history_limit) return 41;
+
+    if (!Load("0:/empty.sac", true)) return 42;
+    Insert("system echo a |", 15);
+    Key(SACX_KEY_ENTER);
+    Insert("text sort |", 11);
+    Key(SACX_KEY_ENTER);
+    if (!Equal(data, "system echo a |\n    text sort |\n    ")) return 43;
+
+    if (!Load("0:/empty.sac", true)) return 44;
+    const char *block = "fn twice n\r\nif true\r\nreturn n * 2\r\nend\r\nend\r\ntwice 5";
+    Insert(block, Length(block));
+    Key(SACX_KEY_HOME, 0, SACX_TERMINAL_CTRL);
+    Key(SACX_KEY_F6);
+    if (fold.hidden != 4 || !Equal(data, block)) return 45;
+    Key(SACX_KEY_DOWN);
+    if (LineNumber(caret) != 5) return 46;
+    Key(SACX_KEY_UP);
+    if (caret) return 47;
+    Key(SACX_KEY_F6);
+    if (fold.hidden) return 48;
+    Key(SACX_KEY_END, 0, SACX_TERMINAL_CTRL);
+    Key(SACX_KEY_F2);
+    if (!Equal(status, "fn twice n")) return 49;
+    if (!sac_line_issue("let a = (1]", 11) || sac_line_issue("let a = \"[\"", 11) ||
+        !sac_line_issue("system echo \"", 13) || sac_line_issue("# \"", 3)) return 50;
 
     view = View::Monitor;
     update(api);

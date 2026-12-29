@@ -1,0 +1,28 @@
+# A session-only stock counter. Enter help to see the local commands.
+let units = 0
+let deliveries = 0
+
+shell inventory
+    command add(name: string, quantity: int = 1)
+        # Receive a delivery. Quote names containing spaces.
+        if quantity < 1
+            system echo Quantity must be positive.
+            return
+        end
+        units += quantity
+        deliveries += 1
+        system echo Received $quantity of $name
+    end
+
+    shell reports
+        command total()
+            # Show the number of units received.
+            system echo Units $units
+        end
+
+        command count()
+            # Show how many deliveries were accepted.
+            system echo Deliveries $deliveries
+        end
+    end
+end

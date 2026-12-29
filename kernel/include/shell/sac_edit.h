@@ -1,4 +1,5 @@
 #pragma once
+#include "sac_pipeline.h"
 #include <stdint.h>
 
 static inline bool sac_edit_token_equals(const char *token, uint32_t length, const char *keyword)
@@ -30,15 +31,15 @@ static inline char sac_edit_pair(char ch)
 static inline int sac_keyword_token(const char *token, uint32_t token_len)
 {
     static const char *kKeywords[] = {
-        "if", "else", "while", "for", "from", "to", "step", "fn", "end",
-        "continue", "break", "return", "let", "unset",
+        "if", "else", "while", "for", "from", "to", "step", "fn", "shell", "command", "end",
+        "continue", "break", "return", "yield", "stream", "switch", "case", "default", "try", "catch", "async", "await", "export", "unexport", "defer", "throw", "assert", "let", "const", "unset",
         "goto", "call", "include", "as", "exit", "input", "wait", "list", "title", "help", "in",
         "add", "sub", "mul", "div", "pow", "mod",
         "rand", "seed", "pick",
         "and", "nand", "or", "xor", "nor", "not",
         "band", "bnand", "bor", "bxor", "bnor", "bnot", "shl", "shr", "rol", "ror",
         "cmp", "eq", "neq", "lt", "lte", "gt", "gte", "abs",
-        "exists", "isfile", "isdir", "true", "false", "void"};
+        "map", "filter", "null", "exists", "isfile", "isdir", "true", "false", "void"};
 
     for (uint32_t i = 0u; i < sizeof(kKeywords) / sizeof(kKeywords[0]); ++i)
     {
@@ -52,14 +53,15 @@ static inline int sac_keyword_token(const char *token, uint32_t token_len)
 
 static inline bool sac_edit_opens_block(const char *word, uint32_t length)
 {
-    return sac_edit_token_equals(word, length, "if") || sac_edit_token_equals(word, length, "while") ||
-           sac_edit_token_equals(word, length, "for") || sac_edit_token_equals(word, length, "fn");
+    return sac_edit_token_equals(word, length, "switch") || sac_edit_token_equals(word, length, "try") || sac_edit_token_equals(word, length, "if") || sac_edit_token_equals(word, length, "while") ||
+           sac_edit_token_equals(word, length, "for") || sac_edit_token_equals(word, length, "fn") ||
+           sac_edit_token_equals(word, length, "shell") || sac_edit_token_equals(word, length, "command");
 }
 
 static inline bool sac_keyword_assigns_first_arg(const char *token, uint32_t token_len)
 {
     static const char *kAssigningKeywords[] = {
-        "let", "unset", "list", "input", "fn", "for", "pick",
+        "let", "const", "unset", "list", "input", "fn", "shell", "command", "for", "pick",
         "add", "sub", "mul", "div", "pow", "mod",
         "rand",
         "and", "nand", "or", "xor", "nor", "not",

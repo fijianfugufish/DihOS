@@ -247,8 +247,9 @@ void Terminal::OpenInlineDraft(const char *text, bool wait_for_enter)
     if (text)
     {
         sac->draft[0] = 0;
-        sac->draft_length = 0;
+        sac->draft_length = sac->draft_caret = sac->draft_anchor = 0;
         ReplaceDraft(0, 0, text, (uint32_t)strlen(text));
+        sac->journal.Reset();
         sac->draft_top = sac->draft_left = 0;
     }
     sac->draft_goal = UINT32_MAX;
@@ -264,13 +265,9 @@ void Terminal::OpenInlineDraft(const char *text, bool wait_for_enter)
 void Terminal::ReplaceDraft(uint32_t first, uint32_t last, const char *text, uint32_t length)
 {
     argument_completion.valid = false;
-    char *const draft = sac->draft;
-    const uint32_t base = sac->draft_length - (last - first);
-    if (length >= sizeof(sac->draft) - base) return;
-    memmove(draft + first + length, draft + last, sac->draft_length - last + 1u);
-    if (length) memcpy(draft + first, text, length);
-    sac->draft_length = base + length;
-    sac->draft_caret = sac->draft_anchor = first + length;
+    sac->fold = {};
+    sac->signature[0] = 0;
+    sac->journal.Replace(sac->Buffer(), first, last, text, length);
 }
 
 int Terminal::InlineRows() const
@@ -279,6 +276,7 @@ int Terminal::InlineRows() const
     int rows = 1;
     for (uint32_t i = 0; i < sac->draft_length; ++i)
         if (sac->draft[i] == '\n') ++rows;
+    rows -= (int)sac->fold.hidden;
     const int available = VisibleLineCapacity();
     const int limit = available > 1 ? available - 1 : 1;
     return rows < limit ? rows : limit;
@@ -315,6 +313,13 @@ void Terminal::DrawInlineEditor(int slot, int rows)
     int caret_row = 0;
     for (uint32_t i = 0; i < caret_line_start; ++i)
         if (draft[i] == '\n') ++caret_row;
+    const auto &fold = sac->fold;
+    if (caret_line_start > fold.close) caret_row -= (int)fold.hidden;
+    int max_top = caret_row + 1 - rows;
+    for (uint32_t i = draft_end(draft, fold.Last(caret_line_start)); draft[i] && max_top < sac->draft_top; ++i)
+        if (draft[i] == '\n') ++max_top;
+    if (max_top < 0) max_top = 0;
+    if (sac->draft_top > max_top) sac->draft_top = max_top;
     if (caret_row < sac->draft_top) sac->draft_top = caret_row;
     if (caret_row >= sac->draft_top + rows) sac->draft_top = caret_row - rows + 1;
     const int caret_column = (int)draft_column(draft, caret_line_start, caret);
@@ -343,15 +348,18 @@ void Terminal::DrawInlineEditor(int slot, int rows)
     }
 
     uint32_t byte = 0u;
-    for (int row = 0; row < sac->draft_top; ++row) byte = draft_end(draft, byte) + 1u;
+    for (int row = 0; row < sac->draft_top; ++row) byte = draft_end(draft, fold.Last(byte)) + 1u;
     for (int i = 0; i < rows; ++i)
     {
         const int index = slot + i;
         if (!EnsureVisibleHandle(index)) break;
         kgfx_obj *obj = kgfx_obj_ref(visible_handles[index]);
         if (!obj || obj->kind != KGFX_OBJ_TEXT) break;
-        const int number = sac->draft_top + i + 1;
+        const int number = sac->draft_top + i + 1 + (byte > fold.close ? (int)fold.hidden : 0);
         const uint32_t end = draft_end(draft, byte);
+        const char *issue = sac_line_issue(draft + byte, end - byte);
+        const bool hint = byte == caret_line_start && sac->signature[0];
+        const bool folded = fold.hidden && byte == fold.start;
         ksb out;
         ksb_init(&out, visible_text[index], sizeof(visible_text[index]));
         if (gutter)
@@ -359,7 +367,7 @@ void Terminal::DrawInlineEditor(int slot, int rows)
             ksb_puts(&out, number == 1 ? tags[1] : tags[5]);
             if (number == 1) ksb_puts(&out, prompt);
             else for (int j = 0; j < prompt_width; ++j) ksb_putc(&out, ' ');
-            ksb_puts(&out, tags[5]);
+            ksb_puts(&out, issue ? KTEXT_INLINE_COLOR("FF968E") : tags[5]);
             int place = 10000;
             int padding = 0;
             while (place > number) { place /= 10; ++padding; }
@@ -390,6 +398,13 @@ void Terminal::DrawInlineEditor(int slot, int rows)
                         ksb_puts(&out, tags[previous]);
                     }
                     ksb_putc(&out, ch >= ' ' && ch <= '~' ? ch : ch == '\t' ? ' ' : '?');
+                }
+                else if (folded || issue || hint)
+                {
+                    ksb_puts(&out, issue ? KTEXT_INLINE_COLOR("FF968E") : tags[5]);
+                    const char *note = folded ? " [+]" : hint ? sac->signature : issue;
+                    if (!folded) { ksb_putc(&out, ' '); ++column; }
+                    for (int j = 0; note[j] && column + j < right; ++j) ksb_putc(&out, note[j]);
                 }
                 else if (p == caret && first == last)
                 {
@@ -427,7 +442,7 @@ void Terminal::DrawInlineEditor(int slot, int rows)
                 selection->visible = active;
             }
         }
-        if (draft[end]) byte = end + 1u;
+        byte = draft_end(draft, fold.Last(byte)) + 1u;
         obj->u.text.font = font_ptr;
         obj->u.text.text = visible_text[index];
         obj->u.text.x = content_x;
@@ -528,6 +543,9 @@ uint32_t Terminal::PasteIntoSacPrompt(const char *text, uint32_t first, uint32_t
     }
     memcpy(sac->draft, text, original_length + 1u);
     sac->draft_length = original_length;
+    sac->draft_anchor = first;
+    sac->draft_caret = last;
+    sac->journal.Reset();
     ReplaceDraft(first, last, paste, length);
     sac->draft_top = sac->draft_left = 0;
     OpenInlineDraft(nullptr, false);
@@ -543,9 +561,11 @@ void Terminal::IndentDraft(uint32_t first, uint32_t last, bool unindent)
     {
         end = start;
         while (end - start < 4u && text[end] == ' ') ++end;
+        if (start == end) return;
         const uint32_t caret = first - (first < end ? first - start : end - start);
         ReplaceDraft(start, end, nullptr, 0);
         sac->draft_anchor = sac->draft_caret = caret;
+        sac->journal.RememberEditSelection(sac->draft_caret, sac->draft_anchor);
         return;
     }
 
@@ -577,6 +597,7 @@ void Terminal::IndentDraft(uint32_t first, uint32_t last, bool unindent)
     ReplaceDraft(start, end, output, used);
     sac->draft_anchor = reversed ? start + used : start;
     sac->draft_caret = reversed ? start : start + used;
+    sac->journal.RememberEditSelection(sac->draft_caret, sac->draft_anchor);
 }
 
 void Terminal::InsertDraftNewline(uint32_t first, uint32_t last)
@@ -588,7 +609,7 @@ void Terminal::InsertDraftNewline(uint32_t first, uint32_t last)
     uint32_t end = word;
     while (end < first && sac_identifier(draft[end])) ++end;
     const bool block = sac_edit_opens_block(draft + word, end - word);
-    const bool indent = block || sac_edit_token_equals(draft + word, end - word, "else");
+    const bool indent = sac_pipe_indent(draft, start, first) || block || sac_edit_token_equals(draft + word, end - word, "else");
     const uint32_t spaces = word - start;
     const uint32_t body = 1u + spaces + (indent ? 4u : 0u);
     const bool close = block && last == sac->draft_length;
@@ -605,6 +626,7 @@ void Terminal::InsertDraftNewline(uint32_t first, uint32_t last)
     }
     ReplaceDraft(first, last, insert, size);
     sac->draft_caret = sac->draft_anchor = first + body;
+    sac->journal.RememberEditSelection(sac->draft_caret, sac->draft_anchor);
 }
 
 void Terminal::UpdateInlineEditor()
@@ -623,6 +645,7 @@ void Terminal::UpdateInlineEditor()
         --app_event_count;
         if (key.type != SACX_TERMINAL_KEY_DOWN && key.type != SACX_TERMINAL_KEY_REPEAT)
             continue;
+        sac->signature[0] = 0;
         const bool enter = key.usage == KEY_ENTER || key.usage == KEY_KP_ENTER;
         if (key.usage == KEY_ESCAPE)
         {
@@ -640,13 +663,15 @@ void Terminal::UpdateInlineEditor()
                 argument_completion.valid = false;
                 RememberModeLine(sac->draft, strchr(sac->draft, '\n') ||
                                              sac->draft_length >= DIHOS_MODE_HISTORY_LINE_CAP);
-                const char *preview = HistoryEntry(ActiveModeHistory()->count - 1u);
-                if (preview) dihos_shell_remember(&shell, preview);
+                const char *preview = ActiveModeHistory()->count ? HistoryEntry(ActiveModeHistory()->count - 1u) : nullptr;
+                if (preview && !dihos_history_sensitive(sac->draft)) dihos_shell_remember(&shell, preview);
                 sac->editing = false;
                 PrintInputEcho(prompt, sac->draft, true);
                 line_open = 0;
                 sac->draft_length = sac->draft_caret = sac->draft_anchor = 0u;
+                sac->fold = {};
                 sac->draft[0] = 0;
+                sac->journal.Reset();
             }
             current_result = 0u;
             redraw = true;
@@ -667,9 +692,16 @@ void Terminal::UpdateInlineEditor()
         const bool vertical = key.usage == KEY_UP || key.usage == KEY_DOWN;
         if (!vertical) sac->draft_goal = UINT32_MAX;
 
-        if (key.usage == KEY_LEFT || key.usage == KEY_RIGHT || vertical ||
+        if (key.usage == KEY_F6)
+        {
+            sac->fold.Toggle(draft, length, start);
+            anchor = caret;
+            sac->draft_top = 0;
+        }
+        else if (key.usage == KEY_LEFT || key.usage == KEY_RIGHT || vertical ||
             key.usage == KEY_HOME || key.usage == KEY_END)
         {
+            if (shift) sac->fold = {};
             if (key.usage == KEY_LEFT)
                 caret = selected && !shift && !ctrl ? first : ctrl ? draft_word_left(draft, caret) : draft_previous(draft, caret);
             else if (key.usage == KEY_RIGHT)
@@ -681,16 +713,30 @@ void Terminal::UpdateInlineEditor()
                 if (sac->draft_goal == UINT32_MAX)
                     sac->draft_goal = draft_column(draft, start, caret);
                 const bool up = key.usage == KEY_UP;
-                if ((up && start) || (!up && end < length))
+                const uint32_t bottom = draft_end(draft, sac->fold.Last(start));
+                if ((up && start) || (!up && bottom < length))
                 {
-                    caret = up ? draft_start(draft, start - 1u) : end + 1u;
+                    caret = up ? sac->fold.First(draft_start(draft, start - 1u)) : bottom + 1u;
                     const uint32_t stop = draft_end(draft, caret);
                     for (uint32_t col = 0; col < sac->draft_goal && caret < stop; ++col)
                         caret = draft_next(draft, caret);
                 }
                 else if (shift) caret = up ? 0u : length;
             }
+            if (sac->fold.hidden && caret > draft_end(draft, sac->fold.start) &&
+                caret <= draft_end(draft, sac->fold.close)) sac->fold = {};
             if (!shift) anchor = caret;
+        }
+        else if (ctrl && (key.usage == KEY_Z || key.usage == KEY_Y))
+        {
+            sac->fold = {};
+            sac->journal.ReplayEdit(sac->Buffer(), key.usage == KEY_Y || shift);
+            argument_completion.valid = false;
+        }
+        else if (key.usage == KEY_F2 && !selected && caret == end)
+        {
+            if (!sac_local_signature(draft, length, start, sac->signature, sizeof(sac->signature)) &&
+                !OpenPicker(false, nullptr, Browse::Commands)) return;
         }
         else if (ctrl && key.usage == KEY_R)
         {
@@ -698,6 +744,7 @@ void Terminal::UpdateInlineEditor()
         }
         else if (ctrl && key.usage == KEY_A)
         {
+            sac->fold = {};
             anchor = 0u;
             caret = length;
         }
@@ -779,6 +826,7 @@ void Terminal::UpdateInlineEditor()
                     ReplaceDraft(first, last, pair, size + 2u);
                     caret = first + size + 1u;
                     anchor = first + 1u;
+                    sac->journal.RememberEditSelection(sac->draft_caret, sac->draft_anchor);
                 }
             }
             else ReplaceDraft(first, last, &ch, 1u);

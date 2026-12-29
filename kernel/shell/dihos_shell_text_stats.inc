@@ -1,3 +1,93 @@
+static int dihos_cmd_calculate(dihos_shell_stage *stage)
+{
+    const char *action = stage->name + sizeof("math ") - 1;
+    int eval = !strcmp(action, "eval");
+    int trig = !strcmp(action, "sin") || !strcmp(action, "cos") || !strcmp(action, "tan");
+    int inverse = !strcmp(action, "asin") || !strcmp(action, "acos") ||
+                  !strcmp(action, "atan") || !strcmp(action, "atan2");
+    int convert = !strcmp(action, "convert");
+    const char *unit = 0, *from = 0, *to = 0;
+    const char *args[sizeof(stage->positional) / sizeof(stage->positional[0]) + 1];
+    unsigned count = 0;
+    if (stage->has_stdin) args[count++] = stage->stdin_text;
+    for (unsigned i = 0; i < stage->positional_count; ++i)
+    {
+        const char *word = stage->positional[i];
+        if ((trig || inverse) && !strncmp(word, "unit=", 5))
+        {
+            if (unit || (strcmp(word + 5, "degrees") && strcmp(word + 5, "radians")))
+            {
+                terminal_error("Specify unit=degrees or unit=radians once.");
+                return -1;
+            }
+            unit = word + 5;
+        }
+        else if (convert && !strncmp(word, "from=", 5) && !from) from = word + 5;
+        else if (convert && !strncmp(word, "to=", 3) && !to) to = word + 3;
+        else args[count++] = word;
+    }
+    if (convert && (count != 1 || !from || !to || !*from || !*to ||
+                    strchr(from, '"') || strchr(to, '"') || strchr(from, '\\') || strchr(to, '\\')))
+    {
+        terminal_error("Use math convert VALUE from=UNIT to=UNIT.");
+        return -1;
+    }
+    if (eval && stage->has_stdin && count != 1)
+    {
+        terminal_error("math eval accepts an expression or piped input.");
+        return -1;
+    }
+    unsigned radix = convert ? dihos_math_radix(from) : 0;
+    int degrees = unit && !strcmp(unit, "degrees");
+    char expression[DIHOS_SHELL_LINE_CAP], result[128];
+    ksb b;
+    ksb_init(&b, expression, sizeof(expression));
+    if (inverse && degrees) ksb_puts(&b, "degrees(");
+    if (!eval) { ksb_puts(&b, action); ksb_putc(&b, '('); }
+    if (trig && degrees) ksb_puts(&b, "radians(");
+    for (unsigned i = 0; i < count; ++i)
+    {
+        if (i) ksb_putc(&b, eval ? ' ' : ',');
+        if (!eval) ksb_putc(&b, '(');
+        if (radix && radix != 10)
+        {
+            // These are literal digits. In particular FF is not a SAC name.
+            const char *at = args[i];
+            while (dihos_is_space(*at)) ++at;
+            ksb_putc(&b, '"');
+            while (*at && !dihos_is_space(*at))
+            {
+                if (!strchr("0123456789abcdefABCDEFxXoO+-", *at))
+                {
+                    terminal_error("Invalid digit for the source base.");
+                    return -1;
+                }
+                ksb_putc(&b, *at++);
+            }
+            while (dihos_is_space(*at)) ++at;
+            if (*at) { terminal_error("Supply one integer for base conversion."); return -1; }
+            ksb_putc(&b, '"');
+        }
+        else ksb_puts(&b, args[i]);
+        if (!eval) ksb_putc(&b, ')');
+    }
+    if (convert)
+    {
+        ksb_puts(&b, ",\""); ksb_puts(&b, from);
+        ksb_puts(&b, "\",\""); ksb_puts(&b, to); ksb_putc(&b, '"');
+    }
+    if (!eval) ksb_putc(&b, ')');
+    if (degrees) ksb_putc(&b, ')');
+    if (b.overflow) { terminal_error("Expression too long."); return -1; }
+    if (dihos_script_calculate(stage->session, expression, result, sizeof(result), &stage->text_result))
+    {
+        terminal_error(result);
+        return -1;
+    }
+    terminal_print(result);
+    return 0;
+}
+
 static void dihos_print_i64(int64_t number)
 {
     if (number < 0) terminal_print_inline("-");
@@ -96,7 +186,67 @@ static void dihos_number_sift(int64_t *values, uint32_t root, uint32_t count)
     }
 }
 
-static void dihos_number_median(int64_t *values, uint32_t count)
+// Use one power-of-ten scale for the entire batch. Integer-only streams keep
+// the full int64 range, including the exact even-median path below.
+static unsigned dihos_decimal_places(const char *text)
+{
+    unsigned most = 0;
+    for (; *text; ++text)
+    {
+        if (*text != '.') continue;
+        unsigned digits = 0;
+        while (text[1] >= '0' && text[1] <= '9')
+        {
+            ++text;
+            if (++digits > 6) return 7;
+        }
+        if (digits > most) most = digits;
+    }
+    return most;
+}
+
+static int dihos_scaled_integer(const char *text, unsigned size, unsigned places, int64_t *out)
+{
+    if (!places) return dihos_text_integer(text, size, out);
+    char digits[32];
+    unsigned n = 0, fraction = 0, dot = 0, seen = 0;
+    for (unsigned i = 0; i < size; ++i)
+    {
+        char c = text[i];
+        if (c == '.' && !dot) { dot = 1; continue; }
+        if (c >= '0' && c <= '9') { ++seen; fraction += dot; }
+        else if (i || (c != '-' && c != '+')) return -1;
+        if (n >= sizeof(digits) - 6) return -1;
+        digits[n++] = c;
+    }
+    if (!seen || fraction > places) return -1;
+    while (fraction++ < places) digits[n++] = '0';
+    return dihos_text_integer(digits, n, out);
+}
+
+static void dihos_print_scaled(uint64_t magnitude, unsigned scale)
+{
+    dihos_print_dec_value(magnitude / scale);
+    magnitude %= scale;
+    if (!magnitude) return;
+    char digits[9] = ".";
+    unsigned i = 1;
+    while (magnitude && scale > 1)
+    {
+        scale /= 10;
+        digits[i++] = (char)('0' + magnitude / scale);
+        magnitude %= scale;
+    }
+    terminal_print_inline(digits);
+}
+
+static void dihos_print_scaled_signed(int64_t n, unsigned scale)
+{
+    if (n < 0) terminal_print_inline("-");
+    dihos_print_scaled(n < 0 ? 0u - (uint64_t)n : (uint64_t)n, scale);
+}
+
+static void dihos_number_median(int64_t *values, uint32_t count, unsigned scale)
 {
     for (uint32_t i = count / 2u; i; --i) dihos_number_sift(values, i - 1u, count);
     for (uint32_t i = count - 1u; i; --i)
@@ -108,10 +258,31 @@ static void dihos_number_median(int64_t *values, uint32_t count)
     }
     const int64_t upper = values[count / 2u];
     if (count % 2u)
-        dihos_print_i64(upper);
+        dihos_print_scaled_signed(upper, scale);
     else
     {
         const int64_t lower = values[count / 2u - 1u];
+        if (scale > 1)
+        {
+            int64_t whole = lower / 2 + upper / 2;
+            int half = (int)(lower % 2 + upper % 2);
+            whole += half / 2;
+            half %= 2;
+            if (whole < 0 || (!whole && half < 0)) terminal_print_inline("-");
+            uint64_t mag = whole < 0 ? 0u - (uint64_t)whole : (uint64_t)whole;
+            if (half && ((whole < 0 && half > 0) || (whole > 0 && half < 0))) --mag;
+            if (!half) dihos_print_scaled(mag, scale);
+            else
+            {
+                dihos_print_dec_value(mag / scale);
+                char decimal[10] = ".";
+                unsigned i = 1;
+                while (scale > 1) { scale /= 10; decimal[i++] = (char)('0' + mag / scale % 10); }
+                decimal[i] = '5';
+                terminal_print_inline(decimal);
+            }
+            return;
+        }
         int64_t mid = lower / 2 + upper / 2;
         const int64_t halves = lower % 2 + upper % 2;
         mid += halves / 2;
@@ -130,8 +301,8 @@ static void dihos_number_median(int64_t *values, uint32_t count)
 
 static int dihos_cmd_numbers(dihos_shell_stage *stage)
 {
-    const char *action = stage->name + sizeof("numbers ") - 1u;
-    const int average = !strcmp(action, "average");
+    const char *action = stage->name + sizeof("math ") - 1u;
+    const int average = !strcmp(action, "average") || !strcmp(action, "mean");
     const int total = !strcmp(action, "sum");
     const int count_only = !strcmp(action, "count");
     const int median = !strcmp(action, "median");
@@ -146,6 +317,15 @@ static int dihos_cmd_numbers(dihos_shell_stage *stage)
         return -1;
     }
 
+    unsigned places = stage->has_stdin ? dihos_decimal_places(stage->stdin_text) : 0;
+    for (unsigned i = 0; i < stage->positional_count; ++i)
+    {
+        unsigned digits = dihos_decimal_places(stage->positional[i]);
+        if (digits > places) places = digits;
+    }
+    if (places > 6) { terminal_error("Use at most six decimal places."); return -1; }
+    unsigned scale = 1;
+    for (unsigned i = 0; i < places; ++i) scale *= 10;
     enum { MEDIAN_LIMIT = 65536 };
     unsigned capacity = stage->has_stdin ? stage->stdin_len / 2u + 1u : stage->positional_count;
     if (capacity > MEDIAN_LIMIT) capacity = MEDIAN_LIMIT;
@@ -182,12 +362,12 @@ static int dihos_cmd_numbers(dihos_shell_stage *stage)
         if (stage->has_stdin && !size) continue;
 
         int64_t number;
-        if (dihos_text_integer(value, size, &number))
+        if (dihos_scaled_integer(value, size, places, &number))
         {
             char at[16];
             dihos_u64_to_dec(index + 1u, at, sizeof(at));
-            dihos_error3(stage->has_stdin ? "Expected a whole number on line " :
-                                           "Expected a whole number in argument ", at, ".");
+            dihos_error3(stage->has_stdin ? "Expected a number on line " :
+                                           "Expected a number in argument ", at, ".");
             goto done;
         }
         if (!count) anchor = number;
@@ -197,7 +377,7 @@ static int dihos_cmd_numbers(dihos_shell_stage *stage)
         {
             if (count == capacity)
             {
-                terminal_error("numbers median accepts up to 65536 values.");
+                terminal_error("math median accepts up to 65536 values.");
                 goto done;
             }
             values[count] = number;
@@ -229,23 +409,24 @@ static int dihos_cmd_numbers(dihos_shell_stage *stage)
         terminal_error("This operation needs at least one number.");
         goto done;
     }
-    if (total) dihos_print_i64(sum);
+    if (total) dihos_print_scaled_signed(sum, scale);
+    else if (average && places) dihos_print_stat((double)sum / count / scale);
     else if (average) dihos_print_mean(sum, count);
     else if (count_only) dihos_print_dec_value(count);
-    else if (!strcmp(action, "min")) dihos_print_i64(low);
-    else if (!strcmp(action, "max")) dihos_print_i64(high);
-    else if (!strcmp(action, "range")) dihos_print_dec_value((uint64_t)high - (uint64_t)low);
-    else if (median) dihos_number_median(values, count);
+    else if (!strcmp(action, "min")) dihos_print_scaled_signed(low, scale);
+    else if (!strcmp(action, "max")) dihos_print_scaled_signed(high, scale);
+    else if (!strcmp(action, "range")) dihos_print_scaled((uint64_t)high - (uint64_t)low, scale);
+    else if (median) dihos_number_median(values, count, scale);
     else
     {
-        const double population_variance = squares > 0.0 ? squares / count : 0.0;
+        const double population_variance = squares > 0.0 ? squares / count / scale / scale : 0.0;
         if (summary)
         {
             terminal_print_inline("Count: "); dihos_print_dec_value(count);
-            terminal_print_inline("\nMin: "); dihos_print_i64(low);
-            terminal_print_inline("\nMax: "); dihos_print_i64(high);
-            terminal_print_inline("\nRange: "); dihos_print_dec_value((uint64_t)high - (uint64_t)low);
-            terminal_print_inline("\nAverage: "); dihos_print_stat((double)anchor + mean);
+            terminal_print_inline("\nMin: "); dihos_print_scaled_signed(low, scale);
+            terminal_print_inline("\nMax: "); dihos_print_scaled_signed(high, scale);
+            terminal_print_inline("\nRange: "); dihos_print_scaled((uint64_t)high - (uint64_t)low, scale);
+            terminal_print_inline("\nAverage: "); dihos_print_stat(((double)anchor + mean) / scale);
             terminal_print_inline("\nVariance: "); dihos_print_stat(population_variance);
             terminal_print_inline("\nStddev: ");
         }

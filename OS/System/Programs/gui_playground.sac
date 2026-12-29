@@ -32,42 +32,42 @@ let maximized = 0
 
 while true
     gui:wait $win -> event
-    if "$event" == "close"
+    if event == "close"
         system echo Playground closed from the title bar.
         break
     end
-    if "$event" == "fullscreen"
-        let maximized = 1
+    if event == "fullscreen"
+        maximized = 1
         gui:set $mode_label "Fullscreen"
         gui:set $full "Restore window"
     end
-    if "$event" == "restore"
-        let maximized = 0
+    if event == "restore"
+        maximized = 0
         gui:set $mode_label "Windowed"
         gui:set $full "Go fullscreen"
     end
-    if "$event" == "click:$full"
-        if $maximized == 1
+    if event == "click:$full"
+        if maximized == 1
             gui:fullscreen $win 0
         else
             gui:fullscreen $win 1
         end
     end
-    if "$event" == "click:$open"
+    if event == "click:$open"
         gui:show $controls
     end
-    if "$event" == "click:$back"
+    if event == "click:$back"
         gui:show $home
     end
-    if "$event" == "click:$apply"
+    if event == "click:$apply"
         gui:value $name -> person
         gui:set $greeting "Hello, $person"
     end
-    if "$event" == "submit:$name"
+    if event == "submit:$name"
         gui:value $name -> person
         gui:set $greeting "Hello, $person"
     end
-    if "$event" == "click:$quit"
+    if event == "click:$quit"
         break
     end
 end

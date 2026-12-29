@@ -3,13 +3,13 @@ title DIHOS Shell Smoke Tests
 system echo DIHOS shell smoke tests
 
 if exists /ShellTests
-  files remove /ShellTests -r -f
+  exit 1 /ShellTests already exists. Choose an empty test volume.
 end
 
-files make-folder /ShellTests -f
-files make-folder /ShellTests/dest -f
-files make-folder /ShellTests/nested -f
-files write /ShellTests/source.txt "alpha\nbeta\ngamma\n" -f
+files make-folder /ShellTests unsafe=yes
+files make-folder /ShellTests/dest unsafe=yes
+files make-folder /ShellTests/nested unsafe=yes
+files write /ShellTests/source.txt "alpha\nbeta\ngamma\n" unsafe=yes
 files write "/ShellTests/with spaces.txt" quoted unsafe=yes
 test check isfile "/ShellTests/with spaces.txt"
 if %status% != 0
@@ -38,7 +38,7 @@ if %status% != 0
   exit 1 ./ did not resolve to current directory
 end
 
-files move /ShellTests/source.txt /ShellTests/dest -f
+files move /ShellTests/source.txt /ShellTests/dest unsafe=yes
 test check isfile /ShellTests/dest/source.txt
 if %status% != 0
   exit 1 moving into folder failed
@@ -49,7 +49,7 @@ if %status% != 0
   exit 1 read match count pipeline failed
 end
 
-system echo "c\nb\na\na\n" | text sort | text unique | text save-copy /ShellTests/sorted.txt -f
+system echo "c\nb\na\na\n" | text sort | text unique | text save-copy /ShellTests/sorted.txt unsafe=yes
 test check isfile /ShellTests/sorted.txt
 if %status% != 0
   exit 1 sort unique save-copy pipeline failed
@@ -60,36 +60,43 @@ if %status% != 0
   exit 1 packaged command resolution failed
 end
 
-ls
-if %status% == 0
-  exit 1 old alias still resolves
+let rejected = false
+try
+  ls
+catch
+  rejected = true
 end
-fs:list /
-if %status% == 0
-  exit 1 old namespace spelling still resolves
+assert rejected
+rejected = false
+try
+  fs:list /
+catch
+  rejected = true
 end
+assert rejected
 
 system echo pipeline | text sort
 if %status% != 0
   exit 1 echo pipeline did not report its own status
 end
 
-system run /OS/System/Programs/Shell/test/result.sac out=result
-system echo Checking nested script results
-if %status% != 7
-  exit 1 script status did not survive logging
+let nestedFailed = false
+try
+  system run /OS/System/Programs/Shell/test/result.sac out=result
+catch
+  assert %status% == 7
+  nestedFailed = true
 end
+assert nestedFailed
 test equal $result terminal-result
 if %status% != 0
   exit 1 script output variable was not assigned
 end
 
 files remove "/ShellTests/with spaces.txt"
-if %status% == 0
-  exit 1 unapproved remove succeeded
-end
+assert %status% == 0
 
 files go /
-files remove /ShellTests -r -f
+files remove /ShellTests recursive=yes unsafe=yes
 system echo DIHOS shell smoke tests passed
 exit 0 ok

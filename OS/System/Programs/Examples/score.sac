@@ -1,0 +1,36 @@
+# Try help, blue 3, gold, show, reset and quit.
+let bluePoints = 0
+let goldPoints = 0
+
+shell score
+    command blue(points: int = 1)
+        # Add points for Blue. Defaults to one.
+        bluePoints += points
+        system echo "Blue $bluePoints   Gold $goldPoints"
+    end
+
+    command gold(points: int = 1)
+        # Add points for Gold. Defaults to one.
+        goldPoints += points
+        system echo "Blue $bluePoints   Gold $goldPoints"
+    end
+
+    command show()
+        # Show the current leader and margin.
+        if bluePoints == goldPoints
+            system echo "Tied at $bluePoints"
+        else if bluePoints > goldPoints
+            system echo "Blue leads by ${bluePoints - goldPoints}"
+        else
+            system echo "Gold leads by ${goldPoints - bluePoints}"
+        end
+    end
+
+    command reset()
+        # Start another round.
+        bluePoints = 0
+        goldPoints = 0
+        system echo "New round"
+    end
+end
+system echo "Final score: Blue $bluePoints   Gold $goldPoints"

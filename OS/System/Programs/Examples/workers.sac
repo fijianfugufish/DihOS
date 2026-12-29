@@ -1,0 +1,19 @@
+# Two cooperative tasks count different sections of a trail.
+fn climb(distance: int, stride: int = 1) -> int
+    let height = 0
+    for stepNumber from 1 to distance
+        height += stride
+    end
+    return height
+end
+
+let strideSize = 2
+async climb(60, strideSize) -> ridge
+async climb(90) -> valley
+# Each task has its own copy of the inputs.
+strideSize = 10
+
+# Results arrive in the order requested here.
+await all(valley, ridge) -> heights
+system echo "Valley: ${heights[1]} m   Ridge: ${heights[2]} m"
+system echo "Total ascent: ${heights[1] + heights[2]} m"

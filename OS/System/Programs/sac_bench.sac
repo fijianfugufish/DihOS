@@ -1,0 +1,38 @@
+# SAC Bench v1. Foreground timings include desktop scheduling.
+fn twiceBench(x: int) -> int
+    return x * 2
+end
+
+system echo SAC Bench v1 - elapsed milliseconds
+let benchI = 0
+let benchTotal = 0
+let benchStart = %milliseconds%
+while benchI < 3000
+    benchI += 1
+    if benchI <= 1500
+        benchTotal += 1
+    else
+        benchTotal += 2
+    end
+end
+let benchLoop = %milliseconds% - benchStart
+assert benchTotal == 4500
+system echo Branches 3000 iterations $benchLoop ms
+
+benchI = 0
+benchTotal = 0
+benchStart = %milliseconds%
+while benchI < 500
+    benchI += 1
+    benchTotal += twiceBench(benchI)
+end
+let benchCalls = %milliseconds% - benchStart
+assert benchTotal == 250500
+system echo Functions 500 calls $benchCalls ms
+
+benchStart = %milliseconds%
+stream range 1 to 10000 | math sum -> benchTotal
+let benchStream = %milliseconds% - benchStart
+assert benchTotal == 50005000
+system echo Stream 10000 items $benchStream ms
+system echo SAC Bench v1 PASS

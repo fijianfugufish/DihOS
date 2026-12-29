@@ -1,0 +1,16 @@
+# Import these typed functions from forecast.sac.
+fn fahrenheit(celsius: float) -> float
+    if celsius < -273.15
+        throw "Temperature below absolute zero"
+    end
+    return celsius * 1.8 + 32
+end
+
+fn describe(celsius: float) -> string
+    if celsius <= 0
+        return "Freezing"
+    else if celsius >= 30
+        return "Hot"
+    end
+    return "Mild"
+end

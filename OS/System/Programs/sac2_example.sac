@@ -1,0 +1,49 @@
+# Run with system run /OS/System/Programs/sac2_example.sac
+fn scale(x: int, factor: int = 2) -> int
+    return x * factor
+end
+
+fn bounds(values: list) -> list
+    return min(values), max(values)
+end
+
+fn atLeast(minimum: int)
+    for item in stdin
+        if item >= minimum
+            yield item
+        end
+    end
+end
+
+fn counting(n: int)
+    while true
+        yield n
+        n += 1
+    end
+end
+
+let a = scale(7)
+assert scale(scale(2)) == 8
+defer system echo "Cleanup complete"
+let scores = [4, 2, 4, 7, 3]
+let high = filter(scores, {x => x >= 4})
+let squares = map(high, {x => x^2})
+let pair = bounds(squares)
+assert pair[1] == 16 and pair[2] == 49
+let total = $(math sum $scores)
+assert total == 20
+$scores | atLeast 4 | math sum -> selected
+assert selected == 15
+system echo "Selected total: $selected"
+$scores | stream filter {x => x >= 4} | stream map {x => x^2} | math sum -> squaresTotal
+assert squaresTotal == 81
+stream generate counting(0) | atLeast 1 | stream take 5 | stream reduce 1 {a,x => a*x} -> product
+assert product == 120
+system echo "Streams: $squaresTotal and $product"
+math eval sqrt(144) -> root
+switch root
+case 12
+    system echo "SAC2 passed: $a and ${mean(scores)}"
+default
+    throw "Unexpected square root"
+end

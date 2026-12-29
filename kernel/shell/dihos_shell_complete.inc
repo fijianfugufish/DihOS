@@ -15,6 +15,59 @@ static int dihos_complete_suffix(const char *prefix, const char *const *values, 
     return suffix[0] != 0;
 }
 
+// Return handled even on zero matches, so generic variable completion
+// cannot suggest an incompatible scalar in a collection position.
+int dihos_shell_complete_reference(const dihos_shell_session *session, const dihos_script_var *vars,
+                                   uint32_t count, const char *line, char *suffix, uint32_t cap)
+{
+    const char *end = line + strlen(line), *name = end;
+    while (name > line && ((name[-1] >= 'a' && name[-1] <= 'z') ||
+           (name[-1] >= 'A' && name[-1] <= 'Z') || (name[-1] >= '0' && name[-1] <= '9') || name[-1] == '_'))
+        --name;
+    if (!cap || name == line || name[-1] != '$') return 0;
+    enum dihos_argument_kind kind = dihos_shell_argument_kind(line, (uint32_t)(name - line - 1));
+    if (kind != DIHOS_ARG_TABLE && kind != DIHOS_ARG_LIST && kind != DIHOS_ARG_DICT) return 0;
+    unsigned typed = (unsigned)(end - name), shared = 0;
+    const char *first = 0;
+    const dihos_named_table *table = session->tables;
+    for (unsigned i = 0; kind == DIHOS_ARG_TABLE ? table != 0 : i < count; ++i)
+    {
+        const char *candidate;
+        unsigned length;
+        if (kind == DIHOS_ARG_TABLE)
+        {
+            candidate = table->name;
+            table = table->next;
+            if (strchr(candidate, '-') || (*candidate >= '0' && *candidate <= '9')) continue;
+            length = (unsigned)strlen(candidate);
+        }
+        else
+        {
+            candidate = vars[i].name;
+            length = (unsigned)strlen(candidate);
+            if (kind == DIHOS_ARG_LIST && length > 6 && !strcmp(candidate + length - 6, "_count") &&
+                vars[i].kind == SAC_INT && vars[i].number >= 0) length -= 6;
+            else if (vars[i].kind != (kind == DIHOS_ARG_LIST ? SAC_LIST : SAC_DICT)) continue;
+        }
+        if (length < typed || strncmp(candidate, name, typed)) continue;
+        if (!first) { first = candidate; shared = length; }
+        else
+        {
+            if (length < shared) shared = length;
+            unsigned j = typed;
+            while (j < shared && first[j] == candidate[j]) ++j;
+            shared = j;
+        }
+    }
+    suffix[0] = 0;
+    if (first && shared > typed && shared - typed < cap)
+    {
+        memcpy(suffix, first + typed, shared - typed);
+        suffix[shared - typed] = 0;
+    }
+    return 1;
+}
+
 static int dihos_complete_file(const char *cwd, const char *word, int dirs_only,
                                int scripts_only, char *suffix, uint32_t cap)
 {
@@ -96,6 +149,17 @@ int dihos_shell_complete_arguments_at(const dihos_shell_session *session, const 
 {
     if (!session || !input || !suffix || cap < 2u) return 0;
     suffix[0] = 0;
+    if (kind == DIHOS_MODE_ARCHIVE || kind == DIHOS_MODE_NETWORK || kind == DIHOS_MODE_PROCESS)
+    {
+        char expanded[DIHOS_SHELL_LINE_CAP];
+        ksb b;
+        ksb_init(&b, expanded, sizeof(expanded));
+        ksb_puts(&b, dihos_prompt_group(kind));
+        ksb_putc(&b, ' ');
+        ksb_puts(&b, input);
+        if (b.overflow || !strchr(input, ' ') || strchr(input, '|') || strchr(input, ';')) return 0;
+        return dihos_shell_complete_arguments_at(session, cwd, DIHOS_MODE_NONE, expanded, suffix, cap);
+    }
     const int tool_mode = kind == DIHOS_MODE_DATA || kind == DIHOS_MODE_JOBS;
     if (kind != DIHOS_MODE_NONE && kind != DIHOS_MODE_SAC && !tool_mode) return 0;
     const char *start = input;
@@ -158,8 +222,40 @@ int dihos_shell_complete_arguments_at(const dihos_shell_session *session, const 
     }
     const char *group = words[0];
     const char *action = count > 1 ? words[1] : "";
+    if (!tool_mode && count == 2 && !strcmp(group, "terminal"))
+    {
+        if (!strcmp(action, "path")) return dihos_complete_file(cwd, word, 1, 0, suffix, cap);
+        if (!strcmp(action, "history") || !strcmp(action, "profile"))
+        {
+            static const char *const flags[] = {"on", "off", "clear"};
+            return dihos_complete_suffix(word, flags, !strcmp(action, "profile") ? 2 : 3, ' ', suffix, cap);
+        }
+    }
+    if (!tool_mode && count >= 2 && (!strcmp(group, "string") || !strcmp(group, "lists")))
+    {
+        static const struct { const char *action; const char *options[5]; } options[] = {
+            {"split", {"delim="}}, {"join", {"delim="}}, {"slice", {"start=", "count="}},
+            {"pad", {"width=", "fill=", "side=left", "side=right"}}, {"format", {"pattern="}},
+            {"replace", {"from=", "to="}}, {"starts", {"value="}}, {"ends", {"value="}},
+            {"contains", {"value="}}, {"sort", {"order=asc", "order=desc"}},
+            {"append", {"expr="}}, {"insert", {"expr=", "index="}}, {"remove", {"index="}}
+        };
+        for (unsigned i = 0; i < sizeof(options) / sizeof(*options); ++i)
+            if (!strcmp(action, options[i].action))
+            {
+                unsigned n = 0;
+                while (options[i].options[n]) ++n;
+                return dihos_complete_suffix(word, options[i].options, n, ' ', suffix, cap);
+            }
+    }
+    if (tool_mode && count == 2 && *word == '$' && (!strcmp(group, "lists") || !strcmp(group, "tables")))
+    {
+        uint32_t *n = 0;
+        const dihos_script_var *vars = session->io.variables ? session->io.variables(&n, session->io.user) : 0;
+        return dihos_shell_complete_reference(session, vars, vars && n ? *n : 0, input, suffix, cap) && *suffix;
+    }
     if (count == 2 && !strcmp(group, "tables") &&
-        (!strcmp(action, "show") || !strcmp(action, "drop")))
+        (!strcmp(action, "show") || !strcmp(action, "drop") || !strcmp(action, "schema")))
     {
         const char *choices[DIHOS_TABLE_STORE_MAX];
         uint32_t n = 0u;
@@ -171,8 +267,10 @@ int dihos_shell_complete_arguments_at(const dihos_shell_session *session, const 
         (kind == DIHOS_MODE_JOBS ? count == 1 : count == 2))
     {
         const char *verb = kind == DIHOS_MODE_JOBS ? group : action;
-        if (!strcmp(verb, "watch") || !strcmp(verb, "cancel") || !strcmp(verb, "status") ||
-            !strcmp(verb, "output") || !strcmp(verb, "reply") || !strcmp(verb, "attach"))
+        if (!strcmp(verb, "info") || !strcmp(verb, "restart") || !strcmp(verb, "watch") || !strcmp(verb, "cancel") || !strcmp(verb, "status") ||
+            !strcmp(verb, "output") || !strcmp(verb, "reply") || !strcmp(verb, "attach") ||
+            !strcmp(verb, "foreground") || !strcmp(verb, "wait") || !strcmp(verb, "background") ||
+            !strcmp(verb, "pause") || !strcmp(verb, "resume") || !strcmp(verb, "detach"))
         {
             dihos_job_info jobs[16];
             char ids[16][12];
@@ -220,7 +318,9 @@ int dihos_shell_complete_arguments_at(const dihos_shell_session *session, const 
         return 0;
     }
     if ((!strcmp(group, "rows") && (!strcmp(action, "where") || !strcmp(action, "sort") ||
-         !strcmp(action, "take") || !strcmp(action, "select") || !strcmp(action, "values"))) ||
+         !strcmp(action, "compute") || !strcmp(action, "join") || !strcmp(action, "rename") ||
+         !strcmp(action, "filter") || !strcmp(action, "distinct") || !strcmp(action, "group") ||
+         !strcmp(action, "aggregate") || !strcmp(action, "take") || !strcmp(action, "select") || !strcmp(action, "values"))) ||
         (!strcmp(group, "text") && (!strcmp(action, "count") || !strcmp(action, "head") ||
                                     !strcmp(action, "match") || !strcmp(action, "field"))))
     {
@@ -261,12 +361,22 @@ int dihos_shell_complete_arguments_at(const dihos_shell_session *session, const 
         if (count == 3 && (!strcmp(words[2], "add") || !strcmp(words[2], "remove")))
             return dihos_complete_file(cwd, word, 0, 0, suffix, cap);
     }
+    if (!strcmp(group, "archive") && count >= 2)
+    {
+        if (count == 2 || !strcmp(action, "create")) return dihos_complete_file(cwd, word, 0, 0, suffix, cap);
+        if (!strcmp(action, "extract"))
+        {
+            if (count == 3) return dihos_complete_file(cwd, word, 1, 0, suffix, cap);
+            static const char *const flags[] = {"apply=yes", "unsafe=yes"};
+            return dihos_complete_suffix(word, flags, 2, ' ', suffix, cap);
+        }
+    }
     if (count == 1 && !strcmp(group, "dite"))
         return dihos_complete_file(cwd, word, 0, 0, suffix, cap);
     if (count == 2 && (!strcmp(group, "files") || (!strcmp(group, "text") && !strcmp(action, "page")) ||
                        (!strcmp(group, "system") && !strcmp(action, "run"))))
     {
-        const int directories = !strcmp(action, "go") || !strcmp(action, "list") ||
+        const int directories = !strcmp(action, "copy-to") || !strcmp(action, "go") || !strcmp(action, "list") ||
                                 !strcmp(action, "browse") || !strcmp(action, "pick") ||
                                 !strcmp(action, "tree") || !strcmp(action, "find");
         return dihos_complete_file(cwd, word, directories, 0, suffix, cap);

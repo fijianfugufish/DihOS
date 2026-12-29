@@ -1,8 +1,10 @@
 #include "shell/dihos_shell.h"
+#include "shell/sac_pipeline.h"
 
 #include "filesystem/dihos_path.h"
 #include "system/dihos_time.h"
 #include "kwrappers/kfile.h"
+#include "memory/pmem.h"
 #include "kwrappers/string.h"
 #include <stdint.h>
 
@@ -14,7 +16,14 @@ enum
     SCRIPT_BLOCK_END = 4,
     SCRIPT_BLOCK_WHILE = 5,
     SCRIPT_BLOCK_FOR = 6,
-    SCRIPT_BLOCK_FN = 7
+    SCRIPT_BLOCK_FN = 7,
+    SCRIPT_BLOCK_TRY,
+    SCRIPT_BLOCK_CATCH,
+    SCRIPT_BLOCK_SWITCH,
+    SCRIPT_BLOCK_CASE,
+    SCRIPT_BLOCK_DEFAULT,
+    SCRIPT_BLOCK_SHELL,
+    SCRIPT_BLOCK_COMMAND
 };
 
 enum
@@ -188,18 +197,84 @@ static int script_keyword(const char *line, const char *keyword)
     return line[len] == 0 || script_is_space(line[len]);
 }
 
+static const char *script_assignment_op(const char *s)
+{
+    if (!script_is_name_start(*s)) return 0;
+    while (script_is_name_char(*s)) ++s;
+    while (script_is_space(*s)) ++s;
+    if (*s == '=' && s[1] != '=') return s;
+    return *s && strchr("+-*/%^", *s) && s[1] == '=' ? s : 0;
+}
+
+// Inspect only unquoted stage boundaries. A filename or delimiter containing
+// a pipe is data and must not redirect an ordinary command into the SAC path.
+static const char *script_next_pipe(const char *line)
+{
+    int quoted = 0;
+    for (; *line; ++line)
+    {
+        if (*line == '\\' && line[1]) { ++line; continue; }
+        if (*line == '"') quoted = !quoted;
+        if (quoted) continue;
+        if (*line == ';' || *line == '&' || (*line == '|' && line[1] == '|')) break;
+        if (*line == '|') return line;
+    }
+    return 0;
+}
+
+static int script_stream_source(const char *line)
+{
+    if (script_keyword(line, "stream")) return 1;
+    if (*line == '^')
+    {
+        ++line;
+        if (*line == '^') ++line;
+        else while (script_is_digit(*line)) ++line;
+        while (script_is_space(*line)) ++line;
+        if (*line == '|') ++line;
+        while (script_is_space(*line)) ++line;
+        return script_keyword(line, "stream");
+    }
+    if (script_keyword(line, "files"))
+    {
+        line += 5;
+        while (script_is_space(*line)) ++line;
+        if (!script_keyword(line, "read") && !script_keyword(line, "list")) return 0;
+        while ((line = script_next_pipe(line)) != 0)
+        {
+            ++line;
+            while (script_is_space(*line)) ++line;
+            if (script_keyword(line, "stream")) return 1;
+        }
+        return 0;
+    }
+    if (*line != '$' || !script_is_name_start(line[1])) return 0;
+    ++line;
+    while (script_is_name_char(*line)) ++line;
+    while (script_is_space(*line)) ++line;
+    return *line == '|' && line[1] != '|';
+}
+
 int dihos_script_is_statement(const char *line)
 {
     static const char *const statements[] = {
-        "if", "else", "end", "while", "for", "fn", "continue", "break", "return",
-        "include", "let", "unset", "goto", "call", "exit", "input", "wait", "list", "title",
+        "shell", "command", "if", "else", "end", "while", "for", "fn", "continue", "break", "return", "try", "catch", "throw", "assert", "async", "await", "export", "unexport", "defer", "switch", "case", "default",
+        "include", "let", "const", "unset", "goto", "call", "exit", "input", "wait", "list", "title",
         "add", "sub", "mul", "div", "pow", "mod", "rand", "seed", "pick",
         "and", "nand", "or", "xor", "nor", "not", "band", "bnand", "bor",
         "bxor", "bnor", "bnot", "shl", "shr", "rol", "ror", "cmp", "eq",
         "neq", "lt", "lte", "gt", "gte", "abs"
     };
     while (script_is_space(*line)) ++line;
-    if (*line == '#' || *line == ':' || script_module_word(line)) return 1;
+    if (script_stream_source(line) || script_keyword(line, "yield")) return 1;
+    if (script_assignment_op(line) || *line == '#' || *line == ':' || script_module_word(line)) return 1;
+    int quoted = 0;
+    for (const char *c = line; *c; ++c)
+    {
+        if (*c == '\\' && c[1]) { ++c; continue; }
+        if (*c == '"') quoted = !quoted;
+        if (!quoted && *c == '-' && c[1] == '>' && c != line && script_is_space(c[-1])) return 1;
+    }
     for (uint32_t i = 0; i < sizeof(statements) / sizeof(*statements); ++i)
         if (script_keyword(line, statements[i])) return 1;
     return 0;
@@ -390,6 +465,31 @@ static int script_parse_double(const char *text, double *out)
         }
     }
 
+    if (saw_digit && (text[i] == 'e' || text[i] == 'E'))
+    {
+        ++i;
+        int inverse = text[i] == '-';
+        if (inverse || text[i] == '+') ++i;
+        if (!script_is_digit(text[i])) return -1;
+        unsigned exponent = 0;
+        while (script_is_digit(text[i]))
+        {
+            exponent = 10 * exponent + (unsigned)(text[i++] - '0');
+            if (exponent > 324) return -1;
+        }
+        // Divide in stages so an exponent below -308 needs no overflowing divisor.
+        double before = value;
+        while (exponent >= 16)
+        {
+            value = inverse ? value / 1e16 : value * 1e16;
+            exponent -= 16;
+        }
+        double factor = 1;
+        for (unsigned j = 0; j < exponent; ++j) factor *= 10;
+        value = inverse ? value / factor : value * factor;
+        if ((before && !value) || value > __DBL_MAX__) return -1;
+    }
+
     if (!saw_digit || text[i] != 0)
         return -1;
 
@@ -421,6 +521,12 @@ static void script_double_to_text(double value, char *out, uint32_t cap)
     if (value > 1000000000000.0)
         value = 1000000000000.0;
 
+    unsigned exponent = 0;
+    if (value > 0 && value < 0.000001)
+    {
+        while (value < 1 && exponent < 324) { value *= 10; ++exponent; }
+        if (value >= 9.9999995) { value = 1; --exponent; }
+    }
     scaled = (uint64_t)(value * 1000000.0 + 0.5);
     int_part = scaled / 1000000u;
     frac_part = (uint32_t)(scaled % 1000000u);
@@ -430,9 +536,6 @@ static void script_double_to_text(double value, char *out, uint32_t cap)
     if (negative && (int_part != 0u || frac_part != 0u))
         ksb_putc(&b, '-');
     ksb_puts(&b, int_buf);
-
-    if (frac_part == 0u)
-        return;
 
     frac_buf[6] = 0;
     for (i = 0u; i < 6u; ++i)
@@ -454,9 +557,26 @@ static void script_double_to_text(double value, char *out, uint32_t cap)
     while (frac_len > 0u && frac_buf[frac_len - 1u] == '0')
         --frac_len;
 
-    ksb_putc(&b, '.');
+    if (frac_len) ksb_putc(&b, '.');
     for (i = 0u; i < frac_len; ++i)
         ksb_putc(&b, frac_buf[i]);
+    if (exponent)
+    {
+        ksb_puts(&b, "e-");
+        script_u64_to_dec(exponent, int_buf, sizeof(int_buf));
+        ksb_puts(&b, int_buf);
+    }
+}
+
+// Table reductions share SAC's decimal range and display precision.
+int dihos_table_number(const char *text, double *value)
+{
+    return script_parse_double(text, value) || !(*value >= -1e12 && *value <= 1e12) ? -1 : 0;
+}
+
+void dihos_table_format(double value, char *out, uint32_t capacity)
+{
+    script_double_to_text(value, out, capacity);
 }
 
 static uint32_t script_seed_mix(uint32_t seed)
@@ -547,7 +667,7 @@ static int script_name_reserved(const char *name)
 {
     static const char *reserved[] = {
         "if", "else", "while", "for", "from", "to", "step", "in", "fn", "end",
-        "continue", "break", "return", "let", "unset",
+        "continue", "break", "return", "stream", "yield", "try", "catch", "throw", "assert", "async", "await", "export", "unexport", "defer", "switch", "case", "default", "let", "const", "unset",
         "goto", "call", "exit", "input", "wait", "list", "title", "help",
         "add", "sub", "mul", "div", "pow", "mod",
         "rand", "seed", "pick",
@@ -556,7 +676,7 @@ static int script_name_reserved(const char *name)
         "cmp", "eq", "neq", "lt", "lte", "gt", "gte", "abs",
         "exists", "isfile", "isdir", "true", "false", "void",
         "script", "script_raw", "script_dir", "status", "status_text",
-        "stdin", "argc", "cwd", "ticks", "seconds", "fattime", "console"};
+        "stdin", "argc", "cwd", "ticks", "milliseconds", "seconds", "fattime", "console"};
 
     if (!name)
         return 0;
@@ -608,39 +728,8 @@ static int script_build_list_index_name(const char *base, uint32_t index,
     return script_build_list_suffix_name(base, idx_text, out, out_cap);
 }
 
-static int script_get_list_count(dihos_script_runner *runner, const char *list_name, uint32_t *out_count)
-{
-    char count_name[DIHOS_SCRIPT_VAR_NAME_CAP];
-    const char *count_value = 0;
-    int parsed = 0;
-
-    if (!runner || !list_name || !out_count)
-        return -1;
-
-    if (script_build_list_suffix_name(list_name, "count", count_name, sizeof(count_name)) != 0)
-        return -1;
-    if (script_user_var_lookup(runner, count_name, &count_value) != 0)
-        return -1;
-    if (script_parse_i32(count_value, &parsed) != 0 || parsed < 0)
-        return -1;
-
-    *out_count = (uint32_t)parsed;
-    return 0;
-}
-
-static int script_get_list_item_value(dihos_script_runner *runner, const char *list_name,
-                                      uint32_t index, const char **out_value)
-{
-    char item_name[DIHOS_SCRIPT_VAR_NAME_CAP];
-
-    if (!runner || !list_name || !out_value)
-        return -1;
-    if (script_build_list_index_name(list_name, index, item_name, sizeof(item_name)) != 0)
-        return -1;
-    if (script_user_var_lookup(runner, item_name, out_value) != 0)
-        return -1;
-    return 0;
-}
+static int script_get_list_count(dihos_script_runner *, const char *, uint32_t *);
+static int script_get_list_item_value(dihos_script_runner *, const char *, uint32_t, const char **);
 
 static dihos_script_call_frame *script_current_frame(dihos_script_runner *runner)
 {
@@ -656,13 +745,18 @@ static int script_find_var_in_list(const dihos_script_var *vars, uint32_t count,
     if (!vars || !name)
         return -1;
 
-    for (i = 0u; i < count; ++i)
+    for (i = count; i-- > 0u;)
     {
         if (strcmp(vars[i].name, name) == 0)
             return (int)i;
     }
 
     return -1;
+}
+
+static int sac_compatible(int declared, int kind)
+{
+    return !declared || declared == kind || (declared == SAC_FLOAT && kind == SAC_INT);
 }
 
 static int script_set_var_in_list(dihos_script_var *vars, uint32_t *count, uint32_t cap,
@@ -680,9 +774,23 @@ static int script_set_var_in_list(dihos_script_var *vars, uint32_t *count, uint3
             return -1;
         idx = (int)(*count);
         (*count)++;
+        memset(&vars[idx], 0, sizeof(vars[idx]));
         script_copy(vars[idx].name, sizeof(vars[idx].name), name);
     }
 
+    dihos_script_var *slot = &vars[idx];
+    if (slot->immutable) return -1;
+    double number = 0;
+    int kind = SAC_STRING;
+    if (slot->declared != SAC_STRING && !script_parse_double(value, &number))
+    {
+        if (number < -1e12 || number > 1e12) kind = SAC_STRING;
+        else if (slot->declared == SAC_BOOL && (number == 0 || number == 1)) kind = SAC_BOOL;
+        else kind = number == (double)(int64_t)number ? SAC_INT : SAC_FLOAT;
+    }
+    if (!sac_compatible(slot->declared, kind)) return -1;
+    slot->kind = slot->declared ? slot->declared : kind;
+    slot->number = number;
     script_copy(vars[idx].value, sizeof(vars[idx].value), value ? value : "");
     return 0;
 }
@@ -695,7 +803,7 @@ static void script_unset_var_in_list(dihos_script_var *vars, uint32_t *count, co
         return;
 
     idx = script_find_var_in_list(vars, *count, name);
-    if (idx < 0)
+    if (idx < 0 || vars[idx].immutable)
         return;
 
     for (uint32_t i = (uint32_t)idx + 1u; i < *count; ++i)
@@ -782,11 +890,16 @@ int dihos_script_list_command(dihos_shell_session *session, const char *name,
         dihos_shell_session_error(session, "lists require a SAC environment");
         return -1;
     }
+    if (text && script_find_var_in_list(vars, *count, name) >= 0)
+    {
+        dihos_shell_session_error(session, "Name already bound. Choose a new list name.");
+        return -1;
+    }
     int old_count = 0;
     const int old_slot = script_find_var_in_list(vars, *count, count_name);
     const int valid_old = old_slot >= 0 &&
         !script_parse_i32(vars[old_slot].value, &old_count) &&
-        old_count >= 0 && old_count <= (int)DIHOS_SCRIPT_MAX_VARS;
+        old_count >= 0 && old_count <= (int)(DIHOS_SCRIPT_MAX_VARS);
     if (!text)
     {
         if (!valid_old)
@@ -933,11 +1046,7 @@ static void script_set_status(dihos_script_runner *runner, int status)
 
 static void script_error(dihos_script_runner *runner, const char *message)
 {
-    char buf[128];
-    char line_no[16];
-    ksb b;
-
-    if (!runner)
+    if (!runner || runner->pending_function || runner->pending_command[0])
         return;
 
     runner->finished = 1u;
@@ -950,17 +1059,8 @@ static void script_error(dihos_script_runner *runner, const char *message)
     runner->exit_text[0] = 0;
     script_set_status(runner, -1);
 
-    ksb_init(&b, buf, sizeof(buf));
-    ksb_puts(&b, "script error");
-    if (runner->pc < runner->line_count)
-    {
-        script_u32_to_dec(runner->pc + 1u, line_no, sizeof(line_no));
-        ksb_puts(&b, " line ");
-        ksb_puts(&b, line_no);
-    }
-    ksb_puts(&b, ": ");
-    ksb_puts(&b, message ? message : "unknown error");
-    dihos_shell_session_error(runner->session, buf);
+    script_copy(runner->exit_text, sizeof(runner->exit_text), message ? message : "unknown error");
+    if (!runner->loaded) dihos_shell_session_error(runner->session, runner->exit_text);
 }
 
 static char *script_next_token(char **cursor)
@@ -1073,7 +1173,7 @@ static int script_find_function_by_name(const dihos_script_runner *runner, const
 
     for (i = 0u; i < runner->function_count; ++i)
     {
-        if (script_module_at(runner, runner->functions[i].entry_line) == module &&
+        if (!runner->functions[i].shell_id && script_module_at(runner, runner->functions[i].entry_line) == module &&
             strcmp(runner->functions[i].name, name) == 0)
             return (int)i;
     }
@@ -1119,6 +1219,8 @@ static int script_runtime_value(dihos_script_runner *runner, const char *name, c
         script_u32_to_dec(runner->arg_count, out, out_cap);
     else if (strcmp(name, "cwd") == 0)
         script_copy(out, out_cap, (runner->session ? runner->session->cwd : "/"));
+    else if (strcmp(name, "milliseconds") == 0)
+        script_u64_to_dec(dihos_time_monotonic_ms(), out, out_cap);
     else if (strcmp(name, "ticks") == 0)
         script_u64_to_dec((uint64_t)dihos_time_ticks(), out, out_cap);
     else if (strcmp(name, "seconds") == 0)
@@ -1149,6 +1251,184 @@ static void script_set_expand_error(char *err, uint32_t err_cap, const char *mes
     }
 }
 
+static char *script_strip_quotes(char *text);
+static int script_math_pow_int(double base, int exponent, double *out);
+static int script_path_kind(dihos_script_runner *runner, const char *path);
+#include "dihos_expression.inc"
+
+static int script_get_list_count(dihos_script_runner *runner, const char *list_name, uint32_t *out_count)
+{
+    char count_name[DIHOS_SCRIPT_VAR_NAME_CAP];
+    const char *count_value = 0;
+    int parsed = 0;
+
+    if (!runner || !list_name || !out_count)
+        return -1;
+
+    const dihos_script_var *binding = sac_binding(runner, list_name, 0);
+    if (binding && binding->kind == SAC_LIST)
+    {
+        *out_count = (uint32_t)binding->number;
+        return 0;
+    }
+    int rows = dihos_shell_table_row(runner->session, list_name, 0, 0, 0, 0);
+    if (!binding && rows >= 0)
+    {
+        *out_count = (uint32_t)rows;
+        return 0;
+    }
+    if (script_build_list_suffix_name(list_name, "count", count_name, sizeof(count_name)) != 0)
+        return -1;
+    if (script_user_var_lookup(runner, count_name, &count_value) != 0)
+        return -1;
+    if (script_parse_i32(count_value, &parsed) != 0 || parsed < 0)
+        return -1;
+
+    *out_count = (uint32_t)parsed;
+    return 0;
+}
+
+static int script_get_list_item_value(dihos_script_runner *runner, const char *list_name,
+                                      uint32_t index, const char **out_value)
+{
+    char item_name[DIHOS_SCRIPT_VAR_NAME_CAP];
+
+    if (!runner || !list_name || !out_value)
+        return -1;
+    const dihos_script_var *binding = sac_binding(runner, list_name, 0);
+    if (binding && binding->kind == SAC_LIST)
+    {
+        sac_value value = sac_lookup(sac_read(binding), 0, index);
+        if (!value.kind) return -1;
+        *out_value = value.text;
+        return 0;
+    }
+    if (script_build_list_index_name(list_name, index, item_name, sizeof(item_name)) != 0)
+        return -1;
+    if (script_user_var_lookup(runner, item_name, out_value) != 0)
+        return -1;
+    return 0;
+}
+
+int dihos_script_table_target(dihos_script_runner *runner, const char *name)
+{
+    return runner && script_var_declaration_valid(name) && !sac_binding(runner, name, 0);
+}
+
+#include "dihos_value_commands.inc"
+
+// Materialise a typed capture only after the producer has succeeded.
+static int sac_capture_value(dihos_script_runner *r, const char *name, sac_value v)
+{
+    if (!r || !name) return -1;
+    int substitute = !*name && r->pending_command[0];
+    if (!substitute && !script_var_declaration_valid(name)) return -1;
+    dihos_script_var *slot = substitute ? 0 : sac_binding(r, name, 1);
+    if ((slot && slot->immutable) || (!substitute && dihos_shell_table_row(r->session, name, 0, 0, 0, 0) >= 0)) return -1;
+    if (substitute) return sac_save_operand(r, SAC_COMMAND_RESULT, v);
+    if (slot && !sac_compatible(slot->declared, v.kind)) return -1;
+    return sac_store(r, name, slot, r->scope_at[r->pc], slot ? slot->declared : 0, 0, v);
+}
+
+int dihos_script_capture_value(dihos_script_runner *r, const char *name, const dihos_script_var *value)
+{
+    return sac_capture_value(r, name, sac_read(value));
+}
+
+int dihos_script_capture(dihos_script_runner *r, const char *name, const char *data, int kind)
+{
+    sac_parser p = {.runner = r};
+    sac_value v = {SAC_STRING, 0, data};
+    if (kind == DIHOS_CAPTURE_NUMBER && !strncmp(data, "count: ", 7)) data += 7;
+    if (kind == DIHOS_CAPTURE_LINES)
+    {
+        unsigned count = 0;
+        while (*data)
+        {
+            const char *end = data;
+            while (*end && *end != '\n') ++end;
+            unsigned len = (unsigned)(end - data);
+            if (len && data[len - 1] == '\r') --len;
+            if (len >= sizeof(p.display)) return -1;
+            memcpy(p.display, data, len);
+            p.display[len] = 0;
+            if (sac_append_record(&p, "", (sac_value){SAC_STRING, 0, p.display})) return -1;
+            ++count;
+            data = *end ? end + 1 : end;
+        }
+        v = sac_finish_collection(&p, 0, count, 0);
+        if (p.error) return -1;
+    }
+    else
+    {
+        unsigned len = (unsigned)strlen(data);
+        if (len && data[len - 1] == '\n') --len;
+        if (len >= DIHOS_SCRIPT_VAR_VALUE_CAP) return -1;
+        memcpy(p.strings, data, len);
+        v.text = p.strings;
+        if (kind == DIHOS_CAPTURE_NUMBER)
+        {
+            double n;
+            if (script_parse_double(v.text, &n)) return -1;
+            v = sac_numeric(&p, n, 0);
+            if (p.error) return -1;
+        }
+    }
+    return sac_capture_value(r, name, v);
+}
+
+// Expanded data must never introduce new shell control tokens or close a quote.
+static void script_expand_argument(ksb *b, const char *value, int quoted)
+{
+    int wrap = !quoted && (!*value || *value == '-');
+    if (!quoted)
+        for (const char *s = value; *s; ++s)
+            if (script_is_space(*s) || strchr("=;|&<>^\"\\", *s)) { wrap = 1; break; }
+    if (wrap) ksb_putc(b, '"');
+    for (; *value; ++value)
+    {
+        if (*value == '"' || *value == '\\') ksb_putc(b, '\\');
+        ksb_putc(b, *value);
+    }
+    if (wrap) ksb_putc(b, '"');
+}
+
+// Pass a verified binding name to handlers that already read packed SAC
+// values. Never turn the contents of a string into an expression.
+static int script_typed_argument(dihos_script_runner *r, ksb *out, const char *name,
+                                 char *error, uint32_t cap)
+{
+    enum dihos_argument_kind kind = dihos_shell_argument_kind(out->dst, (uint32_t)out->len);
+    if (kind == DIHOS_ARG_TEXT) return 0;
+    const dihos_script_var *slot = sac_binding(r, name, 0);
+    const char *why = 0;
+    if (kind == DIHOS_ARG_TABLE)
+    {
+        if (slot || dihos_shell_table_row(r->session, name, 0, 0, 0, 0) < 0)
+            why = "expected a saved table";
+    }
+    else if (kind == DIHOS_ARG_LIST)
+    {
+        uint32_t count;
+        if (slot ? slot->kind != SAC_LIST :
+            (dihos_shell_table_row(r->session, name, 0, 0, 0, 0) >= 0 ||
+             script_get_list_count(r, name, &count))) why = "expected a list";
+    }
+    else if (kind == DIHOS_ARG_DICT)
+    {
+        if (!slot || slot->kind != SAC_DICT) why = "expected a dictionary";
+    }
+    else if (!slot) why = "expected a SAC value";
+    if (why)
+    {
+        script_set_expand_error(error, cap, why, name);
+        return -1;
+    }
+    if (kind == DIHOS_ARG_ITEM) ksb_puts(out, "expr=");
+    ksb_puts(out, name);
+    return 1;
+}
+
 static int script_expand_vars(dihos_script_runner *runner, const char *input, char *out, uint32_t cap,
                               char *err, uint32_t err_cap, int prompt)
 {
@@ -1162,9 +1442,17 @@ static int script_expand_vars(dihos_script_runner *runner, const char *input, ch
     if (err && err_cap)
         err[0] = 0;
 
+    int quoted = 0;
     ksb_init(&b, out, cap);
     while (input[i])
     {
+        if (input[i] == '\\' && input[i + 1])
+        {
+            ksb_putc(&b, input[i++]);
+            ksb_putc(&b, input[i++]);
+            continue;
+        }
+        if (input[i] == '"') quoted = !quoted;
         if (input[i] == '$')
         {
             ++i;
@@ -1177,28 +1465,18 @@ static int script_expand_vars(dihos_script_runner *runner, const char *input, ch
 
             if (input[i] == '{')
             {
-                char name[DIHOS_SCRIPT_VAR_NAME_CAP];
-                uint32_t n = 0u;
-
-                ++i;
-                while (input[i] && input[i] != '}' && n + 1u < sizeof(name))
-                    name[n++] = input[i++];
-                if (input[i] != '}')
+                sac_parser parser = {.runner = runner, .calls = !prompt && !runner->pending_command[0], .source = input, .at = input + i + 1};
+                sac_value result = sac_parse(&parser, 1, 1);
+                sac_skip(&parser);
+                if (!parser.error && *parser.at != '}') sac_fail(&parser, "expected }");
+                if (parser.error)
                 {
-                    script_set_expand_error(err, err_cap, "bad variable expansion", "");
+                    sac_diagnostic(&parser, err, err_cap);
                     return -1;
                 }
-                name[n] = 0;
-                ++i;
-                {
-                    const char *value = 0;
-                    if (script_user_var_lookup(runner, name, &value) != 0)
-                    {
-                        script_set_expand_error(err, err_cap, "undefined variable", name);
-                        return -1;
-                    }
-                    ksb_puts(&b, value);
-                }
+                if (result.kind == SAC_STRING || sac_collection(result.kind)) script_expand_argument(&b, result.text, quoted);
+                else sac_print(&b, result);
+                i = (uint32_t)(parser.at - input) + 1;
                 continue;
             }
 
@@ -1210,6 +1488,15 @@ static int script_expand_vars(dihos_script_runner *runner, const char *input, ch
                 while (script_is_name_char(input[i]) && n + 1u < sizeof(name))
                     name[n++] = input[i++];
                 name[n] = 0;
+
+                if (!quoted && !b.overflow && b.len &&
+                    (script_is_space(out[b.len - 1]) || out[b.len - 1] == '=') &&
+                    (!input[i] || script_is_space(input[i]) || strchr("|&;<>", input[i])))
+                {
+                    int bound = script_typed_argument(runner, &b, name, err, err_cap);
+                    if (bound < 0) return -1;
+                    if (bound) continue;
+                }
 
                 if (n > 1u && name[n - 1u] == '_' &&
                     input[i] == '$' && script_is_name_start(input[i + 1u]))
@@ -1250,7 +1537,7 @@ static int script_expand_vars(dihos_script_runner *runner, const char *input, ch
                         return -1;
                     }
 
-                    ksb_puts(&b, item_value);
+                    script_expand_argument(&b, item_value, quoted);
                     i = j;
                     continue;
                 }
@@ -1272,7 +1559,7 @@ static int script_expand_vars(dihos_script_runner *runner, const char *input, ch
                                 }
                                 if (idx > 1u)
                                     ksb_putc(&b, ' ');
-                                ksb_puts(&b, item_value ? item_value : "");
+                                script_expand_argument(&b, item_value ? item_value : "", quoted);
                             }
                             continue;
                         }
@@ -1280,7 +1567,34 @@ static int script_expand_vars(dihos_script_runner *runner, const char *input, ch
                         script_set_expand_error(err, err_cap, "undefined variable", name);
                         return -1;
                     }
-                    ksb_puts(&b, value);
+                    dihos_script_var *slot = sac_binding(runner, name, 0);
+                    if (slot && (sac_collection(slot->kind) || slot->kind == SAC_TABLE))
+                    {
+                        sac_parser parser = {.runner = runner, .source = input, .at = input + i};
+                        sac_value result = sac_access(&parser, sac_read(slot), 1);
+                        if (parser.error)
+                        {
+                            sac_diagnostic(&parser, err, err_cap);
+                            return -1;
+                        }
+                        i = (uint32_t)(parser.at - input);
+                        if (!quoted && result.kind == SAC_LIST)
+                        {
+                            const char *cursor = sac_records(result);
+                            for (unsigned j = 0; j < (unsigned)result.number; ++j)
+                            {
+                                const char *key;
+                                sac_value item = sac_next_record(&cursor, &key);
+                                if (j) ksb_putc(&b, ' ');
+                                script_expand_argument(&b, item.text, 0);
+                            }
+                        }
+                        else if (result.kind == SAC_STRING || sac_collection(result.kind) || result.kind == SAC_TABLE)
+                            script_expand_argument(&b, result.text, quoted);
+                        else sac_print(&b, result);
+                        continue;
+                    }
+                    script_expand_argument(&b, value, quoted);
                 }
                 continue;
             }
@@ -1320,11 +1634,11 @@ static int script_expand_vars(dihos_script_runner *runner, const char *input, ch
 
                 if (arg_index == 0u)
                 {
-                    ksb_puts(&b, runner->friendly_path);
+                    script_expand_argument(&b, runner->friendly_path, quoted);
                 }
                 else if (arg_index <= runner->arg_count)
                 {
-                    ksb_puts(&b, runner->args[arg_index - 1u]);
+                    script_expand_argument(&b, runner->args[arg_index - 1u], quoted);
                 }
 
                 continue;
@@ -1356,7 +1670,7 @@ static int script_expand_vars(dihos_script_runner *runner, const char *input, ch
                     script_set_expand_error(err, err_cap, "unknown runtime value", name);
                     return -1;
                 }
-                ksb_puts(&b, runtime_buf);
+                script_expand_argument(&b, runtime_buf, quoted);
                 continue;
             }
 
@@ -1466,161 +1780,6 @@ static char *script_parse_text_tail(char *text)
     return start;
 }
 
-static int script_eval_condition(dihos_script_runner *runner, char *condition, int *out_true)
-{
-    static const char *ops[] = {"==", "!=", "<=", ">=", "<", ">"};
-    char *expr = script_trim(condition);
-    char *op_pos = 0;
-    const char *op_text = 0;
-    char lhs_buf[DIHOS_SCRIPT_LINE_CAP];
-    char rhs_buf[DIHOS_SCRIPT_LINE_CAP];
-    char *lhs = 0;
-    char *rhs = 0;
-    uint32_t i = 0u;
-    double lhs_num = 0.0;
-    double rhs_num = 0.0;
-
-    if (!expr || !out_true || !expr[0])
-        return -1;
-
-    if (script_keyword(expr, "exists") || script_keyword(expr, "isfile") || script_keyword(expr, "isdir"))
-    {
-        int kind = 0;
-        const char *keyword = script_keyword(expr, "exists") ? "exists" :
-                              (script_keyword(expr, "isfile") ? "isfile" : "isdir");
-
-        rhs = script_strip_quotes(script_trim(expr + strlen(keyword)));
-        if (!rhs || !rhs[0])
-            return -1;
-
-        kind = script_path_kind(runner, rhs);
-        if (strcmp(keyword, "exists") == 0)
-            *out_true = kind != 0;
-        else if (strcmp(keyword, "isfile") == 0)
-            *out_true = kind == 1;
-        else
-            *out_true = kind == 2;
-        return 0;
-    }
-
-    {
-        char in_expr[DIHOS_SCRIPT_LINE_CAP];
-        char *in_cursor = 0;
-        char *lhs_token = 0;
-        char *in_kw = 0;
-        char *list_name = 0;
-        char *extra = 0;
-
-        script_copy(in_expr, sizeof(in_expr), expr);
-        in_cursor = in_expr;
-        lhs_token = script_next_token(&in_cursor);
-        in_kw = script_next_token(&in_cursor);
-        list_name = script_next_token(&in_cursor);
-        extra = script_next_token(&in_cursor);
-
-        if (lhs_token && in_kw && list_name && !extra && strcmp(in_kw, "in") == 0)
-        {
-            uint32_t list_count = 0u;
-            int matched = 0;
-            char *lhs_value = script_strip_quotes(lhs_token);
-
-            if (!script_var_declaration_valid(list_name))
-                return -1;
-            if (script_get_list_count(runner, list_name, &list_count) != 0)
-                return -1;
-
-            for (uint32_t idx = 1u; idx <= list_count; ++idx)
-            {
-                const char *item_value = 0;
-                int cmp = 0;
-
-                if (script_get_list_item_value(runner, list_name, idx, &item_value) != 0)
-                    return -1;
-                if (script_compare_values(lhs_value, item_value ? item_value : "", &cmp) != 0)
-                    return -1;
-                if (cmp == 0)
-                {
-                    matched = 1;
-                    break;
-                }
-            }
-
-            *out_true = matched ? 1 : 0;
-            return 0;
-        }
-    }
-
-    for (i = 0u; i < (uint32_t)(sizeof(ops) / sizeof(ops[0])); ++i)
-    {
-        op_pos = strstr(expr, ops[i]);
-        if (op_pos)
-        {
-            op_text = ops[i];
-            break;
-        }
-    }
-
-    if (!op_pos || !op_text)
-    {
-        int truth_value = 0;
-        char *bare = script_strip_quotes(expr);
-
-        if (script_parse_i32(bare, &truth_value) != 0)
-            return -1;
-
-        *out_true = truth_value != 0;
-        return 0;
-    }
-
-    memset(lhs_buf, 0, sizeof(lhs_buf));
-    memset(rhs_buf, 0, sizeof(rhs_buf));
-    if (op_pos > expr)
-    {
-        uint32_t lhs_len = (uint32_t)(op_pos - expr);
-        if (lhs_len >= sizeof(lhs_buf))
-            lhs_len = sizeof(lhs_buf) - 1u;
-        memcpy(lhs_buf, expr, lhs_len);
-        lhs_buf[lhs_len] = 0;
-    }
-    script_copy(rhs_buf, sizeof(rhs_buf), op_pos + strlen(op_text));
-
-    lhs = script_strip_quotes(lhs_buf);
-    rhs = script_strip_quotes(rhs_buf);
-
-    if (strcmp(op_text, "==") == 0)
-    {
-        if (script_parse_double(lhs, &lhs_num) == 0 && script_parse_double(rhs, &rhs_num) == 0)
-            *out_true = lhs_num == rhs_num;
-        else
-            *out_true = strcmp(lhs, rhs) == 0;
-        return 0;
-    }
-    if (strcmp(op_text, "!=") == 0)
-    {
-        if (script_parse_double(lhs, &lhs_num) == 0 && script_parse_double(rhs, &rhs_num) == 0)
-            *out_true = lhs_num != rhs_num;
-        else
-            *out_true = strcmp(lhs, rhs) != 0;
-        return 0;
-    }
-
-    if (script_parse_double(lhs, &lhs_num) != 0 || script_parse_double(rhs, &rhs_num) != 0)
-        return -1;
-
-    if (strcmp(op_text, "<") == 0)
-        *out_true = lhs_num < rhs_num;
-    else if (strcmp(op_text, "<=") == 0)
-        *out_true = lhs_num <= rhs_num;
-    else if (strcmp(op_text, ">") == 0)
-        *out_true = lhs_num > rhs_num;
-    else if (strcmp(op_text, ">=") == 0)
-        *out_true = lhs_num >= rhs_num;
-    else
-        return -1;
-
-    return 0;
-}
-
 static int script_line_kind(const char *source)
 {
     char work[DIHOS_SCRIPT_LINE_CAP];
@@ -1631,6 +1790,11 @@ static int script_line_kind(const char *source)
 
     if (!line[0] || line[0] == '#')
         return 0;
+    if (script_keyword(line, "switch")) return SCRIPT_BLOCK_SWITCH;
+    if (script_keyword(line, "case")) return SCRIPT_BLOCK_CASE;
+    if (!strcmp(line, "default")) return SCRIPT_BLOCK_DEFAULT;
+    if (!strcmp(line, "try")) return SCRIPT_BLOCK_TRY;
+    if (script_keyword(line, "catch")) return SCRIPT_BLOCK_CATCH;
     if (script_keyword(line, "else if"))
         return SCRIPT_BLOCK_ELSE_IF;
     if (script_keyword(line, "if"))
@@ -1643,80 +1807,42 @@ static int script_line_kind(const char *source)
         return SCRIPT_BLOCK_WHILE;
     if (script_keyword(line, "for"))
         return SCRIPT_BLOCK_FOR;
-    if (script_keyword(line, "fn"))
-        return SCRIPT_BLOCK_FN;
+    if (script_keyword(line, "fn")) return SCRIPT_BLOCK_FN;
+    if (script_keyword(line, "shell")) return SCRIPT_BLOCK_SHELL;
+    if (script_keyword(line, "command")) return SCRIPT_BLOCK_COMMAND;
     return 0;
 }
 
 static int script_is_block_start(int kind)
 {
-    return kind == SCRIPT_BLOCK_IF ||
+    return kind == SCRIPT_BLOCK_IF || kind == SCRIPT_BLOCK_TRY || kind == SCRIPT_BLOCK_SWITCH ||
            kind == SCRIPT_BLOCK_WHILE ||
            kind == SCRIPT_BLOCK_FOR ||
-           kind == SCRIPT_BLOCK_FN;
+           kind == SCRIPT_BLOCK_FN || kind == SCRIPT_BLOCK_SHELL || kind == SCRIPT_BLOCK_COMMAND;
 }
 
-static int script_find_matching_end(dihos_script_runner *runner, uint32_t start, uint32_t *target)
+// Validation links each branch to its next sibling or closing end. Follow
+// those links without re-parsing the body on every loop iteration.
+static int script_next_branch(const dihos_script_runner *runner, uint32_t line, uint32_t *target)
 {
-    uint32_t depth = 0u;
-
-    for (uint32_t i = start; i < runner->line_count; ++i)
-    {
-        int kind = script_line_kind(runner->lines[i]);
-
-        if (script_is_block_start(kind))
-            ++depth;
-        else if (kind == SCRIPT_BLOCK_END)
-        {
-            if (depth == 0u)
-            {
-                *target = i;
-                return 0;
-            }
-            --depth;
-        }
-    }
-
-    return -1;
+    if (line >= runner->line_count) return -1;
+    uint32_t next = runner->scope_end[line];
+    if (next <= line || next >= runner->line_count) return -1;
+    *target = next;
+    return 0;
 }
 
-static int script_find_if_branch_or_end(dihos_script_runner *runner, uint32_t start,
-                                        uint32_t *target, uint8_t *target_kind)
+static int script_find_matching_end(const dihos_script_runner *runner, uint32_t line, uint32_t *target)
 {
-    uint32_t depth = 0u;
-
-    for (uint32_t i = start; i < runner->line_count; ++i)
+    do
     {
-        int kind = script_line_kind(runner->lines[i]);
-
-        if (script_is_block_start(kind))
-        {
-            ++depth;
-            continue;
-        }
-
-        if (kind == SCRIPT_BLOCK_END)
-        {
-            if (depth == 0u)
-            {
-                *target = i;
-                *target_kind = (uint8_t)SCRIPT_BLOCK_END;
-                return 0;
-            }
-            --depth;
-            continue;
-        }
-
-        if (depth == 0u && (kind == SCRIPT_BLOCK_ELSE_IF || kind == SCRIPT_BLOCK_ELSE))
-        {
-            *target = i;
-            *target_kind = (uint8_t)kind;
-            return 0;
-        }
-    }
-
-    return -1;
+        if (script_next_branch(runner, line, &line)) return -1;
+    } while (runner->line_kind[line] != SCRIPT_BLOCK_END);
+    *target = line;
+    return 0;
 }
+
+static int sac_signature(const char *cursor, dihos_script_function *fn);
 
 static int script_parse_fn_header(char *line, dihos_script_function *out_fn)
 {
@@ -1729,6 +1855,7 @@ static int script_parse_fn_header(char *line, dihos_script_function *out_fn)
 
     memset(out_fn, 0, sizeof(*out_fn));
 
+    if (strchr(cursor, '(')) return sac_signature(cursor, out_fn);
     name = script_next_token(&cursor);
     if (!script_var_declaration_valid(name) || strlen(name) >= sizeof(out_fn->name))
         return -1;
@@ -1749,6 +1876,16 @@ static int script_parse_fn_header(char *line, dihos_script_function *out_fn)
 static void script_source_error(dihos_script_runner *runner, uint8_t module, uint32_t line,
                                 const char *message);
 
+static int script_prompt_member(const dihos_script_runner *r, unsigned owner, const char *name)
+{
+    if (!strcmp(name, "help") || !strcmp(name, "quit")) return 1;
+    for (unsigned i = 0; i < r->prompt_count; ++i)
+        if (r->prompts[i].parent == owner && !strcmp(name, r->prompts[i].name)) return 1;
+    for (unsigned i = 0; i < r->function_count; ++i)
+        if (r->functions[i].shell_id == owner && !strcmp(name, r->functions[i].name)) return 1;
+    return 0;
+}
+
 static int script_validate_and_index(dihos_script_runner *runner, uint8_t module)
 {
     script_block_entry stack[DIHOS_SCRIPT_MAX_LINES];
@@ -1764,9 +1901,55 @@ static int script_validate_and_index(dihos_script_runner *runner, uint8_t module
         script_copy(work, sizeof(work), runner->lines[i]);
         line = script_trim(work);
         kind = script_line_kind(line);
+        runner->line_kind[i] = (uint8_t)kind;
+        if (depth && stack[depth - 1].kind != SCRIPT_BLOCK_FN)
+            runner->scope_at[i] = (uint16_t)(stack[depth - 1].line_index + 1);
 
         if (!line[0] || line[0] == '#')
             continue;
+
+        int in_shell = depth && stack[depth - 1].kind == SCRIPT_BLOCK_SHELL;
+        if (in_shell && kind != SCRIPT_BLOCK_COMMAND && kind != SCRIPT_BLOCK_SHELL && kind != SCRIPT_BLOCK_END)
+            return -1;
+        if (kind == SCRIPT_BLOCK_SHELL)
+        {
+            char *name = script_trim(line + 5);
+            unsigned parent = in_shell ? stack[depth - 1].function_index : 0;
+            if (module || (depth && !in_shell) || !script_name_valid(name) ||
+                strlen(name) >= DIHOS_SCRIPT_FUNC_NAME_CAP || runner->prompt_count == DIHOS_SAC_SHELL_MAX ||
+                script_prompt_member(runner, parent, name)) return -1;
+            dihos_script_prompt *prompt = &runner->prompts[runner->prompt_count++];
+            script_copy(prompt->name, sizeof(prompt->name), name);
+            prompt->parent = parent;
+            prompt->header = i;
+            stack[depth++] = (script_block_entry){SCRIPT_BLOCK_SHELL, 0, i, runner->prompt_count};
+            continue;
+        }
+        if (kind == SCRIPT_BLOCK_COMMAND)
+        {
+            if (!in_shell || runner->function_count == DIHOS_SCRIPT_MAX_FUNCS) return -1;
+            unsigned owner = stack[depth - 1].function_index;
+            dihos_script_function *fn = &runner->functions[runner->function_count];
+            memset(fn, 0, sizeof(*fn));
+            fn->shell_id = owner;
+            if (sac_signature(line + 7, fn) || fn->result_type || script_prompt_member(runner, owner, fn->name))
+                return -1;
+            fn->entry_line = i + 1;
+            stack[depth++] = (script_block_entry){SCRIPT_BLOCK_FN, 0, i, (int)runner->function_count++};
+            continue;
+        }
+
+        if (kind == SCRIPT_BLOCK_CASE || kind == SCRIPT_BLOCK_DEFAULT)
+        {
+            if (!depth || (stack[depth-1].kind != SCRIPT_BLOCK_SWITCH &&
+                           stack[depth-1].kind != SCRIPT_BLOCK_CASE)) return -1;
+            if (kind == SCRIPT_BLOCK_CASE && !*script_trim(line + 4)) return -1;
+            runner->scope_end[stack[depth-1].line_index] = (uint16_t)i;
+            stack[depth-1].line_index = i;
+            stack[depth-1].kind = (uint8_t)kind;
+            continue;
+        }
+        if (depth && stack[depth-1].kind == SCRIPT_BLOCK_SWITCH) return -1;
 
         if (script_keyword(line, "include"))
         {
@@ -1792,6 +1975,8 @@ static int script_validate_and_index(dihos_script_runner *runner, uint8_t module
             if (depth == 0u || stack[depth - 1u].kind != SCRIPT_BLOCK_IF ||
                 stack[depth - 1u].seen_else)
                 return -1;
+            runner->scope_end[stack[depth - 1].line_index] = (uint16_t)i;
+            stack[depth - 1].line_index = i;
             continue;
         }
 
@@ -1800,11 +1985,23 @@ static int script_validate_and_index(dihos_script_runner *runner, uint8_t module
             if (depth == 0u || stack[depth - 1u].kind != SCRIPT_BLOCK_IF ||
                 stack[depth - 1u].seen_else)
                 return -1;
+            runner->scope_end[stack[depth - 1].line_index] = (uint16_t)i;
+            stack[depth - 1].line_index = i;
             stack[depth - 1u].seen_else = 1u;
             continue;
         }
 
-        if (kind == SCRIPT_BLOCK_WHILE || kind == SCRIPT_BLOCK_FOR)
+        if (kind == SCRIPT_BLOCK_CATCH)
+        {
+            if (!depth || stack[depth - 1].kind != SCRIPT_BLOCK_TRY) return -1;
+            char *target = script_trim(line + 5);
+            if (*target && !script_var_declaration_valid(target)) return -1;
+            runner->scope_end[stack[depth - 1].line_index] = (uint16_t)i;
+            stack[depth - 1].line_index = i;
+            stack[depth - 1].kind = SCRIPT_BLOCK_CATCH;
+            continue;
+        }
+        if (kind == SCRIPT_BLOCK_SWITCH || kind == SCRIPT_BLOCK_TRY || kind == SCRIPT_BLOCK_WHILE || kind == SCRIPT_BLOCK_FOR)
         {
             if (depth >= DIHOS_SCRIPT_MAX_LINES)
                 return -1;
@@ -1851,6 +2048,8 @@ static int script_validate_and_index(dihos_script_runner *runner, uint8_t module
                 return -1;
 
             --depth;
+            if (stack[depth].kind == SCRIPT_BLOCK_TRY) return -1;
+            runner->scope_end[stack[depth].line_index] = (uint16_t)i;
             if (stack[depth].kind == SCRIPT_BLOCK_FN)
             {
                 int fn_index = stack[depth].function_index;
@@ -1863,8 +2062,9 @@ static int script_validate_and_index(dihos_script_runner *runner, uint8_t module
 
         if (script_keyword(line, "return"))
         {
-            if (depth == 0u || stack[0].kind != SCRIPT_BLOCK_FN)
-                return -1;
+            unsigned enclosing = depth;
+            while (enclosing && stack[enclosing - 1].kind != SCRIPT_BLOCK_FN) --enclosing;
+            if (!enclosing) return -1;
             continue;
         }
 
@@ -1936,6 +2136,26 @@ static int script_finalize_line(dihos_script_runner *runner, char *line_buf, uin
 }
 
 #include "dihos_script_libraries.inc"
+static void vs_unwind(dihos_script_runner *r, unsigned depth);
+static int vs_log_failure(dihos_script_runner *r, unsigned depth, const char *message);
+static void script_prompt_open(dihos_script_runner *r, unsigned id);
+#include "dihos_calls.inc"
+#include "dihos_script_prompts.inc"
+// Source, variables, labels and functions are count-bounded. Loading
+// overwrites every live line and declaration. Binding initializes new slots.
+// Reset all metadata even when reusing a runner after a failed parse.
+static void script_reset_runner(dihos_script_runner *runner)
+{
+    memset(runner, 0, __builtin_offsetof(dihos_script_runner, lines));
+    for (unsigned i = 0; i < DIHOS_SCRIPT_MAX_CALL_DEPTH; ++i)
+    {
+        dihos_script_call_frame *frame = &runner->call_frames[i];
+        memset(&frame->var_count, 0, sizeof(*frame) - __builtin_offsetof(dihos_script_call_frame, var_count));
+    }
+    memset(runner->expression_data, 0, sizeof(*runner) - __builtin_offsetof(dihos_script_runner, expression_data));
+}
+
+#include "dihos_tasks.inc"
 
 int dihos_script_load_file(dihos_script_runner *runner, dihos_shell_session *session,
                            const char *raw_path, const char *friendly_path)
@@ -1959,7 +2179,7 @@ int dihos_script_load_file_with_args(dihos_script_runner *runner, dihos_shell_se
     if (!runner || !session || !raw_path || !raw_path[0])
         return -1;
 
-    memset(runner, 0, sizeof(*runner));
+    script_reset_runner(runner);
     runner->session = session;
     script_copy(runner->raw_path, sizeof(runner->raw_path), raw_path);
     script_copy(runner->friendly_path, sizeof(runner->friendly_path), friendly_path && friendly_path[0] ? friendly_path : raw_path);
@@ -1972,15 +2192,41 @@ int dihos_script_load_file_with_args(dihos_script_runner *runner, dihos_shell_se
         script_copy(runner->args[i], sizeof(runner->args[i]), (args && args[i]) ? args[i] : "");
 
     script_copy(runner->modules[0].path, sizeof(runner->modules[0].path), runner->friendly_path);
-    if (script_read_module(runner, raw_path, 0)) return -1;
-    return script_prepare(runner);
+    if (script_read_module(runner, raw_path, 0) || script_prepare(runner)) return -1;
+    // File scripts inherit copies of explicitly exported top-level values.
+    const dihos_script_runner *parent = session->script_runner;
+    const dihos_script_var *globals = 0;
+    uint32_t inherited = 0;
+    if (parent && parent != runner)
+    {
+        globals = parent->vars;
+        inherited = parent->var_count;
+    }
+    else if (session->io.variables)
+    {
+        uint32_t *n = 0;
+        globals = session->io.variables(&n, session->io.user);
+        if (globals && n) inherited = *n;
+    }
+    for (uint32_t i = 0; i < inherited; ++i)
+    {
+        if (!globals[i].exported || globals[i].scope) continue;
+        if (runner->var_count >= DIHOS_SCRIPT_MAX_VARS)
+        {
+            dihos_shell_session_error(session, "Too many exported values for this script.");
+            runner->loaded = 0;
+            return -1;
+        }
+        runner->vars[runner->var_count++] = globals[i];
+    }
+    return 0;
 }
 
 uint32_t dihos_script_export_vars(const dihos_script_runner *runner, dihos_script_var *out)
 {
     uint32_t count = 0;
     for (uint32_t i = 0; i < runner->var_count; ++i)
-        if (!script_name_reserved(runner->vars[i].name))
+        if (!runner->vars[i].scope && !script_name_reserved(runner->vars[i].name))
             out[count++] = runner->vars[i];
     return count;
 }
@@ -2008,7 +2254,7 @@ int dihos_script_load_text(dihos_script_runner *runner, dihos_shell_session *ses
 {
     if (!runner || !session || !text || count > DIHOS_SCRIPT_MAX_VARS)
         return -1;
-    memset(runner, 0, sizeof(*runner));
+    script_reset_runner(runner);
     runner->session = session;
     script_copy(runner->friendly_path, sizeof(runner->friendly_path), session->cwd);
     if (count)
@@ -2039,48 +2285,26 @@ int dihos_script_load_text(dihos_script_runner *runner, dihos_shell_session *ses
     return result;
 }
 
-static int script_parse_for_header(char *line, char *name_out, uint32_t name_cap,
-                                   double *from_out, double *to_out, double *step_out)
+static int script_parse_for_header(dihos_script_runner *r, const char *line, char *name,
+                                   double *from, double *to, double *step)
 {
-    char *cursor = line + 3u;
-    char *name = 0;
-    char *from_kw = 0;
-    char *from_text = 0;
-    char *to_kw = 0;
-    char *to_text = 0;
-    char *step_kw = 0;
-    char *step_text = 0;
-
-    if (!line || !name_out || !from_out || !to_out || !step_out)
-        return -1;
-
-    name = script_next_token(&cursor);
-    from_kw = script_next_token(&cursor);
-    from_text = script_next_token(&cursor);
-    to_kw = script_next_token(&cursor);
-    to_text = script_next_token(&cursor);
-    step_kw = script_next_token(&cursor);
-    step_text = script_next_token(&cursor);
-
-    if (!name || !from_kw || !from_text || !to_kw || !to_text)
-        return -1;
-    if (!script_var_declaration_valid(name))
-        return -1;
-    if (strcmp(from_kw, "from") != 0 || strcmp(to_kw, "to") != 0)
-        return -1;
-    if (script_parse_double(from_text, from_out) != 0 || script_parse_double(to_text, to_out) != 0)
-        return -1;
-
-    *step_out = 1.0;
-    if (step_kw)
-    {
-        if (strcmp(step_kw, "step") != 0 || !step_text || script_next_token(&cursor))
-            return -1;
-        if (script_parse_double(step_text, step_out) != 0)
-            return -1;
-    }
-
-    script_copy(name_out, name_cap, name);
+    sac_parser p = {.runner = r, .calls = 1, .source = line, .at = line + 3};
+    sac_skip(&p);
+    if (!sac_name(&p, name) || !script_var_declaration_valid(name)) return -1;
+    sac_skip(&p);
+    if (!sac_word(&p, "from")) return -1;
+    sac_value first = sac_parse(&p, 1, 1);
+    if (p.error) return sac_report(&p);
+    if (!sac_word(&p, "to")) return -1;
+    sac_value last = sac_parse(&p, 1, 1);
+    if (p.error) return sac_report(&p);
+    sac_value delta = {SAC_INT, 1, 0};
+    if (sac_word(&p, "step")) delta = sac_expression(&p);
+    if (p.error) return sac_report(&p);
+    if (*p.at || first.kind > SAC_FLOAT || last.kind > SAC_FLOAT || delta.kind > SAC_FLOAT) return -1;
+    *from = first.number;
+    *to = last.number;
+    *step = delta.number;
     return 0;
 }
 
@@ -2102,7 +2326,7 @@ static int script_parse_for_list_header(char *line,
 
     if (!item_name || !in_kw || !list_name || script_next_token(&cursor) != 0)
         return -1;
-    if (!script_var_declaration_valid(item_name) || !script_var_declaration_valid(list_name))
+    if (!script_var_declaration_valid(item_name) || (strcmp(list_name, "stdin") && !script_var_declaration_valid(list_name)))
         return -1;
     if (strcmp(in_kw, "in") != 0)
         return -1;
@@ -2126,7 +2350,7 @@ static void script_print_help(dihos_script_runner *runner)
         "Literals and values:",
         "  - Numbers: `12`, `-4`, `3.5`.",
         "  - Binary prefix: `0b1011` (also supports signs like `-0b10`).",
-        "  - Booleans: `true` -> 1, `false` -> 0.",
+        "  - Booleans: true and false. Conditions support and, or, not.",
         "  - Strings in quotes support `\\n` newline escape.",
         "",
         "Variable expansion:",
@@ -2134,19 +2358,23 @@ static void script_print_help(dihos_script_runner *runner)
         "  - `%0`, `%1`, ... -> script path / args.",
         "  - `%name%` runtime values. Built-ins:",
         "      script, script_raw, script_dir, status, status_text, stdin, argc,",
-        "      cwd, ticks, seconds, fattime, console",
+        "      cwd, ticks, milliseconds, seconds, fattime, console",
         "  - Undefined `$name` is an error.",
         "",
         "Lists:",
         "  - `list mylist a b c` creates a fixed list.",
         "  - Internals: `mylist_count`, `mylist_1`, `mylist_2`, ...",
-        "  - `$mylist` expands to all items space-separated.",
+        "  - lists sort $mylist -> sorted keeps the list intact. math sum $mylist expands its items.",
+        "  - lists append $sorted $value -> updated keeps the value type. Quote the value for text.",
+        "  - dict keys $settings -> fields and tables show $inventory read collections.",
+        "  - Use bare names inside expressions and after ->. Existing bare collection names also work.",
         "  - Dynamic index: `$mylist_$idx`.",
-        "  - Edit element with normal assignment: `let mylist_2 = hello`.",
+        "  - Edit element with normal assignment: `let mylist_2 = \"hello\"`.",
         "",
         "Flow control:",
         "  - `if <cond>` / `else if <cond>` / `else` / `end`.",
         "  - `while <cond>` ... `end`.",
+        "  - switch value / case expression / default / end. First matching case wins.",
         "  - Numeric for: `for i from 1 to 10 step 1` ... `end`.",
         "  - List for: `for item in mylist` ... `end`.",
         "  - `break`, `continue` inside loops.",
@@ -2157,7 +2385,18 @@ static void script_print_help(dihos_script_runner *runner)
         "  - Membership: `<value> in <list>`.",
         "  - Bare value truthiness: non-zero true, zero false.",
         "",
-        "Assignments:",
+        "Typed streams:",
+        "  - stream from scores | stream map {x => x^2} | math sum -> total",
+        "  - stream generate readings(5) | stream take 2 -> items",
+        "  - files list /Documents | largeFiles 4096 | stream count",
+        "  - In a piped function, read items with for item in stdin and send results with yield VALUE.",
+        "  - Use system help stream for the built-in stages.",
+        "",
+        "Expressions and assignments:",
+        "  - let price: float = 2.5   const quantity = 4   let name = \"apple\"",
+        "  - let total = price * quantity   total += 1",
+        "  - Use bare names in expressions. Use $name or ${total + 1} in shell commands.",
+        "  - Scalar annotations: int, float, bool, string. Quote literal strings.",
         "  - `let name = value`",
         "  - `unset name`",
         "  - `input name [prompt]`  (quoted prompt keeps spaces, supports `\\n`)",
@@ -2179,7 +2418,14 @@ static void script_print_help(dihos_script_runner *runner)
         "Functions and jumps:",
         "  - Label: `:start`",
         "  - `goto label`",
-        "  - `fn name arg1 arg2` ... `end`",
+        "  - fn scale(x: int, factor: int = 2) -> int ... return x * factor ... end",
+        "  - let a = scale(scale(7)) + 1 or scale 7 -> a",
+        "  - let total = $(math sum $scores) + 1 captures a pipeline inside an expression.",
+        "  - defer COMMAND runs a shell command on function or script exit, newest first.",
+        "  - Failures stop scripts. Use try ... catch reason ... end and read reason.message or reason.status.",
+        "  - assert condition or throw a quoted message.",
+        "  - map(scores, {x => x^2}) and filter(scores, {x => x > 0}) return lists.",
+        "  - return a, b returns a list. Read result[1] and result[2].",
         "  - `include gui` or `include \"./helpers.sac\" as helpers`",
         "  - `helpers:double 7 -> result` calls an imported function.",
         "  - `gui:window win top left width height \"Title\"`",
@@ -2746,27 +2992,6 @@ static int script_extract_run_out_target(char *line, char *out_name, uint32_t ou
     return 0;
 }
 
-static int script_return_from_function(dihos_script_runner *runner, const char *value)
-{
-    const char *ret_value = value ? value : "";
-
-    if (!runner || runner->call_depth == 0u)
-        return -1;
-
-    const dihos_script_call_frame *frame = &runner->call_frames[--runner->call_depth];
-    runner->loop_depth = frame->loop_depth_base;
-
-    if (frame->return_target[0])
-    {
-        if (script_set_user_var(runner, frame->return_target, ret_value) != 0)
-            return -1;
-    }
-
-    script_set_status(runner, 0);
-    runner->pc = frame->return_pc;
-    return 0;
-}
-
 static int script_push_loop(dihos_script_runner *runner, uint8_t type,
                             uint32_t start_line, uint32_t end_line)
 {
@@ -2785,6 +3010,10 @@ static dihos_script_loop_frame *script_top_loop(dihos_script_runner *runner)
 {
     if (!runner || runner->loop_depth == 0u)
         return 0;
+    // Adjacent pipeline stages can be calls to the very same function.
+    // Its caller's loop header must never count as a loop in this frame.
+    dihos_script_call_frame *frame = script_current_frame(runner);
+    if (frame && runner->loop_depth <= frame->loop_depth_base) return 0;
     return &runner->loop_frames[runner->loop_depth - 1u];
 }
 
@@ -2797,9 +3026,58 @@ static void script_pop_loop(dihos_script_runner *runner)
 #include "dihos_script_gui.inc"
 #include "dihos_script_completion.inc"
 
+static int script_assign_item(dihos_script_runner *r, const char *list, unsigned index, const char *name)
+{
+    const dihos_script_var *src = sac_binding(r, list, 0);
+    if (src && src->kind == SAC_LIST)
+    {
+        sac_value item = sac_lookup(sac_read(src), 0, index);
+        if (!item.kind) return -1;
+        return sac_store(r, name, 0, (uint16_t)(r->pc + 1), 0, 0, item);
+    }
+    if (!src && dihos_shell_table_row(r->session, list, 0, 0, 0, 0) >= 0)
+    {
+        sac_parser p = {.runner = r};
+        sac_value row = sac_table_item(&p, list, index);
+        if (p.error) return -1;
+        return sac_store(r, name, 0, (uint16_t)(r->pc + 1), 0, 0, row);
+    }
+    const char *value;
+    if (script_get_list_item_value(r, list, index, &value)) return -1;
+    return script_set_user_var(r, name, value);
+}
+
+// Follow the branch links recorded by the validation pass. The selector is
+// evaluated once and only cases up to the first match are evaluated.
+static int script_switch(dihos_script_runner *r, const char *line)
+{
+    sac_parser p = {.runner = r, .calls = 1, .source = line, .at = line + 6};
+    sac_value selector = sac_expression(&p);
+    if (p.error) return sac_report(&p);
+    unsigned saved = p.used;
+    for (;;)
+    {
+        r->pc = r->scope_end[r->pc];
+        const char *branch = r->lines[r->pc];
+        while (script_is_space(*branch)) ++branch;
+        if (!script_keyword(branch, "case")) break;
+        p.source = branch;
+        p.at = branch + 4;
+        p.used = saved;
+        sac_value item = sac_expression(&p);
+        if (p.error) return sac_report(&p);
+        sac_value match = sac_apply(&p, OP_EQ, selector, item);
+        if (p.error) return sac_report(&p);
+        if (sac_truth(match)) break;
+    }
+    ++r->pc;
+    return 0;
+}
+
+#include "dihos_value_stream.inc"
+
 static int script_step_one(dihos_script_runner *runner)
 {
-    char expanded[DIHOS_SCRIPT_LINE_CAP];
     char work[DIHOS_SCRIPT_LINE_CAP];
     char expand_error[128];
     char cmd_scan[DIHOS_SCRIPT_LINE_CAP];
@@ -2821,22 +3099,54 @@ static int script_step_one(dihos_script_runner *runner)
         return 1;
     }
 
+    sac_leave_scopes(runner);
     const char *source = runner->lines[runner->pc];
     while (script_is_space(*source)) ++source;
+    if (script_keyword(source, "shell"))
+    {
+        if (!runner->session->io.mode || runner->instruction_limit || runner->task_result)
+            return script_error(runner, "SAC shells require a foreground terminal"), -1;
+        for (unsigned i = 0; i < runner->prompt_count; ++i)
+            if (runner->prompts[i].header == runner->pc)
+            {
+                script_prompt_open(runner, i + 1);
+                return 0;
+            }
+        return script_error(runner, "invalid shell declaration"), -1;
+    }
     if (script_keyword(source, "include"))
     {
         ++runner->pc;
         return 0;
     }
 
-    if (script_expand_vars(runner, runner->lines[runner->pc], expanded, sizeof(expanded),
+    if (script_keyword(source, "export") || script_keyword(source, "unexport"))
+    {
+        int exporting = script_keyword(source, "export");
+        script_copy(work, sizeof(work), source + (exporting ? 6 : 8));
+        char *name = script_trim(work);
+        int index = script_find_var_in_list(runner->vars, runner->var_count, name);
+        if (runner->call_depth || index < 0 || runner->vars[index].scope ||
+            script_name_reserved(name) || runner->vars[index].kind == SAC_TABLE)
+            return script_error(runner, "export needs an existing global value"), -1;
+        runner->vars[index].exported = (uint8_t)exporting;
+        script_set_status(runner, 0);
+        ++runner->pc;
+        return 0;
+    }
+    if (script_keyword(source, "async")) return sac_task_start(runner, source);
+    if (script_keyword(source, "await")) return sac_task_await(runner, source);
+
+    // Parse code from source. Expanding the entire line first would turn data into syntax.
+    if (vs_source(runner, source) || sac_is_code(source) || sac_call_syntax(source) || *source == '#')
+        script_copy(work, sizeof(work), source);
+    else if (script_expand_vars(runner, runner->lines[runner->pc], work, sizeof(work),
                            expand_error, sizeof(expand_error), 0) != 0)
     {
         script_error(runner, expand_error[0] ? expand_error : "variable expansion failed");
         return -1;
     }
 
-    script_copy(work, sizeof(work), expanded);
     line = script_trim(work);
 
     if (!line[0] || line[0] == '#')
@@ -2845,21 +3155,39 @@ static int script_step_one(dihos_script_runner *runner)
         return 0;
     }
 
-    ++runner->instruction_count;
-    if (runner->instruction_count > DIHOS_SCRIPT_INSTRUCTION_LIMIT)
-    {
-        script_error(runner, "instruction limit reached");
-        return -1;
-    }
-
     if (line[0] == ':')
     {
         ++runner->pc;
         return 0;
     }
 
-    kind = script_line_kind(line);
+    kind = runner->line_kind[runner->pc];
 
+    if (!strcmp(line, "stream help") || !strcmp(line, "stream"))
+        script_copy(line, sizeof(work) - (unsigned)(line - work), "system help stream");
+    if (vs_source(runner, line)) return vs_start(runner, line, 0, runner->pc + 1);
+    if (script_keyword(line, "yield")) return vs_yield(runner, line);
+    if (script_keyword(line, "defer")) return sac_defer(runner, script_trim(line + 5));
+    if (kind == SCRIPT_BLOCK_SWITCH) return script_switch(runner, line);
+    if (kind == SCRIPT_BLOCK_CASE || kind == SCRIPT_BLOCK_DEFAULT)
+    {
+        do runner->pc = runner->scope_end[runner->pc];
+        while (runner->line_kind[runner->pc] != SCRIPT_BLOCK_END);
+        ++runner->pc;
+        return 0;
+    }
+    if (kind == SCRIPT_BLOCK_TRY)
+    {
+        ++runner->pc;
+        return 0;
+    }
+    if (kind == SCRIPT_BLOCK_CATCH)
+    {
+        runner->pc = runner->scope_end[runner->pc] + 1;
+        return 0;
+    }
+    if (script_keyword(line, "throw") || script_keyword(line, "assert"))
+        return sac_assert_or_throw(runner, line);
     if (kind == SCRIPT_BLOCK_FN)
     {
         int fn_index = script_find_function_by_line(runner, runner->pc);
@@ -2874,12 +3202,12 @@ static int script_step_one(dihos_script_runner *runner)
 
     if (kind == SCRIPT_BLOCK_IF)
     {
-        uint32_t scan_from = runner->pc + 1u;
+        uint32_t scan_from = runner->pc;
         int truthy = 0;
 
-        if (script_eval_condition(runner, script_trim(line + 2u), &truthy) != 0)
+        if (script_eval_condition(runner, line, script_trim(line + 2u), &truthy) != 0)
         {
-            script_error(runner, "invalid if condition");
+            if (!runner->finished) script_error(runner, "invalid if condition");
             return -1;
         }
 
@@ -2893,17 +3221,17 @@ static int script_step_one(dihos_script_runner *runner)
         {
             uint32_t target = 0u;
             uint8_t target_kind = 0u;
-            char branch_expanded[DIHOS_SCRIPT_LINE_CAP];
             char branch_work[DIHOS_SCRIPT_LINE_CAP];
             char *branch_line = 0;
             int branch_truthy = 0;
 
-            if (script_find_if_branch_or_end(runner, scan_from, &target, &target_kind) != 0)
+            if (script_next_branch(runner, scan_from, &target) != 0)
             {
                 script_error(runner, "if is missing end");
                 return -1;
             }
 
+            target_kind = runner->line_kind[target];
             if (target_kind == SCRIPT_BLOCK_END)
             {
                 runner->pc = target + 1u;
@@ -2916,18 +3244,12 @@ static int script_step_one(dihos_script_runner *runner)
                 return 0;
             }
 
-            if (script_expand_vars(runner, runner->lines[target], branch_expanded, sizeof(branch_expanded),
-                                   expand_error, sizeof(expand_error), 0) != 0)
-            {
-                script_error(runner, expand_error[0] ? expand_error : "invalid else if condition");
-                return -1;
-            }
-
-            script_copy(branch_work, sizeof(branch_work), branch_expanded);
+            script_copy(branch_work, sizeof(branch_work), runner->lines[target]);
             branch_line = script_trim(branch_work);
-            if (script_eval_condition(runner, script_trim(branch_line + 7u), &branch_truthy) != 0)
+            runner->pc = target;
+            if (script_eval_condition(runner, branch_line, script_trim(branch_line + 7u), &branch_truthy) != 0)
             {
-                script_error(runner, "invalid else if condition");
+                if (!runner->finished) script_error(runner, "invalid else if condition");
                 return -1;
             }
 
@@ -2937,7 +3259,7 @@ static int script_step_one(dihos_script_runner *runner)
                 return 0;
             }
 
-            scan_from = target + 1u;
+            scan_from = target;
         }
     }
 
@@ -2945,7 +3267,7 @@ static int script_step_one(dihos_script_runner *runner)
     {
         uint32_t target = 0u;
 
-        if (script_find_matching_end(runner, runner->pc + 1u, &target) != 0)
+        if (script_find_matching_end(runner, runner->pc, &target) != 0)
         {
             script_error(runner, "else block is missing end");
             return -1;
@@ -2963,9 +3285,9 @@ static int script_step_one(dihos_script_runner *runner)
         int truthy = 0;
         uint32_t end_line = 0u;
 
-        if (script_eval_condition(runner, script_trim(line + 5u), &truthy) != 0)
+        if (script_eval_condition(runner, line, script_trim(line + 5u), &truthy) != 0)
         {
-            script_error(runner, "invalid while condition");
+            if (!runner->finished) script_error(runner, "invalid while condition");
             return -1;
         }
 
@@ -2973,7 +3295,7 @@ static int script_step_one(dihos_script_runner *runner)
         {
             if (!has_top)
             {
-                if (script_find_matching_end(runner, runner->pc + 1u, &end_line) != 0 ||
+                if (script_find_matching_end(runner, runner->pc, &end_line) != 0 ||
                     script_push_loop(runner, SCRIPT_LOOP_WHILE, runner->pc, end_line) != 0)
                 {
                     script_error(runner, "while is missing end");
@@ -2989,7 +3311,7 @@ static int script_step_one(dihos_script_runner *runner)
             end_line = top->end_line;
             script_pop_loop(runner);
         }
-        else if (script_find_matching_end(runner, runner->pc + 1u, &end_line) != 0)
+        else if (script_find_matching_end(runner, runner->pc, &end_line) != 0)
         {
             script_error(runner, "while is missing end");
             return -1;
@@ -3007,10 +3329,10 @@ static int script_step_one(dihos_script_runner *runner)
 
         if (has_top && top->for_initialized)
         {
+            if (top->for_list_mode == 2) return vs_for_next(runner, top);
             if (top->for_list_mode)
             {
                 uint32_t next_index = top->for_list_index + 1u;
-                const char *item_value = 0;
 
                 if (next_index == 0u || next_index > top->for_list_count)
                 {
@@ -3020,8 +3342,7 @@ static int script_step_one(dihos_script_runner *runner)
                     return 0;
                 }
 
-                if (script_get_list_item_value(runner, top->for_list_name, next_index, &item_value) != 0 ||
-                    script_set_user_var(runner, top->for_var, item_value ? item_value : "") != 0)
+                if (script_assign_item(runner, top->for_list_name, next_index, top->for_var))
                 {
                     script_error(runner, "for list iteration failed");
                     return -1;
@@ -3066,19 +3387,21 @@ static int script_step_one(dihos_script_runner *runner)
                                              list_name, sizeof(list_name)) == 0)
             {
                 uint32_t list_count = 0u;
-                const char *item_value = 0;
 
-                if (script_get_list_count(runner, list_name, &list_count) != 0)
+                int piped = !strcmp(list_name, "stdin");
+                if (piped && (!vs_running(runner)->upstream || runner->call_depth != vs_running(runner)->owner + 1))
+                    return vs_error(runner, "stdin requires a piped function");
+                if (!piped && script_get_list_count(runner, list_name, &list_count) != 0)
                 {
                     script_error(runner, "for list is undefined");
                     return -1;
                 }
-                if (script_find_matching_end(runner, runner->pc + 1u, &end_line) != 0)
+                if (script_find_matching_end(runner, runner->pc, &end_line) != 0)
                 {
                     script_error(runner, "for is missing end");
                     return -1;
                 }
-                if (list_count == 0u)
+                if (!piped && list_count == 0u)
                 {
                     runner->pc = end_line + 1u;
                     return 0;
@@ -3092,13 +3415,13 @@ static int script_step_one(dihos_script_runner *runner)
                 top = script_top_loop(runner);
                 script_copy(top->for_var, sizeof(top->for_var), var_name);
                 script_copy(top->for_list_name, sizeof(top->for_list_name), list_name);
-                top->for_list_mode = 1u;
+                top->for_list_mode = piped ? 2u : 1u;
                 top->for_list_index = 1u;
                 top->for_list_count = list_count;
                 top->for_initialized = 1u;
 
-                if (script_get_list_item_value(runner, list_name, 1u, &item_value) != 0 ||
-                    script_set_user_var(runner, var_name, item_value ? item_value : "") != 0)
+                if (piped) return vs_for_next(runner, top);
+                if (script_assign_item(runner, list_name, 1, var_name))
                 {
                     script_error(runner, "for loop variable set failed");
                     return -1;
@@ -3115,10 +3438,10 @@ static int script_step_one(dihos_script_runner *runner)
                 int keep_running = 0;
                 char value_text[DIHOS_SCRIPT_VAR_VALUE_CAP];
 
-                if (script_parse_for_header(line, var_name, sizeof(var_name),
+                if (script_parse_for_header(runner, source, var_name,
                                             &from_value, &to_value, &step_value) != 0)
                 {
-                    script_error(runner, "invalid for syntax");
+                    if (!runner->finished) script_error(runner, "invalid for syntax");
                     return -1;
                 }
                 if (step_value == 0.0)
@@ -3128,7 +3451,7 @@ static int script_step_one(dihos_script_runner *runner)
                 }
 
                 keep_running = (step_value > 0.0) ? (from_value <= to_value) : (from_value >= to_value);
-                if (script_find_matching_end(runner, runner->pc + 1u, &end_line) != 0)
+                if (script_find_matching_end(runner, runner->pc, &end_line) != 0)
                 {
                     script_error(runner, "for is missing end");
                     return -1;
@@ -3185,35 +3508,21 @@ static int script_step_one(dihos_script_runner *runner)
                 (uint32_t)fn_index < runner->function_count &&
                 runner->functions[fn_index].end_line == runner->pc)
             {
-                if (script_return_from_function(runner, "") != 0)
-                {
-                    script_error(runner, "function return failed");
-                    return -1;
-                }
-                return 0;
+                return sac_return(runner, line, "");
             }
         }
 
+        unsigned scope = runner->scope_at[runner->pc];
+        if (scope && runner->line_kind[scope - 1] == SCRIPT_BLOCK_CATCH)
+            script_set_status(runner, 0);
         ++runner->pc;
         return 0;
     }
 
-    if (script_keyword(line, "let"))
+    if (script_keyword(line, "let") || script_keyword(line, "const") || script_assignment_op(line))
     {
-        char *assignment = script_trim(line + 3u);
-        char *eq = strchr(assignment, '=');
-
-        if (!eq)
-        {
-            script_error(runner, "let needs name=value");
-            return -1;
-        }
-        *eq = 0;
-        if (script_set_user_var(runner, script_trim(assignment), script_trim(eq + 1u)) != 0)
-        {
-            script_error(runner, "invalid variable name or too many variables");
-            return -1;
-        }
+        int assigned = sac_assign(runner, line);
+        if (assigned) return assigned < 0 ? -1 : 0;
         script_set_status(runner, 0);
         ++runner->pc;
         return 0;
@@ -3593,6 +3902,12 @@ static int script_step_one(dihos_script_runner *runner)
             script_error(runner, "unset needs a variable name");
             return -1;
         }
+        dihos_script_var *binding = sac_binding(runner, name, 1);
+        if (binding && binding->immutable)
+        {
+            script_error(runner, "cannot unset a constant");
+            return -1;
+        }
         script_unset_user_var(runner, name);
         script_set_status(runner, 0);
         ++runner->pc;
@@ -3812,6 +4127,8 @@ static int script_step_one(dihos_script_runner *runner)
             return -1;
         }
 
+        dihos_script_var *dest = sac_binding(runner, name, 1);
+        if (dest && dest->immutable) return script_error(runner, "cannot read into a constant"), -1;
         script_copy(runner->input_var, sizeof(runner->input_var), name);
         script_copy(runner->input_prompt, sizeof(runner->input_prompt),
                     (prompt && prompt[0]) ? prompt : "input> ");
@@ -3868,6 +4185,12 @@ static int script_step_one(dihos_script_runner *runner)
         script_set_status(runner, 0);
         ++runner->pc;
         return 0;
+    }
+
+    if (runner->function_count)
+    {
+        int started = sac_call_statement(runner, line);
+        if (started) return started < 0 ? -1 : 0;
     }
 
     if (script_keyword(line, "call") || script_module_word(line))
@@ -3950,8 +4273,11 @@ static int script_step_one(dihos_script_runner *runner)
             return -1;
         }
 
+        if (runner->functions[fn_index].modern)
+            return sac_shell_call(runner, fn_index, call_args, call_arg_count, return_target);
         frame = &runner->call_frames[runner->call_depth];
         memset(frame, 0, sizeof(*frame));
+        frame->expression_base = runner->expression_used;
         frame->return_pc = runner->pc + 1u;
         frame->function_index = (uint32_t)fn_index;
         frame->loop_depth_base = runner->loop_depth;
@@ -3984,12 +4310,7 @@ static int script_step_one(dihos_script_runner *runner)
             return -1;
         }
 
-        if (script_return_from_function(runner, value) != 0)
-        {
-            script_error(runner, "function return failed");
-            return -1;
-        }
-        return 0;
+        return sac_return(runner, line, value);
     }
 
     if (script_keyword(line, "exit"))
@@ -4036,12 +4357,42 @@ static int script_step_one(dihos_script_runner *runner)
                                       (runner->session ? runner->session->run_status_text : ""));
         }
 
+        if (rc)
+        {
+            script_error(runner, "command failed");
+            runner->exit_status = rc;
+            return -1;
+        }
         ++runner->pc;
         return 0;
     }
 }
 
-int dihos_script_step(dihos_script_runner *runner, uint32_t budget)
+static int script_run_substitution(dihos_script_runner *r, unsigned start_pc)
+{
+    char command[DIHOS_SCRIPT_LINE_CAP], error[128];
+    unsigned before = r->expression_used;
+    char *source = script_trim(r->pending_command);
+    if (vs_source(r, source))
+    {
+        script_copy(command, sizeof(command), source);
+        r->pending_command[0] = 0;
+        return vs_start(r, command, 1, start_pc);
+    }
+    int rc = script_expand_vars(r, r->pending_command, command, sizeof(command), error, sizeof(error), 0);
+    if (!rc) rc = dihos_shell_substitute(r, command);
+    r->pending_command[0] = 0;
+    if (rc || before == r->expression_used)
+    {
+        script_error(r, error[0] ? error : "command substitution failed (expected one pipeline with a value)");
+        if (rc) r->exit_status = rc;
+        return -1;
+    }
+    r->pc = start_pc;
+    return 0;
+}
+
+static int script_slice(dihos_script_runner *runner, uint32_t budget)
 {
     uint32_t steps = 0u;
 
@@ -4054,7 +4405,18 @@ int dihos_script_step(dihos_script_runner *runner, uint32_t budget)
         const int rc = script_gui_poll(runner);
         if (rc <= 0)
         {
-            if (rc < 0) dihos_script_release_gui(runner);
+            if (rc < 0)
+            {
+                if (sac_recover(runner))
+                {
+                    vs_unwind(runner, runner->call_depth);
+                    dihos_script_call_frame *handler = script_current_frame(runner);
+                    runner->expression_used = handler ? handler->expression_base : 0;
+                    return 0;
+                }
+                vs_unwind(runner, 0);
+                dihos_script_release_gui(runner);
+            }
             return rc;
         }
     }
@@ -4073,18 +4435,68 @@ int dihos_script_step(dihos_script_runner *runner, uint32_t budget)
 
     while (!runner->finished && steps < budget)
     {
-        int rc = script_step_one(runner);
+        unsigned start_pc = runner->pc, depth = runner->call_depth;
+        dihos_script_call_frame *caller = script_current_frame(runner);
+        unsigned base = caller ? caller->expression_base : 0;
+        runner->expression_cursor = base;
+        dihos_value_stream *stream = vs_current(runner);
+        dihos_value_stream *producer = vs_running(runner);
+        if (producer->pause && depth == producer->owner)
+        {
+            // A normal producer return resumes the waiting loop at EOF.
+            producer->pause->running = 0;
+            producer->stopped = 1;
+            runner->pc = start_pc = runner->call_frames[depth].return_pc - 1;
+        }
+        int streaming = stream->active && depth == stream->owner;
+        ++runner->instruction_count;
+        int rc;
+        if (runner->instruction_limit && runner->instruction_count > runner->instruction_limit)
+        {
+            script_error(runner, "Buffered script limit reached. Run in the foreground or as a job.");
+            rc = -1;
+        }
+        else rc = streaming ? vs_step(runner) : script_step_one(runner);
+        if (runner->pending_command[0])
+            rc = script_run_substitution(runner, start_pc);
+        else if (runner->pending_function)
+        {
+            unsigned index = runner->pending_function - 1;
+            runner->pending_function = 0;
+            rc = sac_enter(runner, index, "");
+            if (!rc)
+            {
+                dihos_script_call_frame *callee = script_current_frame(runner);
+                callee->expression_call = 1;
+                callee->resume_pc = start_pc;
+            }
+        }
+        else if (!streaming && runner->call_depth >= depth)
+        {
+            runner->expression_used = base;
+            if (runner->call_depth > depth)
+                script_current_frame(runner)->expression_base = base;
+        }
         if (rc < 0)
         {
+            if (sac_recover(runner))
+            {
+                vs_unwind(runner, runner->call_depth);
+                dihos_script_call_frame *handler = script_current_frame(runner);
+                runner->expression_used = handler ? handler->expression_base : 0;
+                ++steps;
+                continue;
+            }
+            vs_unwind(runner, 0);
             dihos_script_release_gui(runner);
             return -1;
         }
         ++steps;
-        if (runner->waiting_input || runner->waiting_sleep || runner->gui_wait_handle)
-            break;
+        if (runner->waiting_input || runner->waiting_sleep || runner->gui_wait_handle ||
+            runner->tasks[0] || runner->tasks[1]) break;
     }
 
-    if (!runner->call_depth && runner->pc >= runner->modules[0].end && !runner->finished &&
+    if (!runner->stream.active && !runner->call_depth && runner->pc >= runner->modules[0].end && !runner->finished &&
         !runner->waiting_input && !runner->waiting_sleep && !runner->gui_wait_handle)
     {
         runner->finished = 1u;
@@ -4097,8 +4509,44 @@ int dihos_script_step(dihos_script_runner *runner, uint32_t budget)
         runner->exit_text[0] = 0;
     }
 
-    if (runner->finished) dihos_script_release_gui(runner);
+    if (runner->finished)
+    {
+        vs_unwind(runner, 0);
+        if (sac_drain_deferred(runner, 0) && !runner->exit_status)
+        {
+            script_error(runner, "deferred command failed");
+            dihos_script_release_gui(runner);
+            return -1;
+        }
+        dihos_script_release_gui(runner);
+    }
     return runner->finished ? 1 : 0;
+}
+
+int dihos_script_step(dihos_script_runner *runner, uint32_t budget)
+{
+    if (!runner || !runner->loaded) return -1;
+    if (runner->tasks[0] || runner->tasks[1])
+    {
+        // Rotate between two children and their parent. Never spin inside await.
+        while (runner->task_turn < 2)
+        {
+            struct sac_task *task = runner->tasks[runner->task_turn++];
+            if (!task || task->runner.finished) continue;
+            dihos_script_runner *child = &task->runner;
+            script_slice(child, 1);
+            if (child->waiting_input)
+            {
+                dihos_script_cancel(child);
+                script_error(child, "async functions cannot request terminal input");
+            }
+            return 0;
+        }
+        runner->task_turn = 0;
+    }
+    int result = script_slice(runner, budget);
+    if (result || runner->finished) sac_tasks_close(runner);
+    return result;
 }
 
 int dihos_script_finished(const dihos_script_runner *runner)
@@ -4131,6 +4579,8 @@ const char *dihos_script_input_prompt(const dihos_script_runner *runner)
 int dihos_script_submit_input(dihos_script_runner *runner, const char *text)
 {
     const char *submitted = text ? text : "";
+    if (runner && runner->active_prompt && runner->waiting_input && !runner->finished)
+        return script_prompt_submit(runner, submitted);
 
     if (!runner || !runner->loaded || !runner->waiting_input || !script_name_valid(runner->input_var))
         return -1;

@@ -1,0 +1,14 @@
+# The five original rows. Change a quantity and predict the new total.
+let orders = "apple 4\nbanana 2\napple 4\norange 7\nbanana 3"
+
+# Quotes keep the line breaks in one argument. Count each fruit once per delivery.
+system echo "FRUIT    /    deliveries"
+system echo "$orders" |
+    text field field=1 delim=space |
+    text frequency
+
+# Capture the second column as a list, then pass it to math.
+system echo "$orders" | text field field=2 delim=space -> quantities
+let total = $(math sum $quantities)
+let average = $(math average $quantities)
+system echo "Deliveries: ${quantities.length}   Units: $total   Average: $average"

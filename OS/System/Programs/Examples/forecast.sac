@@ -1,0 +1,14 @@
+# Relative imports work even when launched from another folder.
+include "./lib/weather.sac" as weather
+
+# A broken reading should not prevent later stations from reporting.
+let stations = [{name: "Ridge", temp: -5}, {name: "Pier", temp: 20}, {name: "Fault", temp: -300}, {name: "Valley", temp: 35}]
+for station in stations
+    try
+        let degrees = weather:fahrenheit(station.temp)
+        let outlook = weather:describe(station.temp)
+        system echo "$station.name   $station.temp C   $degrees F   $outlook"
+    catch problem
+        system echo "Skipped $station.name - $problem.message"
+    end
+end

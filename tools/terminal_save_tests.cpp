@@ -6,12 +6,13 @@ namespace {
 struct Entry
 {
     char name[SACX_TERMINAL_PATH_CAP];
-    char bytes[64];
+    char bytes[1024];
     uint32_t length;
 };
-Entry files[4];
+Entry files[8];
 Entry *active_file;
 bool read_only, fail_sync, fail_replace, fail_restore;
+int missing_folders;
 unsigned completion_requests;
 uint64_t completion_clock;
 bool backspace_held;
@@ -54,8 +55,9 @@ int dihos_shell_complete_arguments(const dihos_shell_session *, uint32_t, const 
 
 void *pmem_alloc_pages(uint64_t pages)
 {
-    alignas(4096) static char page[4096];
-    return pages == 1u ? page : nullptr;
+    alignas(4096) static char page[8][4096];
+    static unsigned next;
+    return pages == 1u ? page[next++ % 8] : nullptr;
 }
 
 int dihos_path_resolve_raw(const char *, const char *input, char *friendly, uint32_t friendly_cap,
@@ -66,10 +68,25 @@ int dihos_path_resolve_raw(const char *, const char *input, char *friendly, uint
     strcpy(friendly, input);
     return 0;
 }
+void pmem_free_pages(void *, uint64_t) {}
+int kfile_mkdir(const char *path)
+{
+    if ((missing_folders == 2 && !strcmp(path, "0:/Documents")) ||
+        (missing_folders == 1 && !strcmp(path, "0:/Documents/Terminal")))
+    {
+        --missing_folders;
+        return 0;
+    }
+    return -1;
+}
+int dihos_terminal_write_allowed(const char *) { return !read_only; }
 int kfile_storage_writable(void) { return !read_only; }
 
 FRESULT f_stat(const TCHAR *name, FILINFO *info)
 {
+    if (!strcmp(name, "0:/Documents/Terminal") && missing_folders)
+        return missing_folders == 2 ? FR_NO_PATH : FR_NO_FILE;
+    if (!strcmp(name, "0:/Documents/Terminal")) { info->fattrib = AM_DIR; return FR_OK; }
     if (!Find(name)) return FR_NO_FILE;
     info->fattrib = 0;
     return FR_OK;
@@ -78,7 +95,8 @@ FRESULT f_stat(const TCHAR *name, FILINFO *info)
 FRESULT f_open(FIL *, const TCHAR *name, BYTE flags)
 {
     active_file = Find(name);
-    if (!(flags & FA_CREATE_NEW)) return active_file ? FR_OK : FR_NO_FILE;
+    if (active_file && (flags & FA_CREATE_ALWAYS)) { active_file->length = 0; return FR_OK; }
+    if (!(flags & (FA_CREATE_NEW | FA_CREATE_ALWAYS))) return active_file ? FR_OK : FR_NO_FILE;
     if (active_file) return FR_EXIST;
     for (auto &file : files)
     {
@@ -108,7 +126,7 @@ int kfile_open(KFile *f, const char *name, uint32_t) { return f_open(&f->fil, na
 uint64_t kfile_size(KFile *) { return active_file->length; }
 int kfile_read(KFile *, void *out, uint32_t n, uint32_t *read)
 {
-    if (n != active_file->length) return -1;
+    if (n > active_file->length) return -1;
     memcpy(out, active_file->bytes, n);
     *read = n;
     return 0;
@@ -181,6 +199,26 @@ extern "C" int terminal_save_checks()
     if (colors[5] != 4u || colors[20] != 4u || colors[39] != 4u) return 12;
 
     static Terminal terminal;
+    static Terminal::SacSession edit{};
+    terminal.sac = &edit;
+    terminal.ReplaceDraft(0, 0, "while true", 10);
+    edit.journal.Reset();
+    terminal.InsertDraftNewline(10, 10);
+    edit.journal.ReplayEdit(edit.Buffer(), false);
+    if (strcmp(edit.draft, "while true") || edit.draft_caret != 10) return 39;
+    edit.journal.ReplayEdit(edit.Buffer(), true);
+    if (strcmp(edit.draft, "while true\n    \nend") || edit.draft_caret != 15) return 40;
+    edit.draft_anchor = edit.draft_length;
+    edit.draft_caret = 0;
+    terminal.ReplaceDraft(0, edit.draft_length, "system echo a |", 15);
+    edit.journal.ReplayEdit(edit.Buffer(), false);
+    if (edit.draft_anchor != edit.draft_length || edit.draft_caret) return 41;
+    terminal.ReplaceDraft(0, edit.draft_length, "system echo b |", 15);
+    edit.journal.ReplayEdit(edit.Buffer(), true);
+    if (strcmp(edit.draft, "system echo b |")) return 42;
+    terminal.InsertDraftNewline(15, 15);
+    if (strcmp(edit.draft, "system echo b |\n    ")) return 43;
+    terminal.sac = nullptr;
     static kfont font;
     terminal.font_ptr = &font;
     terminal.output_batch = true;
@@ -208,6 +246,30 @@ extern "C" int terminal_save_checks()
         first.cells != first.len + 7u || strcmp(first.text, "sac> rand number 10") ||
         !second.echo_style || second.echo_style->first_line != 2u ||
         second.cells != second.len + 12u || !second.replay_excluded) return 16;
+
+    static Terminal::Picker rows{};
+    static Terminal::TableRecord head{}, record{};
+    memcpy(head.payload, "name\0qty", 9);
+    head.header.columns = record.header.columns = 2;
+    head.header.bytes = 9;
+    memcpy(record.payload, "apple", 6);
+    record.payload[5] = 0;
+    record.payload[6] = '4';
+    record.header.bytes = 8;
+    auto &row = terminal.Line(terminal.line_count-2);
+    auto &more = terminal.Line(terminal.line_count-1);
+    row.table = more.table = &head;
+    row.record = &record;
+    row.table_style = more.table_style = 1;
+    terminal.CollectRows(rows);
+    row.table = more.table = row.record = nullptr;
+    row.table_style = more.table_style = 0;
+    if (rows.widths[0] != 7 || rows.widths[1] != 5 || rows.count != 1 || strcmp(rows.header, "name\tqty") || strcmp(rows.rows[0], "apple\t4")) return 44;
+    rows.browse = Terminal::Browse::Rows;
+    terminal.picker = &rows;
+    strcpy(rows.query, "ap4");
+    if (terminal.PickerCount() != 1 || strcmp(terminal.PickerChoice(0), "apple\t4")) return 45;
+    terminal.picker = nullptr;
 
     const char shell_command[] = "files read \"A B\" | text match match=hello";
     uint8_t shell_colors[sizeof(shell_command)] = {};
@@ -246,5 +308,51 @@ extern "C" int terminal_save_checks()
     log_pending_clear();
     terminal_debug_log("renderer timing");
     if (strcmp(g_log_pending, "[DEBUG] renderer timing\r\n")) return 27;
+    Clear();
+    uint64_t generation = 0;
+    bool damaged = false;
+    struct { TerminalRecord header; dihos_terminal_settings value; } settings{};
+    settings.header.magic = settingsMagic;
+    settings.header.size = sizeof(settings.value);
+    strcpy(settings.value.prompt, "One");
+    missing_folders = 2;
+    if (!storeRecord(&settings.header, generation) || generation != 1 || missing_folders) return 28;
+    strcpy(settings.value.prompt, "Two");
+    if (!storeRecord(&settings.header, generation) || generation != 2) return 29;
+    auto *loaded = loadRecord(settingsMagic, generation, damaged);
+    if (!loaded || damaged || generation != 2 || strcmp(reinterpret_cast<char *>(loaded+1), "Two")) return 30;
+    freeRecord(loaded);
+    Find(recordPath(settingsMagic,0))->bytes[sizeof(TerminalRecord)] ^= 1;
+    loaded = loadRecord(settingsMagic, generation, damaged);
+    if (!loaded || !damaged || generation != 1 || strcmp(reinterpret_cast<char *>(loaded+1), "One")) return 31;
+    freeRecord(loaded);
+    fail_sync = true;
+    if (storeRecord(&settings.header, generation) || generation != 1) return 32;
+    fail_sync = false;
+    loaded = loadRecord(settingsMagic, generation, damaged);
+    if (!loaded || generation != 1 || damaged) return 33;
+    freeRecord(loaded);
+    read_only = true;
+    if (storeRecord(&settings.header, generation)) return 34;
+    read_only = false;
+    auto &main = terminal.subshell_history[0];
+    main.count = 1;
+    static char draft[] = "let x = 3\nsystem echo $x";
+    terminal.history_scripts[0] = draft;
+    terminal.subshell_history[2].count = 1;
+    strcpy(terminal.subshell_history[2].entries[0], "list");
+    if (!terminal.SaveHistory()) return 35;
+    loaded = loadRecord(historyMagic, generation, damaged);
+    if (!loaded || damaged || generation != 1) return 36;
+    const uint8_t *data = reinterpret_cast<const uint8_t *>(loaded + 1);
+    if (!data[1] || data[2] != strlen(draft) || memcmp(data + 4, draft, strlen(draft)) ||
+        data[4+strlen(draft)] != 2 || validHistory(data, loaded->size - 1)) return 37;
+    freeRecord(loaded);
+    terminal.history_scripts[0] = nullptr;
+    generation = 0;
+    auto *collision = Find(recordPath(settingsMagic, 1));
+    strcpy(collision->bytes, "my document");
+    collision->length = 11;
+    if (storeRecord(&settings.header, generation) || !Is(recordPath(settingsMagic, 1), "my document")) return 38;
     return 0;
 }
