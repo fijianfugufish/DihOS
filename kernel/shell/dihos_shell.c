@@ -22,6 +22,7 @@
 #include "hardware_probes/touchpad_wake.h"
 #include "i2c/i2c1_hidi2c.h"
 #include "kwrappers/kfile.h"
+#include "kwrappers/krenderbench.h"
 #include "kwrappers/string.h"
 #include "net/knet_usb.h"
 #include "net/knet_link.h"
@@ -226,6 +227,7 @@ static int dihos_cmd_sys_trace(dihos_shell_stage *stage);
 static int dihos_cmd_fps(dihos_shell_stage *stage);
 static int dihos_cmd_fps_on(dihos_shell_stage *stage);
 static int dihos_cmd_fps_off(dihos_shell_stage *stage);
+static int dihos_cmd_shader_ripple(dihos_shell_stage *stage);
 static int dihos_cmd_wifi_networks(dihos_shell_stage *stage);
 static int dihos_cmd_wifi_connect(dihos_shell_stage *stage);
 static int dihos_cmd_wifi_current(dihos_shell_stage *stage);
@@ -282,6 +284,8 @@ static int dihos_cmd_process_status(dihos_shell_stage *stage);
 static int dihos_cmd_mesart_selftest(dihos_shell_stage *stage);
 static int dihos_cmd_mesart_triangle(dihos_shell_stage *stage);
 static int dihos_cmd_gpu_render_status(dihos_shell_stage *stage);
+static int dihos_cmd_renderbench(dihos_shell_stage *stage);
+static int dihos_cmd_gpu_ui(dihos_shell_stage *stage);
 static int dihos_cmd_shell_fallback(dihos_shell_stage *stage);
 static int dihos_shell_fallback_available(const char *name, char *friendly, char *raw);
 
@@ -330,9 +334,12 @@ static const dihos_shell_command G_commands[] = {
     {"files remove", "files remove [path] [recursive=yes] [unsafe=yes]", "Remove a file or directory.", 0u, dihos_cmd_fs_remove},
     {"files tree", "files tree [path] [max=N]", "Print a directory tree.", 0u, dihos_cmd_fs_tree},
     {"files write", "files write [path] [text...] [unsafe=yes]", "Write stdin or text into a file.", 1u, dihos_cmd_fs_write},
+    {"gpu benchmark", "gpu benchmark [start 10|100|500 [width height]|idle|animate|status|stop|reset]", "Run a native desktop renderer workload and inspect render costs.", 0u, dihos_cmd_renderbench},
     {"gpu mesart-test", "gpu mesart-test", "Verify, admit, and run the signed EL0 renderer stub.", 0u, dihos_cmd_mesart_selftest},
     {"gpu render-status", "gpu render-status", "Show the driver-neutral GPU render dispatcher state.", 0u, dihos_cmd_gpu_render_status},
+    {"gpu ripple", "gpu ripple [on|off|status]", "Control the signed GPU desktop ripple effect.", 0u, dihos_cmd_shader_ripple},
     {"gpu triangle", "gpu triangle start|stop|status", "Show the signed GPU triangle without blocking the desktop.", 0u, dihos_cmd_mesart_triangle},
+    {"gpu ui", "gpu ui [on|off|status]", "Control GPU UI rasterization and inspect native pixel verification.", 0u, dihos_cmd_gpu_ui},
     {"hardware acpi", "hardware acpi [dump|hid|i2c]", "Run ACPI inspection helpers.", 0u, dihos_cmd_hw_acpi},
     {"hardware gpio", "hardware gpio [read|mode|write] ...", "Inspect or change GPIO state.", 0u, dihos_cmd_hw_gpio},
     {"hardware touchpad", "hardware touchpad [status|wake|ps0|dsm] [unsafe=yes]", "Inspect or poke HID-I2C touchpad state.", 0u, dihos_cmd_hw_touchpad},
@@ -384,6 +391,7 @@ static const dihos_shell_command G_commands[] = {
     {"process run-ui", "process run-ui <path>", "Queue an ARM64 ELF with an owned-window grant.", 0u, dihos_cmd_proc_run_ui},
     {"process run-web", "process run-web <path>", "Queue an ARM64 ELF with window and network grants.", 0u, dihos_cmd_proc_run_web},
     {"process selftest", "process selftest", "Run the isolated EL0 entry/exit smoke test.", 0u, dihos_cmd_process_selftest},
+    {"process list", "process list", "List native processes and SACX tasks.", 0u, dihos_cmd_proc_list},
     {"process status", "process status", "Show EL0 task preemption and fault state.", 0u, dihos_cmd_process_status},
     {"process stop", "process stop", "Cancel and clean up EL0 process fixtures.", 0u, dihos_cmd_proc_stop},
     {"process test", "process test", "Start bounded, preemptible EL0 process fixtures.", 0u, dihos_cmd_proc_test},
@@ -451,7 +459,7 @@ static const dihos_shell_command G_commands[] = {
     {"terminal settings", "terminal settings", "Show this session's settings.", 0u, dihos_cmd_terminal_setting},
     {"terminal prompt", "terminal prompt <format|default>", "Use {cwd} for the current directory.", 0u, dihos_cmd_terminal_setting},
     {"terminal path", "terminal path <folder|default>", "Search folder/group/action.sac before system scripts.", 0u, dihos_cmd_terminal_setting},
-    {"terminal profile", "terminal profile <on|off>", "Run /Documents/Terminal/profile.sac at startup after saving.", 0u, dihos_cmd_terminal_setting},
+    {"terminal profile", "terminal profile <on|off>", "Run this user's Terminal startup script after saving.", 0u, dihos_cmd_terminal_setting},
     {"terminal history", "terminal history <on|off|clear>", "Control recall or erase saved command history.", 0u, dihos_cmd_terminal_setting},
     {"terminal save", "terminal save", "Save prompt, path, profile and history preferences.", 0u, dihos_cmd_terminal_setting},
     {"system history", "system history", "Show recent DIHOS commands.", 0u, dihos_cmd_sys_history},
@@ -3170,6 +3178,41 @@ static int dihos_cmd_fps(dihos_shell_stage *stage)
     return 0;
 }
 
+static int dihos_cmd_shader_ripple(dihos_shell_stage *stage)
+{
+    const char *mode = stage->positional_count > 0u
+        ? stage->positional[0] : "status";
+
+    if (strcmp(mode, "on") == 0)
+    {
+        if (gpu_compositor_set_ripple(1u) != 0)
+        {
+            terminal_error("desktop ripple shader is unavailable");
+            return -1;
+        }
+        terminal_success("desktop ripple shader enabled");
+        return 0;
+    }
+    if (strcmp(mode, "off") == 0)
+    {
+        (void)gpu_compositor_set_ripple(0u);
+        terminal_success("desktop ripple shader disabled");
+        return 0;
+    }
+    if (strcmp(mode, "status") != 0)
+    {
+        terminal_error("gpu ripple needs on, off, or status");
+        return -1;
+    }
+    terminal_print_inline("Desktop ripple shader: ");
+    if (!gpu_compositor_ripple_available())
+        terminal_print_inline("unavailable\n");
+    else
+        terminal_print_inline(gpu_compositor_ripple_enabled()
+            ? "on\n" : "off\n");
+    return 0;
+}
+
 static int dihos_cmd_wifi_networks(dihos_shell_stage *stage)
 {
     const char *refresh_text = dihos_stage_named(stage, "refresh");
@@ -5866,6 +5909,91 @@ static int dihos_cmd_process_selftest(dihos_shell_stage *stage)
     terminal_error("EL0 process self-test is only available on AArch64");
     return -1;
 #endif
+}
+
+static int dihos_cmd_gpu_ui(dihos_shell_stage *stage)
+{
+    const char *mode=stage->positional_count?stage->positional[0]:"status";
+    if(stage->positional_count>1u)return -1;
+    if(strcmp(mode,"status")) {
+        if(kgfx_gpu_ui_busy()){terminal_warn("GPU UI job still owns its resources; retry after completion");return -1;}
+        if(!strcmp(mode,"on"))kgfx_gpu_ui_enable(1u);
+        else if(!strcmp(mode,"off"))kgfx_gpu_ui_enable(0u);
+        else return -1;
+    }
+    const uint32_t status=kgfx_gpu_ui_status();
+    terminal_print(status==0u?"GPU UI disabled":status==1u?"GPU UI armed; native pixel verification pending":
+        status==2u?"GPU UI active; native pixel verification passed":"GPU UI failed verification or submission; CPU rasterization active");
+    terminal_print(kgfx_gpu_ui_busy()?" job=in-flight":" job=idle");
+    terminal_print(" popup-blur=");
+    terminal_print(gpu_compositor_popup_filter_mode());
+    terminal_print(" gpu-blur-submissions=");
+    terminal_print_inline_hex32(gpu_compositor_popup_filter_submissions());
+    terminal_print(" last-open-popup-pixels=");
+    terminal_print(gpu_compositor_popup_probe());
+    if(status==3u) {
+        kgfx_gpu_ui_diagnostic diagnostic;kgfx_gpu_ui_diagnostic_read(&diagnostic);
+        terminal_print(diagnostic.foreground?" failure-pass=foreground":" failure-pass=window");
+        if(diagnostic.parity) {
+            terminal_print(" pixel-x/y expected/actual=");
+            terminal_print_inline_hex32(diagnostic.x);terminal_print_inline_hex32(diagnostic.y);
+            terminal_print_inline_hex32(diagnostic.expected);terminal_print_inline_hex32(diagnostic.actual);
+        } else {
+            terminal_print(" submission-error (signed32)=");
+            terminal_print_inline_hex32((uint32_t)diagnostic.error);
+        }
+    }
+    terminal_flush_log();return 0;
+}
+
+static int dihos_cmd_renderbench(dihos_shell_stage *stage)
+{
+    const char *mode=stage->positional_count?stage->positional[0]:"status";
+    if(!strcmp(mode,"start")) {
+        const kfb *fb=kgfx_info();uint32_t count=100u,width=fb?fb->width:0u,height=fb?fb->height:0u;
+        if((stage->positional_count!=1u && stage->positional_count!=2u && stage->positional_count!=4u) ||
+           (stage->positional_count>=2u && dihos_parse_u32(stage->positional[1],&count)) ||
+           (stage->positional_count==4u && (dihos_parse_u32(stage->positional[2],&width) ||
+                                          dihos_parse_u32(stage->positional[3],&height))) ||
+           krenderbench_start(count,width,height)) {
+            terminal_error("renderbench: use start 10|100|500 [width height] within the display bounds");return -1;
+        }
+        terminal_success("Renderer benchmark started; one-second warm-up, then 16 ms updates. Use renderbench status or stop.");
+        return 0;
+    }
+    if(stage->positional_count>1u)return -1;
+    if(!strcmp(mode,"stop"))krenderbench_stop();
+    else if(!strcmp(mode,"idle"))krenderbench_animate(0u);
+    else if(!strcmp(mode,"animate"))krenderbench_animate(1u);
+    else if(!strcmp(mode,"reset"))kgfx_render_metrics_reset();
+    else if(strcmp(mode,"status"))return -1;
+    krenderbench_report report;krenderbench_read(&report);
+    kgfx_render_metrics metrics;kgfx_render_metrics_read(&metrics);
+    terminal_print(report.active?"renderbench running":"renderbench stopped");
+#define RBVAL(label,value) do { terminal_print(" " label "=");dihos_print_dec_value(value); } while(0)
+    RBVAL("buttons",report.buttons);RBVAL("width",report.width);RBVAL("height",report.height);
+    RBVAL("elapsed-ms",report.elapsed_ms);RBVAL("animate",report.animate);RBVAL("clicks",report.clicks);
+    RBVAL("scene-samples",report.scene_samples);RBVAL("scene-p95-us",report.scene_p95_us);
+    RBVAL("present-samples",report.present_samples);RBVAL("present-p95-us",report.present_p95_us);
+    RBVAL("present-over-16667us",report.present_over_budget);
+    RBVAL("gpu-job-samples",report.gpu_samples);RBVAL("gpu-job-p95-us",report.gpu_p95_us);
+    RBVAL("gpu-job-over-16667us",report.gpu_over_budget);
+    RBVAL("calls",metrics.calls);RBVAL("base-idle-calls",metrics.idle_calls);
+    RBVAL("layer-builds",metrics.layer_builds);RBVAL("layer-pixels",metrics.layer_paint_pixels);
+    RBVAL("layer-clean-bytes",metrics.layer_clean_bytes);RBVAL("objects-visited",metrics.objects_visited);
+    RBVAL("objects-drawn",metrics.objects_drawn);RBVAL("objects-occluded",metrics.objects_occluded);
+    RBVAL("present-bytes",metrics.present_bytes);RBVAL("flush-bytes",metrics.flush_bytes);
+    RBVAL("last-scene-us",metrics.last_total_us);RBVAL("last-base-paint-us",metrics.last_paint_us);
+    RBVAL("gpu-ui-state",kgfx_gpu_ui_status());RBVAL("gpu-ui-jobs",metrics.gpu_jobs);
+    RBVAL("gpu-ui-draws",metrics.gpu_draws);RBVAL("gpu-ui-vertices",metrics.gpu_vertices);
+    RBVAL("gpu-upload-bytes",metrics.gpu_upload_bytes);RBVAL("gpu-parity-failures",metrics.gpu_parity_failures);
+    RBVAL("gpu-submit-errors",metrics.gpu_submit_errors);
+    RBVAL("last-gpu-job-us",metrics.gpu_last_job_us);RBVAL("max-gpu-job-us",metrics.gpu_max_job_us);
+    terminal_print(" gpu-last-error=");if(metrics.gpu_last_error<0)terminal_print_inline("-");
+    dihos_print_dec_value(metrics.gpu_last_error<0?(uint64_t)(-(int64_t)metrics.gpu_last_error):(uint64_t)metrics.gpu_last_error);
+#undef RBVAL
+    terminal_print(gpu_compositor_core_ready()?" GPU composition active":" CPU fallback active");
+    terminal_flush_log();return 0;
 }
 
 static int dihos_cmd_gpu_render_status(dihos_shell_stage *stage)

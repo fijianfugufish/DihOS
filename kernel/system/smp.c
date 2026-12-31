@@ -205,6 +205,32 @@ static uint32_t smp_probe_psci_conduit(uint32_t conduit, uint64_t *out_version, 
     return rc == 0 && smp_psci_version_plausible(x0);
 }
 
+static int native_psci(uint64_t function,uint64_t arg,uint64_t *result)
+{
+    uint64_t x2=0,x3=0,esr=0;
+    if(G_smp_psci_conduit!=SMP_PSCI_SMC)return -1;
+    if(asm_aa64_try_smc(0,&function,&arg,&x2,&x3,&esr))return -1;
+    *result=function;
+    return 0;
+}
+
+int smp_power_supported(int restart)
+{
+    uint64_t version=0,result=0;
+    if(native_psci(SMP_PSCI_VERSION,0,&version) || !smp_psci_version_plausible(version))return 0;
+    if(version<0x10000u)return version>=2;
+    return !native_psci(0x8400000au,restart?0x84000009u:0x84000008u,&result) && (int32_t)result>=0;
+}
+
+int smp_power_request(int restart)
+{
+    uint64_t result=0;
+    if(!smp_power_supported(restart))return -1;
+    __asm__ volatile("dsb sy" ::: "memory");
+    native_psci(restart?0x84000009u:0x84000008u,0,&result);
+    return -1;
+}
+
 static uint32_t smp_detect_psci_conduit(uint64_t rsdp_phys)
 {
     const smp_acpi_sdt *fadt = smp_acpi_find_table(rsdp_phys, "FACP");

@@ -1,4 +1,5 @@
 #include "kwrappers/kwindow.h"
+#include "system/ui_theme.h"
 #include "kwrappers/kmouse.h"
 
 #ifndef KWINDOW_MAX
@@ -39,6 +40,16 @@ typedef struct
     uint8_t visible;
     uint8_t dragging;
     uint8_t resizing;
+    uint8_t minimized;
+    uint8_t desktop_hidden;
+    uint8_t desktop;
+    uint8_t popup, motion, snap;
+    int32_t split_offset;
+    uint8_t topmost;
+    int32_t stack_offset;
+    kgfx_rect_data floating;
+    uint32_t motion_start;
+    kgfx_rect_data motion_from, motion_to;
     uint8_t resize_edges;
     uint8_t fullscreen;
     uint8_t close_deferred;
@@ -50,23 +61,44 @@ typedef struct
     kgfx_obj_handle title_text;
     kgfx_obj_handle close_text;
     kgfx_obj_handle fullscreen_text;
+    kgfx_obj_handle minimize_text;
     kbutton_handle close_button;
     kbutton_handle fullscreen_button;
+    kbutton_handle minimize_button;
     int32_t restore_x;
     int32_t restore_y;
     uint32_t restore_w;
     uint32_t restore_h;
     char title[KWINDOW_TITLE_CAP];
     kwindow_style style;
+    uint32_t theme_revision;
+    uint8_t theme_focused;
 } kwindow_slot;
 
 static kwindow_slot G_windows[KWINDOW_MAX];
+static unsigned desktop_current,desktop_count=1;
+static int on_desktop(const kwindow_slot *slot)
+{
+    return slot->popup || slot->desktop==desktop_current;
+}
 static uint16_t G_window_generation[KWINDOW_MAX];
 static uint8_t G_prev_buttons = 0;
 static int32_t G_prev_mouse_x = 0;
 static int32_t G_prev_mouse_y = 0;
 static uint8_t G_prev_mouse_valid = 0;
+static uint32_t G_work_area_left_inset = 0;
+static uint32_t G_work_area_top_inset = 0;
+static uint32_t G_work_area_right_inset = 0;
 static uint32_t G_work_area_bottom_inset = 0;
+static kgfx_obj_handle dock_overlay={-1};
+void kwindow_register_dock(kgfx_obj_handle root){dock_overlay=root;}
+static int dock_covers(int32_t x,int32_t y)
+{
+    kgfx_obj *o=kgfx_obj_ref(dock_overlay);
+    if(!o || !o->visible || o->kind!=KGFX_OBJ_RECT)return 0;
+    const kgfx_rect_data *r=&o->u.rect;
+    return x>=r->x && y>=r->y && (uint32_t)(x-r->x)<r->w && (uint32_t)(y-r->y)<r->h;
+}
 
 static int kwindow_handle_valid(kwindow_handle h)
 {
@@ -220,15 +252,17 @@ static uint32_t kwindow_min_width_for_style(const kwindow_style *style)
     if (!style)
         return 80u;
 
-    button_span = style->close_button_width + style->fullscreen_button_width + 30u;
-    return (button_span > 80u) ? button_span : 80u;
+    button_span = style->close_button_width + 2u*style->fullscreen_button_width + 36u;
+    uint32_t minimum = button_span > 80u ? button_span : 80u;
+    return style->min_width > minimum ? style->min_width : minimum;
 }
 
 static uint32_t kwindow_min_height_for_style(const kwindow_style *style)
 {
     if (!style)
         return 48u;
-    return style->titlebar_height + KWINDOW_MIN_CLIENT_HEIGHT;
+    uint32_t minimum = style->titlebar_height + KWINDOW_MIN_CLIENT_HEIGHT;
+    return style->min_height > minimum ? style->min_height : minimum;
 }
 
 static void kwindow_layout_controls(kwindow_slot *slot)
@@ -324,12 +358,20 @@ static void kwindow_layout_controls(kwindow_slot *slot)
         }
         fullscreen_text->u.text.x = (int32_t)slot->style.fullscreen_button_width / 2;
     }
+    kgfx_obj *mini=kgfx_obj_ref(kbutton_root(slot->minimize_button));
+    if(mini && mini->kind==KGFX_OBJ_RECT){
+        mini->u.rect.x=full_x-(int32_t)slot->style.fullscreen_button_width-6;
+        mini->u.rect.y=full_y;
+        mini->u.rect.w=slot->style.fullscreen_button_width;
+        mini->u.rect.h=slot->style.fullscreen_button_height;
+    }
 }
 
 static void kwindow_apply_fullscreen_bounds(kwindow_slot *slot)
 {
     const kfb *fb = 0;
     kgfx_obj *root = 0;
+    uint32_t usable_w = 0u;
     uint32_t usable_h = 0u;
     uint32_t min_h = 0u;
     uint32_t pad = 0u;
@@ -342,9 +384,10 @@ static void kwindow_apply_fullscreen_bounds(kwindow_slot *slot)
     if (!fb || !root || root->kind != KGFX_OBJ_RECT)
         return;
 
-    usable_h = fb->height;
-    if (G_work_area_bottom_inset < usable_h)
-        usable_h -= G_work_area_bottom_inset;
+    const uint32_t horizontal = G_work_area_left_inset + G_work_area_right_inset;
+    const uint32_t vertical = G_work_area_top_inset + G_work_area_bottom_inset;
+    usable_w = horizontal < fb->width ? fb->width - horizontal : fb->width;
+    usable_h = vertical < fb->height ? fb->height - vertical : fb->height;
 
     min_h = kwindow_min_height_for_style(&slot->style);
     if (usable_h < min_h)
@@ -357,11 +400,54 @@ static void kwindow_apply_fullscreen_bounds(kwindow_slot *slot)
      * the pre-fullscreen size. */
     pad = root->outline_width && root->outline_alpha
         ? root->outline_width : 0u;
-    root->u.rect.x = (int32_t)pad;
-    root->u.rect.y = (int32_t)pad;
-    root->u.rect.w = fb->width > pad * 2u ? fb->width - pad * 2u : fb->width;
+    root->u.rect.x = (int32_t)(G_work_area_left_inset + pad);
+    root->u.rect.y = (int32_t)(G_work_area_top_inset + pad);
+    root->u.rect.w = usable_w > pad * 2u ? usable_w - pad * 2u : usable_w;
     root->u.rect.h = usable_h > pad * 2u ? usable_h - pad * 2u : usable_h;
     kwindow_layout_controls(slot);
+}
+
+enum { WIN_ENTER=1, WIN_EXIT, WIN_RESIZE };
+
+static void kwindow_motion_step(kwindow_slot *slot,int finish)
+{
+    if (!slot->motion) return;
+    kgfx_obj *root=kgfx_obj_ref(slot->root);
+    if (!root) { slot->motion=0; return; }
+    unsigned duration=ui_visuals.motion_ms;
+    if (slot->popup) duration=duration*3/4;
+    unsigned t=finish ? 256 : ui_transition(ui_frame_ms-slot->motion_start,duration);
+    kgfx_rect_data *rect=&root->u.rect;
+    if (slot->motion==WIN_RESIZE) {
+        const kgfx_rect_data *a=&slot->motion_from,*b=&slot->motion_to;
+        rect->x=a->x+((int64_t)b->x-a->x)*t/256;
+        rect->y=a->y+((int64_t)b->y-a->y)*t/256;
+        rect->w=a->w+((int64_t)b->w-a->w)*t/256;
+        rect->h=a->h+((int64_t)b->h-a->h)*t/256;
+        kwindow_layout_controls(slot);
+    } else {
+        unsigned amount=slot->motion==WIN_ENTER ? t : 256-t;
+        int distance=slot->popup ? 10 : 24;
+        rect->visual_y=(int16_t)((int)kwindow_ui_scale_u32(distance)*(256-amount)/256);
+        rect->reveal=(uint16_t)(slot->popup ? 160+amount*96/256 : 1+amount*255/256);
+    }
+    if (t==256) {
+        rect->visual_y=0;
+        rect->reveal=0;
+        root->visible=slot->visible && on_desktop(slot);
+        slot->motion=0;
+    }
+}
+
+static void kwindow_begin_motion(kwindow_slot *slot,uint8_t motion)
+{
+    if (!ui_visuals.motion_ms || !on_desktop(slot)) return;
+    kgfx_obj *root=kgfx_obj_ref(slot->root);
+    if (!root) return;
+    slot->motion=motion;
+    slot->motion_start=ui_frame_ms;
+    root->visible=1;
+    kwindow_motion_step(slot,0);
 }
 
 static void kwindow_toggle_fullscreen(kwindow_slot *slot)
@@ -377,6 +463,8 @@ static void kwindow_toggle_fullscreen(kwindow_slot *slot)
     if (!fb || !root || root->kind != KGFX_OBJ_RECT)
         return;
 
+    kwindow_motion_step(slot,1);
+    kgfx_rect_data before=root->u.rect;
     if (!slot->fullscreen)
     {
         slot->restore_x = root->u.rect.x;
@@ -404,7 +492,16 @@ static void kwindow_toggle_fullscreen(kwindow_slot *slot)
     slot->resize_edges = 0;
     if (!slot->fullscreen)
         kwindow_layout_controls(slot);
+    slot->theme_revision=UINT32_MAX;
+    if (slot->visible && !slot->popup && ui_visuals.motion_ms) {
+        slot->motion_from=before;
+        slot->motion_to=root->u.rect;
+        kwindow_begin_motion(slot,WIN_RESIZE);
+    }
 }
+
+#include "kwindow_snap.inc"
+#include "kwindow_bounds.inc"
 
 static inline int kwindow_clip_intersect(kwindow_clip_rect *dst, const kwindow_clip_rect *other)
 {
@@ -646,6 +743,8 @@ static int kwindow_idx_for_root(kgfx_obj_handle root)
     return -1;
 }
 
+#include "kwindow_stack.inc"
+
 static void kwindow_clear_modal_refs_for_idx(int idx)
 {
     int child_idx = -1;
@@ -666,6 +765,7 @@ static void kwindow_clear_modal_refs_for_idx(int idx)
 
     G_windows[idx].modal_child_idx = -1;
     G_windows[idx].modal_parent_idx = -1;
+    if(child_idx>=0)refresh_stack_offsets();
 }
 
 static uint8_t kwindow_hit_resize_edges(const kwindow_resolved_rect *r, int32_t x, int32_t y, uint16_t outline_width)
@@ -797,7 +897,7 @@ static int kwindow_raise_to_front(int idx)
 
     if (idx < 0 || idx >= KWINDOW_MAX)
         return 0;
-    if (!G_windows[idx].used || !G_windows[idx].visible)
+    if (!G_windows[idx].used || !G_windows[idx].visible || !on_desktop(&G_windows[idx]))
         return 0;
 
     target = kgfx_obj_ref(G_windows[idx].root);
@@ -815,21 +915,22 @@ static int kwindow_raise_to_front(int idx)
         if (!root || root->kind != KGFX_OBJ_RECT || !root->visible)
             continue;
 
-        if (!max_z_valid || root->z > max_z)
+        int32_t order=focus_order(i,root);
+        if (!max_z_valid || order > max_z)
         {
-            max_z = root->z;
+            max_z = order;
             max_z_valid = 1;
         }
 
-        if ((int)i != idx && root->z == target->z)
+        if ((int)i != idx && order == focus_order(idx,target))
             has_same_z_other = 1;
     }
 
     if (!max_z_valid)
         return 0;
 
-    if (target->z < max_z || has_same_z_other)
-        target->z = max_z + 1;
+    if (focus_order(idx,target) < max_z || has_same_z_other)
+        target->z = max_z + 1 + G_windows[idx].stack_offset;
 
     return 1;
 }
@@ -857,6 +958,16 @@ static void kwindow_close_click(kbutton_handle button, void *user)
         kgfx_obj_ref(slot->root)->visible = 0;
     kbutton_set_enabled(slot->close_button, 0);
     kbutton_set_enabled(slot->fullscreen_button, 0);
+    kbutton_set_enabled(slot->minimize_button, 0);
+}
+
+static void kwindow_minimize_click(kbutton_handle button,void *user)
+{
+    (void)button;
+    kwindow_slot *slot=user;
+    if(!slot || !slot->used || slot->popup)return;
+    int i=(int)(slot-G_windows);
+    kwindow_minimize((kwindow_handle){i,G_window_generation[i]});
 }
 
 static void kwindow_fullscreen_click(kbutton_handle button, void *user)
@@ -874,6 +985,9 @@ static void kwindow_fullscreen_click(kbutton_handle button, void *user)
 
 void kwindow_init(void)
 {
+    dock_overlay.idx=-1;
+    desktop_current=0;
+    desktop_count=1;
     for (uint32_t i = 0; i < KWINDOW_MAX; ++i)
     {
         G_windows[i] = (kwindow_slot){0};
@@ -881,11 +995,14 @@ void kwindow_init(void)
         G_windows[i].modal_parent_idx = -1;
         G_windows[i].modal_child_idx = -1;
     }
+    snap_preview=(kgfx_obj_handle){-1};
+    last_title.idx=-1;
     G_prev_buttons = 0;
     G_prev_mouse_x = 0;
     G_prev_mouse_y = 0;
     G_prev_mouse_valid = 0;
-    G_work_area_bottom_inset = 0;
+    G_work_area_left_inset = G_work_area_top_inset = 0;
+    G_work_area_right_inset = G_work_area_bottom_inset = 0;
 }
 
 kwindow_handle kwindow_create(int32_t x, int32_t y, uint32_t w, uint32_t h,
@@ -904,6 +1021,7 @@ kwindow_handle kwindow_create(int32_t x, int32_t y, uint32_t w, uint32_t h,
     y = kwindow_scale_apply_i32(y, scale_fp);
     w = kwindow_scale_apply_u32(w, scale_fp);
     h = kwindow_scale_apply_u32(h, scale_fp);
+    restore_window(&resolved_style,&x,&y,&w,&h);
 
     if (w < kwindow_min_width_for_style(&resolved_style))
         w = kwindow_min_width_for_style(&resolved_style);
@@ -911,10 +1029,10 @@ kwindow_handle kwindow_create(int32_t x, int32_t y, uint32_t w, uint32_t h,
         h = kwindow_min_height_for_style(&resolved_style);
     {
         const kfb *fb = kgfx_info();
-        uint32_t usable_w = (fb && fb->width > 16u) ? fb->width - 16u : (fb ? fb->width : 0u);
-        uint32_t usable_h = (fb && fb->height > 16u + G_work_area_bottom_inset)
-                                ? fb->height - 16u - G_work_area_bottom_inset
-                                : (fb ? fb->height : 0u);
+        uint32_t horizontal = 16u + G_work_area_left_inset + G_work_area_right_inset;
+        uint32_t vertical = 16u + G_work_area_top_inset + G_work_area_bottom_inset;
+        uint32_t usable_w = fb && fb->width > horizontal ? fb->width - horizontal : 0u;
+        uint32_t usable_h = fb && fb->height > vertical ? fb->height - vertical : 0u;
 
         if (usable_w && w > usable_w)
             w = usable_w;
@@ -922,21 +1040,23 @@ kwindow_handle kwindow_create(int32_t x, int32_t y, uint32_t w, uint32_t h,
             h = usable_h;
         if (fb && fb->width)
         {
-            int32_t max_x = (int32_t)fb->width - (int32_t)w - 8;
-            if (max_x < 0)
-                max_x = 0;
-            if (x < 8)
-                x = 8;
+            int32_t min_x = (int32_t)G_work_area_left_inset + 8;
+            int32_t max_x = (int32_t)fb->width - (int32_t)G_work_area_right_inset - (int32_t)w - 8;
+            if (max_x < min_x)
+                max_x = min_x;
+            if (x < min_x)
+                x = min_x;
             if (x > max_x)
                 x = max_x;
         }
         if (fb && fb->height)
         {
             int32_t max_y = (int32_t)fb->height - (int32_t)G_work_area_bottom_inset - (int32_t)h - 8;
-            if (max_y < 0)
-                max_y = 0;
-            if (y < 8)
-                y = 8;
+            int32_t min_y = (int32_t)G_work_area_top_inset + 8;
+            if (max_y < min_y)
+                max_y = min_y;
+            if (y < min_y)
+                y = min_y;
             if (y > max_y)
                 y = max_y;
         }
@@ -968,10 +1088,12 @@ kwindow_handle kwindow_create(int32_t x, int32_t y, uint32_t w, uint32_t h,
         G_windows[i].title_text.idx = -1;
         G_windows[i].close_text.idx = -1;
         G_windows[i].fullscreen_text.idx = -1;
+        G_windows[i].minimize_text.idx = -1;
         G_windows[i].modal_parent_idx = -1;
         G_windows[i].modal_child_idx = -1;
         G_windows[i].close_button.idx = -1;
         G_windows[i].fullscreen_button.idx = -1;
+        G_windows[i].minimize_button.idx = -1;
         kwindow_copy_title(G_windows[i].title, sizeof(G_windows[i].title), resolved_title);
 
         G_windows[i].root = kgfx_obj_add_rect(x, y, w, h, z, resolved_style.body_fill, 1);
@@ -1047,8 +1169,14 @@ kwindow_handle kwindow_create(int32_t x, int32_t y, uint32_t w, uint32_t h,
                                                           resolved_style.fullscreen_button_height,
                                                           2, &resolved_style.fullscreen_button_style,
                                                           kwindow_fullscreen_click, &G_windows[i]);
-        if (G_windows[i].fullscreen_button.idx < 0)
+        if (G_windows[i].fullscreen_button.idx >= 0)
+            G_windows[i].minimize_button=kbutton_add_rect(
+                full_x-(int32_t)resolved_style.fullscreen_button_width-6,full_y,
+                resolved_style.fullscreen_button_width,resolved_style.fullscreen_button_height,
+                2,&resolved_style.fullscreen_button_style,kwindow_minimize_click,&G_windows[i]);
+        if (G_windows[i].minimize_button.idx < 0)
         {
+            if(G_windows[i].fullscreen_button.idx>=0)kbutton_destroy(G_windows[i].fullscreen_button);
             if (G_windows[i].title_text.idx >= 0)
                 kgfx_obj_destroy(G_windows[i].title_text);
             kbutton_destroy(G_windows[i].close_button);
@@ -1060,6 +1188,7 @@ kwindow_handle kwindow_create(int32_t x, int32_t y, uint32_t w, uint32_t h,
 
         kgfx_obj_set_parent(kbutton_root(G_windows[i].close_button), G_windows[i].titlebar);
         kgfx_obj_set_parent(kbutton_root(G_windows[i].fullscreen_button), G_windows[i].titlebar);
+        kgfx_obj_set_parent(kbutton_root(G_windows[i].minimize_button), G_windows[i].titlebar);
 
         G_windows[i].close_text.idx = -1;
         if (font)
@@ -1090,6 +1219,14 @@ kwindow_handle kwindow_create(int32_t x, int32_t y, uint32_t w, uint32_t h,
                                         ? (resolved_style.fullscreen_button_height - full_h) / 2u
                                         : 0u);
             full_text_y -= 3;
+            G_windows[i].minimize_text=kgfx_obj_add_text(font,"-",
+                (int32_t)resolved_style.fullscreen_button_width/2,full_text_y,1,
+                resolved_style.fullscreen_text_color,255,resolved_style.fullscreen_glyph_scale,
+                0,0,KTEXT_ALIGN_CENTER,1);
+            if(G_windows[i].minimize_text.idx>=0){
+                kgfx_obj_set_parent(G_windows[i].minimize_text,kbutton_root(G_windows[i].minimize_button));
+                kgfx_obj_ref(G_windows[i].minimize_text)->outline_width=0;
+            }
             G_windows[i].fullscreen_text = kgfx_obj_add_text(font, "O",
                                                              (int32_t)resolved_style.fullscreen_button_width / 2,
                                                              full_text_y, 1,
@@ -1105,6 +1242,8 @@ kwindow_handle kwindow_create(int32_t x, int32_t y, uint32_t w, uint32_t h,
             }
         }
 
+        G_windows[i].popup = 0;
+        G_windows[i].desktop=desktop_current;
         G_windows[i].used = 1;
         G_windows[i].visible = 1;
         G_windows[i].dragging = 0;
@@ -1116,8 +1255,10 @@ kwindow_handle kwindow_create(int32_t x, int32_t y, uint32_t w, uint32_t h,
         G_windows[i].restore_w = w;
         G_windows[i].restore_h = h;
         G_windows[i].style = resolved_style;
+        G_windows[i].theme_revision = UINT32_MAX;
         kwindow_layout_controls(&G_windows[i]);
 
+        kwindow_begin_motion(&G_windows[i],WIN_ENTER);
         handle.idx = (int)i;
         handle.generation = G_window_generation[i];
         return handle;
@@ -1133,6 +1274,9 @@ int kwindow_destroy(kwindow_handle h)
 
     kwindow_clear_modal_refs_for_idx(h.idx);
 
+    if (G_windows[h.idx].minimize_text.idx >= 0)
+        kgfx_obj_destroy(G_windows[h.idx].minimize_text);
+    kbutton_destroy(G_windows[h.idx].minimize_button);
     if (G_windows[h.idx].fullscreen_text.idx >= 0)
         kgfx_obj_destroy(G_windows[h.idx].fullscreen_text);
     if (G_windows[h.idx].close_text.idx >= 0)
@@ -1148,6 +1292,94 @@ int kwindow_destroy(kwindow_handle h)
 
     G_windows[h.idx] = (kwindow_slot){0};
     return 0;
+}
+
+kwindow_handle kwindow_front_window(void)
+{
+    kwindow_handle front = {-1, 0};
+    kwindow_list_open(&front, 1u, 0u);
+    return front;
+}
+
+static void kwindow_popup_effects(kgfx_obj *root)
+{
+    root->alpha=(uint8_t)((ui_visuals.opacity ? ui_visuals.opacity : 100)*255/100);
+    root->u.rect.blur=ui_visuals.blur && root->alpha<255;
+}
+
+void kwindow_sync_popup_effects(void)
+{
+    for(unsigned i=0;i<KWINDOW_MAX;++i){
+        kwindow_slot *slot=&G_windows[i];
+        if(!slot->used || !slot->popup)continue;
+        kgfx_obj *root=kgfx_obj_ref(slot->root);
+        if(!root)continue;
+        // A dismissing panel is logically hidden but still in the scene.
+        // Retire it before the new effect can flash on its final frame.
+        if(slot->motion==WIN_EXIT)kwindow_motion_step(slot,1);
+        kwindow_popup_effects(root);
+        slot->theme_revision=UINT32_MAX;
+    }
+}
+
+static void kwindow_refresh_theme(void)
+{
+    const uint32_t revision = ui_theme_revision();
+    const kwindow_handle front = kwindow_front_window();
+    for (uint32_t i = 0; i < KWINDOW_MAX; ++i)
+    {
+        kwindow_slot *slot = &G_windows[i];
+        if (!slot->used || !slot->visible || !on_desktop(slot))
+            continue;
+        const int focused = slot->popup || front.idx == (int)i;
+        kgfx_obj *mini=kgfx_obj_ref(kbutton_root(slot->minimize_button));
+        if(mini)mini->visible=!slot->popup && slot->modal_parent_idx<0;
+        if (slot->theme_revision == revision && slot->theme_focused == focused)
+            continue;
+        slot->theme_revision = revision;
+        slot->theme_focused = focused;
+        const kwindow_style *style = &slot->style;
+        sacx_theme theme;
+        ui_theme_get(style->theme_app, &theme);
+        const int inherit = style->inherit_theme || (theme.flags & SACX_THEME_ENFORCE);
+        kgfx_obj *root = kgfx_obj_ref(slot->root);
+        if (root)
+        {
+            root->u.rect.radius=slot->fullscreen ? 0 : ui_visuals.window_radius;
+            root->u.rect.shadow=slot->fullscreen ? 0 :
+                (focused ? ui_visuals.shadow : ui_visuals.shadow/2);
+            if (slot->popup) kwindow_popup_effects(root);
+            root->outline_width = inherit ? theme.border_width : style->body_outline_width;
+            root->outline = inherit ? ui_rgb(focused ? theme.accent : theme.border) : style->body_outline;
+            root->fill = inherit ? ui_rgb(theme.background) : style->body_fill;
+        }
+        kgfx_obj *bar = kgfx_obj_ref(slot->titlebar);
+        if (bar) {
+            bar->u.rect.radius=slot->fullscreen ? 0 : ui_visuals.window_radius;
+            bar->u.rect.top_only=1;
+            bar->fill = inherit ? ui_rgb(focused ? ui_mix(theme.title,theme.accent,15) : theme.title)
+                                : style->titlebar_fill;
+        }
+        kgfx_obj *title = kgfx_obj_ref(slot->title_text);
+        if (title)
+            title->fill = inherit ? ui_rgb(focused ? theme.text : theme.muted) : style->title_color;
+        kbutton_style dismiss = style->close_button_style;
+        kbutton_style maximize = style->fullscreen_button_style;
+        if (inherit)
+        {
+            dismiss.theme_role = KBUTTON_CLOSE;
+            maximize.theme_role = KBUTTON_STANDARD;
+            dismiss.theme_app = maximize.theme_app = style->theme_app;
+            dismiss.outline_width = maximize.outline_width = 0;
+        }
+        kbutton_set_style(slot->close_button, &dismiss);
+        kbutton_set_style(slot->fullscreen_button, &maximize);
+        kbutton_set_style(slot->minimize_button, &maximize);
+        kcolor normal=inherit ? ui_rgb(theme.text) : style->fullscreen_text_color;
+        kbutton_bind_label(slot->close_button,slot->close_text,inherit ? ui_rgb(theme.text) : style->close_text_color);
+        kbutton_bind_label(slot->fullscreen_button,slot->fullscreen_text,normal);
+        kbutton_bind_label(slot->minimize_button,slot->minimize_text,normal);
+    }
 }
 
 void kwindow_update_all(void)
@@ -1171,6 +1403,11 @@ void kwindow_update_all(void)
     uint8_t resize_candidate_edges = 0;
 
     kmouse_get_state(&mouse);
+    kgfx_obj *preview=kgfx_obj_ref(snap_preview);
+    if(preview)preview->visible=0;
+    for (unsigned i=0;i<KWINDOW_MAX;++i)
+        if (G_windows[i].used && G_windows[i].motion)
+            kwindow_motion_step(&G_windows[i],(mouse.buttons & KWINDOW_MOUSE_LEFT) && G_windows[i].visible);
     if (G_prev_mouse_valid)
     {
         cursor_dx = mouse.x - G_prev_mouse_x;
@@ -1216,12 +1453,16 @@ void kwindow_update_all(void)
 
         if (!left_down || !root || !slot->visible)
         {
+            remember_window(slot,root);
             slot->resizing = 0;
             slot->resize_edges = 0;
         }
         else if (root->kind == KGFX_OBJ_RECT)
         {
-            kwindow_apply_resize_delta(slot, cursor_dx, cursor_dy);
+            if(!resize_split(slot,cursor_dx)){
+                if(cursor_dx || cursor_dy)slot->snap=0;
+                kwindow_apply_resize_delta(slot, cursor_dx, cursor_dy);
+            }
         }
     }
     else if (dragging_idx >= 0)
@@ -1229,17 +1470,19 @@ void kwindow_update_all(void)
         kwindow_slot *slot = &G_windows[dragging_idx];
         kgfx_obj *root = kgfx_obj_ref(slot->root);
 
-        if (!left_down || !root || !slot->visible || slot->fullscreen)
-        {
+        if (!left_down || !root || !slot->visible) {
             slot->dragging = 0;
-        }
-        else if (root->kind == KGFX_OBJ_RECT)
-        {
-            root->u.rect.x += cursor_dx;
-            root->u.rect.y += cursor_dy;
-        }
+            unsigned zone=snap_zone(mouse.x,mouse.y);
+            if(root && slot->visible && drag_moved && zone)
+                kwindow_snap((kwindow_handle){dragging_idx,G_window_generation[dragging_idx]},zone);
+            else if(drag_moved)remember_window(slot,root);
+        } else if (root->kind == KGFX_OBJ_RECT)
+            snap_drag(slot,root,mouse.x,mouse.y,cursor_dx,cursor_dy);
     }
-    else if (left_pressed)
+    else if (left_pressed && !dock_covers(mouse.x,mouse.y) && mouse.x>=(int)G_work_area_left_inset &&
+             mouse.y>=(int)G_work_area_top_inset &&
+             (!kgfx_info() || (mouse.x<(int)kgfx_info()->width-(int)G_work_area_right_inset &&
+                               mouse.y<(int)kgfx_info()->height-(int)G_work_area_bottom_inset)))
     {
         for (uint32_t i = 0; i < KWINDOW_MAX; ++i)
         {
@@ -1270,10 +1513,13 @@ void kwindow_update_all(void)
                 continue;
             }
 
+            if (G_windows[i].popup) continue;
             if (kwindow_resolve_rect_bounds(kbutton_root(G_windows[i].close_button), &close_bounds))
                 over_close = kwindow_point_in_bounds(mouse.x, mouse.y, &close_bounds);
             if (kwindow_resolve_rect_bounds(kbutton_root(G_windows[i].fullscreen_button), &fullscreen_bounds))
                 over_fullscreen = kwindow_point_in_bounds(mouse.x, mouse.y, &fullscreen_bounds);
+            if (kwindow_resolve_rect_bounds(kbutton_root(G_windows[i].minimize_button), &fullscreen_bounds) &&
+                kwindow_point_in_bounds(mouse.x,mouse.y,&fullscreen_bounds))continue;
 
             if (!G_windows[i].fullscreen && !over_close && !over_fullscreen)
             {
@@ -1291,7 +1537,7 @@ void kwindow_update_all(void)
                 continue;
 
             over_titlebar = kwindow_point_in_bounds(mouse.x, mouse.y, &titlebar_bounds);
-            if (!over_titlebar || G_windows[i].fullscreen || over_close || over_fullscreen)
+            if (!over_titlebar || over_close || over_fullscreen)
                 continue;
 
             if (drag_candidate_idx < 0 || titlebar_bounds.z >= drag_candidate_z)
@@ -1322,6 +1568,11 @@ void kwindow_update_all(void)
         if (drag_candidate_idx != focus_idx)
             drag_candidate_idx = -1;
 
+        if (drag_candidate_idx<0 || resize_candidate_idx>=0) last_title.idx=-1;
+        else if(title_double_click(drag_candidate_idx,mouse.x,mouse.y)){
+            kwindow_toggle_fullscreen(&G_windows[drag_candidate_idx]);
+            drag_candidate_idx=-1;
+        }
         if (resize_candidate_idx >= 0)
         {
             G_windows[resize_candidate_idx].dragging = 0;
@@ -1332,6 +1583,7 @@ void kwindow_update_all(void)
         {
             G_windows[drag_candidate_idx].resizing = 0;
             G_windows[drag_candidate_idx].resize_edges = 0;
+            drag_start_x=mouse.x;drag_start_y=mouse.y;drag_moved=0;
             G_windows[drag_candidate_idx].dragging = 1;
         }
     }
@@ -1340,10 +1592,9 @@ void kwindow_update_all(void)
     {
         cursor_shape = kwindow_cursor_for_resize_edges(G_windows[resizing_idx].resize_edges);
     }
-    else
+    else if(!dock_covers(mouse.x,mouse.y))
     {
         kwindow_handle top_window = {-1};
-
         (void)kwindow_top_window_at_point(mouse.x, mouse.y, &top_window, 0);
         for (uint32_t i = 0; i < KWINDOW_MAX; ++i)
         {
@@ -1363,10 +1614,13 @@ void kwindow_update_all(void)
             if (!kwindow_point_in_bounds(mouse.x, mouse.y, &root_bounds))
                 continue;
 
+            if (G_windows[i].popup) continue;
             if (kwindow_resolve_rect_bounds(kbutton_root(G_windows[i].close_button), &close_bounds))
                 over_close = kwindow_point_in_bounds(mouse.x, mouse.y, &close_bounds);
             if (kwindow_resolve_rect_bounds(kbutton_root(G_windows[i].fullscreen_button), &fullscreen_bounds))
                 over_fullscreen = kwindow_point_in_bounds(mouse.x, mouse.y, &fullscreen_bounds);
+            if (kwindow_resolve_rect_bounds(kbutton_root(G_windows[i].minimize_button), &fullscreen_bounds) &&
+                kwindow_point_in_bounds(mouse.x,mouse.y,&fullscreen_bounds))continue;
             if (over_close || over_fullscreen)
                 continue;
 
@@ -1402,6 +1656,7 @@ void kwindow_update_all(void)
         }
     }
 
+    kwindow_refresh_theme();
     G_prev_buttons = mouse.buttons;
     G_prev_mouse_x = mouse.x;
     G_prev_mouse_y = mouse.y;
@@ -1414,7 +1669,12 @@ void kwindow_set_visible(kwindow_handle h, uint8_t visible)
     if (!kwindow_handle_valid(h))
         return;
 
+    kwindow_slot *slot=&G_windows[h.idx];
+    int changed=!!slot->visible!=!!visible;
+    if (changed) kwindow_motion_step(slot,1);
     G_windows[h.idx].visible = visible ? 1u : 0u;
+    G_windows[h.idx].minimized = 0u;
+    slot->desktop_hidden=0;
     if (visible)
         G_windows[h.idx].close_requested = 0u;
     G_windows[h.idx].dragging = 0;
@@ -1422,11 +1682,22 @@ void kwindow_set_visible(kwindow_handle h, uint8_t visible)
     G_windows[h.idx].resize_edges = 0;
 
     root = kgfx_obj_ref(G_windows[h.idx].root);
-    if (root)
-        root->visible = visible ? 1u : 0u;
+    if (root && (changed || !slot->motion))
+        root->visible = visible && on_desktop(slot);
+    if (visible && slot->popup && root) {
+        // Button callbacks run after theme refresh. Apply settings now and
+        // retire any outgoing panel before it can obscure the replacement.
+        kwindow_popup_effects(root);
+        for (unsigned i=0;i<KWINDOW_MAX;++i)
+            if (G_windows[i].used && G_windows[i].popup && G_windows[i].motion==WIN_EXIT)
+                kwindow_motion_step(&G_windows[i],1);
+    }
+    if (changed && (visible || slot->popup))
+        kwindow_begin_motion(slot,visible ? WIN_ENTER : WIN_EXIT);
 
     kbutton_set_enabled(G_windows[h.idx].close_button, visible ? 1u : 0u);
     kbutton_set_enabled(G_windows[h.idx].fullscreen_button, visible ? 1u : 0u);
+    kbutton_set_enabled(G_windows[h.idx].minimize_button, visible && !slot->popup);
 }
 
 int kwindow_set_fullscreen(kwindow_handle h,uint32_t fullscreen)
@@ -1454,7 +1725,7 @@ int kwindow_focused(kwindow_handle h)
     int32_t front_z = 0;
     int found_front = 0;
 
-    if (!kwindow_handle_valid(h) || !G_windows[h.idx].visible)
+    if (!kwindow_handle_valid(h) || !G_windows[h.idx].visible || !on_desktop(&G_windows[h.idx]))
         return 0;
 
     target = kgfx_obj_ref(G_windows[h.idx].root);
@@ -1464,7 +1735,7 @@ int kwindow_focused(kwindow_handle h)
     if (kwindow_active_modal_child_idx(h.idx) >= 0)
         return 0;
 
-    target_z = target->z;
+    target_z = focus_order(h.idx,target);
     for (uint32_t i = 0; i < KWINDOW_MAX; ++i)
     {
         kgfx_obj *root = 0;
@@ -1476,9 +1747,9 @@ int kwindow_focused(kwindow_handle h)
         if (!root || !root->visible)
             continue;
 
-        if (!found_front || root->z > front_z)
+        if (!found_front || focus_order(i,root) > front_z)
         {
-            front_z = root->z;
+            front_z = focus_order(i,root);
             found_front = 1;
         }
     }
@@ -1530,25 +1801,205 @@ int kwindow_close_cancel(kwindow_handle h)
     return 0;
 }
 
+#include "kwindow_desktops.inc"
+
 int kwindow_raise(kwindow_handle h)
 {
     if (!kwindow_handle_valid(h))
         return 0;
+    if (!on_desktop(&G_windows[h.idx]) && (G_windows[h.idx].visible || G_windows[h.idx].minimized))
+        kwindow_desktop_select(G_windows[h.idx].desktop);
+    if (G_windows[h.idx].minimized)
+        kwindow_set_visible(h, 1u);
     return kwindow_raise_to_front(h.idx);
+}
+
+void kwindow_make_popup(kwindow_handle h)
+{
+    if (!kwindow_handle_valid(h)) return;
+    kwindow_slot *s=&G_windows[h.idx];
+    s->popup=1;
+    refresh_stack_offsets();
+    kgfx_obj *root=kgfx_obj_ref(s->root);
+    if(root)kwindow_popup_effects(root);
+    s->theme_revision=UINT32_MAX;
+    kwindow_begin_motion(s,WIN_ENTER);
+    kgfx_obj_handle chrome[]={s->titlebar,s->title_text,s->close_text,s->fullscreen_text,
+        s->minimize_text,kbutton_root(s->minimize_button),
+        kbutton_root(s->close_button),kbutton_root(s->fullscreen_button)};
+    kbutton_set_enabled(s->minimize_button,0);
+    for (unsigned i=0;i<sizeof(chrome)/sizeof(chrome[0]);++i) {
+        kgfx_obj *obj=kgfx_obj_ref(chrome[i]);
+        if (obj) obj->visible=0;
+    }
+}
+
+int kwindow_minimize(kwindow_handle h)
+{
+    if (!kwindow_visible(h) || kwindow_has_active_modal(h) || kwindow_modal_parent(h).idx >= 0)
+        return -1;
+    kwindow_set_visible(h, 0u);
+    G_windows[h.idx].minimized = 1u;
+    kwindow_begin_motion(&G_windows[h.idx],WIN_EXIT);
+    return 0;
+}
+
+void kwindow_toggle_desktop(void)
+{
+    int restore=0;
+    for (int i=0;i<KWINDOW_MAX;++i) {
+        kwindow_slot *slot=&G_windows[i];
+        if(!slot->used || slot->popup || !on_desktop(slot))continue;
+        if(slot->desktop_hidden)restore=1;
+        // Never split a modal pair or expose its owner for input.
+        if(slot->visible && (slot->modal_parent_idx>=0 ||
+           kwindow_has_active_modal((kwindow_handle){i,G_window_generation[i]})))return;
+    }
+    for (int i=0;i<KWINDOW_MAX;++i) {
+        kwindow_slot *slot=&G_windows[i];
+        if(!slot->used || slot->popup || !on_desktop(slot))continue;
+        kwindow_handle h={i,G_window_generation[i]};
+        if(restore) {
+            if(slot->desktop_hidden)kwindow_set_visible(h,1);
+        } else if(slot->visible && !kwindow_minimize(h))slot->desktop_hidden=1;
+    }
+}
+
+int kwindow_layout_available(kwindow_handle window,unsigned zone,int preview)
+{
+    if((!kwindow_visible(window) && !kwindow_minimized(window)) ||
+       !on_desktop(&G_windows[window.idx]) || kwindow_has_active_modal(window))return 0;
+    kwindow_slot *slot=&G_windows[window.idx];
+    kgfx_rect_data bounds={0};
+    if(slot->popup || slot->modal_parent_idx>=0 || !snap_bounds(slot,zone,&bounds))return 0;
+    if(preview)snap_show(slot,zone);
+    return 1;
+}
+
+kwindow_handle kwindow_hovered_maximize(int32_t *center_x,int32_t *bottom)
+{
+    for(int i=0;i<KWINDOW_MAX;++i) {
+        kwindow_slot *slot=&G_windows[i];
+        kwindow_handle h={i,G_window_generation[i]};
+        if(!slot->used || !slot->visible || slot->popup || slot->modal_parent_idx>=0 ||
+           slot->fullscreen_button.idx<0 || !kbutton_hovered(slot->fullscreen_button) ||
+           kwindow_has_active_modal(h))continue;
+        kwindow_resolved_rect bounds={0};
+        if(!kwindow_resolve_rect_bounds(kbutton_root(slot->fullscreen_button),&bounds))continue;
+        *center_x=(bounds.clip.x0+bounds.clip.x1)/2;
+        *bottom=bounds.clip.y1;
+        return h;
+    }
+    return (kwindow_handle){-1};
+}
+
+uint32_t kwindow_app_key(kwindow_handle h)
+{
+    return kwindow_handle_valid(h) ? G_windows[h.idx].style.theme_app : 0;
+}
+
+int kwindow_minimized(kwindow_handle h)
+{
+    return kwindow_handle_valid(h) && G_windows[h.idx].minimized;
+}
+
+uint32_t kwindow_list_open(kwindow_handle *out, uint32_t capacity, uint8_t include_minimized)
+{
+    uint32_t count = 0u;
+    if (!out || !capacity)
+        return 0u;
+
+    for (uint32_t i = 0; i < KWINDOW_MAX; ++i)
+    {
+        if (!G_windows[i].used || G_windows[i].popup || !on_desktop(&G_windows[i]) ||
+            (!G_windows[i].visible && !(include_minimized && G_windows[i].minimized)))
+            continue;
+        const kgfx_obj *root = kgfx_obj_ref(G_windows[i].root);
+        if (!root)
+            continue;
+
+        uint32_t pos = count;
+        while (pos)
+        {
+            const kgfx_obj *previous = kgfx_obj_ref(G_windows[out[pos - 1u].idx].root);
+            if (previous && focus_order(out[pos-1].idx,previous) > focus_order(i,root))
+                break;
+            if (pos < capacity)
+                out[pos] = out[pos - 1u];
+            --pos;
+        }
+        if (pos < capacity)
+        {
+            out[pos] = (kwindow_handle){(int)i, G_window_generation[i]};
+            if (count < capacity)
+                ++count;
+        }
+    }
+    return count;
+}
+
+const char *kwindow_title(kwindow_handle h)
+{
+    return kwindow_handle_valid(h) ? G_windows[h.idx].title : "";
+}
+
+void kwindow_set_work_area_insets(uint32_t left, uint32_t top, uint32_t right, uint32_t bottom)
+{
+    if (G_work_area_left_inset == left && G_work_area_top_inset == top &&
+        G_work_area_right_inset == right && G_work_area_bottom_inset == bottom)
+        return;
+
+    G_work_area_left_inset = left;
+    G_work_area_top_inset = top;
+    G_work_area_right_inset = right;
+    G_work_area_bottom_inset = bottom;
+
+    const kfb *fb = kgfx_info();
+    if (!fb)
+        return;
+
+    for (uint32_t i = 0; i < KWINDOW_MAX; ++i)
+    {
+        kwindow_slot *slot = &G_windows[i];
+        if (!slot->used)
+            continue;
+        kgfx_obj *root = kgfx_obj_ref(slot->root);
+        if (!root || root->kind != KGFX_OBJ_RECT)
+            continue;
+
+        if (slot->motion==WIN_RESIZE) kwindow_motion_step(slot,1);
+        uint32_t w = slot->fullscreen ? slot->restore_w : root->u.rect.w;
+        uint32_t h = slot->fullscreen ? slot->restore_h : root->u.rect.h;
+        int32_t *x = slot->fullscreen ? &slot->restore_x : &root->u.rect.x;
+        int32_t *y = slot->fullscreen ? &slot->restore_y : &root->u.rect.y;
+        int32_t max_x = (int32_t)fb->width - (int32_t)right - (int32_t)w;
+        int32_t max_y = (int32_t)fb->height - (int32_t)bottom - (int32_t)h;
+        if (*x > max_x)
+            *x = max_x;
+        if (*y > max_y)
+            *y = max_y;
+        if (*x < (int32_t)left)
+            *x = (int32_t)left;
+        if (*y < (int32_t)top)
+            *y = (int32_t)top;
+        if (slot->snap) {
+            kgfx_rect_data bounds={0};
+            slot->split_offset=0;
+            if (split_bounds(slot,slot->snap,0,&bounds)) {
+                if (slot->fullscreen) {
+                    slot->restore_x=bounds.x;slot->restore_y=bounds.y;
+                    slot->restore_w=bounds.w;slot->restore_h=bounds.h;
+                } else snap_set_rect(slot,bounds);
+            } else slot->snap=0;
+        }
+        if (slot->fullscreen)
+            kwindow_apply_fullscreen_bounds(slot);
+    }
 }
 
 void kwindow_set_work_area_bottom_inset(uint32_t px)
 {
-    if (G_work_area_bottom_inset == px)
-        return;
-
-    G_work_area_bottom_inset = px;
-
-    for (uint32_t i = 0; i < KWINDOW_MAX; ++i)
-    {
-        if (G_windows[i].used && G_windows[i].fullscreen)
-            kwindow_apply_fullscreen_bounds(&G_windows[i]);
-    }
+    kwindow_set_work_area_insets(0u, 0u, 0u, px);
 }
 
 void kwindow_set_title(kwindow_handle h, const char *title)
@@ -1580,13 +2031,23 @@ uint32_t kwindow_collect_visible_roots(kgfx_obj_handle *out_roots,
 
     if (!out_roots || !capacity)
         return 0u;
-    for (uint32_t i = 0u; i < KWINDOW_MAX && count < capacity; ++i)
+    for (uint32_t i = 0u; i < KWINDOW_MAX; ++i)
     {
-        if (!G_windows[i].used || !G_windows[i].visible ||
+        if (!G_windows[i].used || !on_desktop(&G_windows[i]) ||
+            (!G_windows[i].visible && G_windows[i].motion != WIN_EXIT) ||
             G_windows[i].root.idx < 0 ||
             !kgfx_obj_ref(G_windows[i].root))
             continue;
-        out_roots[count++] = G_windows[i].root;
+        if (count < capacity) {
+            out_roots[count++] = G_windows[i].root;
+            continue;
+        }
+        // Excess windows stay on the base, so retain the highest windows.
+        uint32_t low = 0;
+        for (uint32_t k=1; k<count; ++k)
+            if (kgfx_obj_ref(out_roots[k])->z < kgfx_obj_ref(out_roots[low])->z) low=k;
+        if (kgfx_obj_ref(G_windows[i].root)->z > kgfx_obj_ref(out_roots[low])->z)
+            out_roots[low]=G_windows[i].root;
     }
     return count;
 }
@@ -1604,12 +2065,15 @@ int kwindow_obj_can_receive_input(kgfx_obj_handle h, int32_t x, int32_t y)
         return 0;
 
     ancestor = kwindow_top_ancestor(h);
+    if(dock_covers(x,y))return ancestor.idx==dock_overlay.idx &&
+        ancestor.generation==dock_overlay.generation;
     if (!kwindow_resolve_obj(ancestor, &ancestor_bounds, 0))
         return 0;
 
     target_idx = kwindow_idx_for_root(ancestor);
     if (target_idx >= 0)
     {
+        if (!G_windows[target_idx].visible) return 0;
         modal_idx = kwindow_active_modal_child_idx(target_idx);
         if (modal_idx >= 0)
         {
@@ -1629,6 +2093,18 @@ int kwindow_obj_can_receive_input(kgfx_obj_handle h, int32_t x, int32_t y)
     }
 
     return ancestor_bounds.z > top_window_z;
+}
+
+kwindow_handle kwindow_drop_target(int32_t x,int32_t y)
+{
+    kwindow_handle result={-1};
+    if(dock_covers(x,y) || !kwindow_top_window_at_point(x,y,&result,0))return (kwindow_handle){-1};
+    kwindow_slot *slot=&G_windows[result.idx];
+    if(slot->popup || !on_desktop(slot) || kwindow_has_active_modal(result))return (kwindow_handle){-1};
+    kwindow_resolved_rect title={0};
+    if(kwindow_resolve_rect_bounds(slot->titlebar,&title) && kwindow_point_in_bounds(x,y,&title))
+        return (kwindow_handle){-1};
+    return result;
 }
 
 int kwindow_point_can_receive_input(kwindow_handle h, int32_t x, int32_t y)
@@ -1681,6 +2157,14 @@ int kwindow_set_modal_child(kwindow_handle parent, kwindow_handle child)
 
     G_windows[parent.idx].modal_child_idx = (int16_t)child.idx;
     G_windows[child.idx].modal_parent_idx = (int16_t)parent.idx;
+    refresh_stack_offsets();
+    unsigned destination=G_windows[parent.idx].popup?desktop_current:G_windows[parent.idx].desktop;
+    if(G_windows[child.idx].desktop!=destination){
+        kwindow_motion_step(&G_windows[child.idx],1);
+        G_windows[child.idx].desktop=destination;
+        kgfx_obj *root=kgfx_obj_ref(G_windows[child.idx].root);
+        if(root)root->visible=G_windows[child.idx].visible && on_desktop(&G_windows[child.idx]);
+    }
     (void)kwindow_center_on_parent(child, parent);
     (void)kwindow_raise_to_front(child.idx);
     return 0;
@@ -1699,6 +2183,7 @@ int kwindow_clear_modal_child(kwindow_handle parent)
         G_windows[child_idx].modal_parent_idx = -1;
 
     G_windows[parent.idx].modal_child_idx = -1;
+    refresh_stack_offsets();
     return 0;
 }
 

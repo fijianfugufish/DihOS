@@ -3,6 +3,7 @@
 #include <stdint.h>
 #include "kwrappers/kgfx.h"
 #include "kwrappers/kbutton.h"
+#include "kwrappers/kui_scroll.h"
 
 #ifdef __cplusplus
 extern "C"

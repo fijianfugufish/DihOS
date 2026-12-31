@@ -444,6 +444,7 @@ extern "C"
     int dihos_compute_cell(dihos_shell_session *session, const char *expression, const char **labels,
                            const char **cells, const dihos_replay_header *row, char *output, uint32_t cap, uint8_t *type);
     int dihos_script_calculate(dihos_shell_session *session, const char *expression, char *output, uint32_t cap, uint8_t *text_result);
+    int dihos_search_arithmetic(const char *expression, char *output, uint32_t cap);
     int dihos_script_is_statement(const char *line);
     uint32_t dihos_script_export_vars(const dihos_script_runner *runner, dihos_script_var *out);
     int dihos_script_expand_prompt(dihos_script_runner *runner, dihos_shell_session *session,

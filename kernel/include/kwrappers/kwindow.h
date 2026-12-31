@@ -5,6 +5,7 @@
 
 #include <stdint.h>
 #include "kwrappers/colors.h"
+#include "system/ui_theme.h"
 #include "kwrappers/kgfx.h"
 #include "kwrappers/kbutton.h"
 #include "kwrappers/ktext.h"
@@ -44,6 +45,10 @@ extern "C"
         uint32_t title_scale;
         uint32_t close_glyph_scale;
         uint32_t fullscreen_glyph_scale;
+        uint32_t min_width, min_height;
+        uint32_t theme_app;
+        uint8_t inherit_theme;
+        uint8_t remember_bounds;
     } kwindow_style;
 
     static inline kwindow_style kwindow_style_default(void)
@@ -76,10 +81,19 @@ extern "C"
         s.title_scale = 3;
         s.close_glyph_scale = 3;
         s.fullscreen_glyph_scale = 3;
+        s.theme_app = 0;
+        s.inherit_theme = 1;
+        s.remember_bounds = 0;
+        s.min_width = 0;
+        s.min_height = 0;
         return s;
     }
 
     void kwindow_init(void);
+    void kwindow_load_bounds(void);
+    void kwindow_flush_bounds(void);
+    int kwindow_toggle_topmost(kwindow_handle window);
+    int kwindow_topmost(kwindow_handle window);
     uint32_t kwindow_ui_scale_fp(void);
     uint32_t kwindow_ui_scale_u32(uint32_t px);
     int32_t kwindow_ui_scale_i32(int32_t px);
@@ -95,10 +109,40 @@ extern "C"
     int kwindow_set_fullscreen(kwindow_handle h,uint32_t fullscreen);
     int kwindow_fullscreen(kwindow_handle h);
     int kwindow_focused(kwindow_handle h);
+    // Visual activation excludes popups. Use kwindow_focused for input routing.
+    kwindow_handle kwindow_front_window(void);
+    kwindow_handle kwindow_drop_target(int32_t x,int32_t y);
     int kwindow_raise(kwindow_handle h);
+    /* Transient shell surface: keep normal hit testing, omit app chrome and switching. */
+    void kwindow_make_popup(kwindow_handle h);
+    void kwindow_sync_popup_effects(void);
+    int kwindow_minimize(kwindow_handle h);
+    enum { KWIN_RESTORE_OR_MINIMIZE, KWIN_LEFT, KWIN_RIGHT, KWIN_TOP_LEFT,
+           KWIN_TOP_RIGHT, KWIN_BOTTOM_LEFT, KWIN_BOTTOM_RIGHT, KWIN_MAXIMIZE };
+    int kwindow_snap(kwindow_handle window,unsigned zone);
+    unsigned kwindow_snapped(kwindow_handle window);
+    unsigned kwindow_take_assist(kwindow_handle *anchor);
+    void kwindow_toggle_desktop(void);
+    enum { KWIN_DESKTOP_LIMIT=8 };
+    unsigned kwindow_desktop_current(void);
+    unsigned kwindow_desktop_count(void);
+    int kwindow_desktop_create(void);
+    int kwindow_desktop_select(unsigned index);
+    int kwindow_desktop_move(kwindow_handle window,unsigned index);
+    int kwindow_desktop_close(void);
+    int kwindow_layout_available(kwindow_handle window,unsigned zone,int preview);
+    kwindow_handle kwindow_hovered_maximize(int32_t *center_x,int32_t *bottom);
+    kgfx_obj_handle kwindow_snap_preview(void);
+    uint32_t kwindow_app_key(kwindow_handle h);
+    int kwindow_minimized(kwindow_handle h);
+    /* Returns open windows in front-to-back order. */
+    uint32_t kwindow_list_open(kwindow_handle *out, uint32_t capacity, uint8_t include_minimized);
+    const char *kwindow_title(kwindow_handle h);
     void kwindow_set_title(kwindow_handle h, const char *title);
     kgfx_obj_handle kwindow_titlebar(kwindow_handle h);
     kgfx_obj_handle kwindow_title_text(kwindow_handle h);
+    void kwindow_set_work_area_insets(uint32_t left, uint32_t top, uint32_t right, uint32_t bottom);
+    void kwindow_register_dock(kgfx_obj_handle root);
     void kwindow_set_work_area_bottom_inset(uint32_t px);
     kgfx_obj_handle kwindow_root(kwindow_handle h);
     /* Returns visible top-level window roots. The compositor resolves their

@@ -164,6 +164,15 @@ DRESULT disk_write(BYTE pdrv, const BYTE *buff, LBA_t sector, UINT count)
 }
 #endif
 
+extern int usbdisk_power_flush(void);
+int disk_power_flush(void)
+{
+    diskio_lock();
+    int rc=usbdisk_power_flush();
+    diskio_unlock();
+    return rc;
+}
+
 DRESULT disk_ioctl(BYTE pdrv, BYTE cmd, void *buff)
 {
     (void)pdrv;

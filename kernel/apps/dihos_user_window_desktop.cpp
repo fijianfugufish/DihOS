@@ -1,14 +1,20 @@
 #include "process/dihos_user_window.h"
+extern "C" {
+#include "process/dihos_user_runtime.h"
+}
 #include "kwrappers/kwindow.h"
 #include "kwrappers/kmouse.h"
 #include "kwrappers/kinput.h"
 #include "../../sdk/sacx/include/sacx_window_keys.h"
 #include "system/dihos_time.h"
+#include "kwrappers/ktext_timing.h"
 extern "C" int sacx_browser_surface_create(uint64_t,const sacx_user_window_desc*,const uint32_t*);
 extern "C" int sacx_browser_surface_present(uint64_t,const uint32_t*);
+extern "C" int sacx_browser_surface_present_region(uint64_t,const uint32_t*,const sacx_user_window_region*);
 extern "C" int sacx_browser_surface_destroy(uint64_t);
 #pragma weak sacx_browser_surface_create
 #pragma weak sacx_browser_surface_present
+#pragma weak sacx_browser_surface_present_region
 #pragma weak sacx_browser_surface_destroy
 
 // Desktop adapter only; the broker owns frame storage and checks EL0 buffers.
@@ -18,6 +24,7 @@ static int create_window(uint64_t id,const sacx_user_window_desc *d,const uint32
  if(sacx_browser_surface_create){int rc=sacx_browser_surface_create(id,d,pixels);if(rc!=-38)return rc;}
  unsigned i=(unsigned)(id&255)-1;if(i>=4 || !window_font)return -38;
  kwindow_style style=kwindow_style_default();style.body_fill=white;
+ style.theme_app=dihos_user_runtime_app_key(dihos_user_window_owner(id));
  kwindow_handle w=kwindow_create(100,80,d->width+4,d->height+46,30,window_font,d->title,&style);
  if(w.idx<0)return -12;
  kgfx_obj_handle image=kgfx_obj_add_image(pixels,d->width,d->height,2,44,d->width);
@@ -36,8 +43,17 @@ static void destroy_window(uint64_t id){
  unsigned i=(unsigned)(id&255)-1;if(i>=4 || slots[i].id!=id)return;
  kgfx_obj_destroy(slots[i].image);kwindow_destroy(slots[i].window);slots[i]={};
 }
+static void present_window_region(uint64_t id,const uint32_t *pixels,const sacx_user_window_region *region){
+ if(sacx_browser_surface_present_region && sacx_browser_surface_present_region(id,pixels,region))return;
+ // Older optional browser adapters still receive a complete invalidation.
+ if(sacx_browser_surface_present && sacx_browser_surface_present(id,pixels))return;
+ unsigned i=(unsigned)(id&255)-1;if(i>=4 || slots[i].id!=id)return;
+ kgfx_obj *image=kgfx_obj_ref(slots[i].image);if(!image)return;
+ if(image->u.image.argb!=pixels){image->u.image.argb=pixels;kgfx_image_touch(slots[i].image);}
+ else kgfx_image_touch_region(slots[i].image,region->x,region->y,region->width,region->height);
+}
 extern "C" void dihos_user_window_desktop_init(const kfont *font){
- window_font=font;static const dihos_user_window_backend backend={create_window,present_window,destroy_window};
+ window_font=font;static const dihos_user_window_backend backend={create_window,present_window,destroy_window,present_window_region};
  (void)dihos_user_window_set_backend(&backend);
 }
 extern "C" void dihos_user_window_desktop_poll(void){
@@ -68,7 +84,7 @@ extern "C" void dihos_user_window_desktop_poll(void){
     e.y=e.type==SACX_WINDOW_KEY_DOWN?(int32_t)sacx_window_key_text(key,modifiers):0;
     dihos_user_window_push(s.id,&e);
     if(pressed && !down){e.type=SACX_WINDOW_KEY_UP;e.y=0;dihos_user_window_push(s.id,&e);}
-    s.repeat_at[key]=now+(repeat?40:400);
+    s.repeat_at[key]=now+(repeat?KTEXT_REPEAT_INTERVAL_MS:KTEXT_REPEAT_DELAY_MS);
    }
    s.keys[key]=(uint8_t)down;
   }

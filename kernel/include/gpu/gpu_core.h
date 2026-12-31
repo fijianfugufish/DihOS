@@ -86,6 +86,7 @@ int gpu_core_mesart_shader_slot(uint32_t slot, gpu_buffer **out_storage,
  * KGFX and EL0 never receive the returned address. */
 int gpu_core_render_target_iova(const gpu_render_target *target,
                                 uint64_t *out_gpu_va);
+int gpu_core_release_render_surface(gpu_render_surface_handle surface);
 
 /* Builds (but deliberately does not publish) the fixed first A7xx draw for
  * an already authenticated Mesart shader pair. This is a kernel-only
@@ -115,6 +116,15 @@ typedef struct gpu_core_compositor_layer
     const gpu_render_texture *source;
     gpu_render_rect source_rect;
     gpu_render_rect destination_rect;
+    const float *vertex_uniform_vec4s;
+    uint32_t vertex_uniform_count;
+    const float *fragment_uniform_vec4s;
+    uint32_t fragment_uniform_count;
+    const mesart_renderer_graphics_pipeline *pipeline;
+    const gpu_render_ui_vertex *vertices;
+    uint32_t vertex_count;
+    gpu_render_rect scissor;
+    uint8_t alpha_blend;
 } gpu_core_compositor_layer;
 
 int gpu_core_compositor_present_batch_kick(

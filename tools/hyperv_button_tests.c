@@ -1,6 +1,7 @@
 #include <assert.h>
 #include <stdio.h>
 #include <string.h>
+#include "../kernel/system/ui_theme.c"
 #include "../kernel/kwrappers/kbutton.c"
 static kgfx_obj objects[32];
 static uint32_t used_objects;

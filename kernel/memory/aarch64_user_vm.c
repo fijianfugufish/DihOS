@@ -18,7 +18,10 @@
 #define A64_AP_EL0_RO  (3ull << 6)
 #define A64_SH_INNER    (3ull << 8)
 #define A64_ADDR_MASK   0x0000FFFFFFFFF000ull
+#define A64_TABLE_NO_EL0 (1ull << 61)
+#define A64_TABLE_UXN    (1ull << 60)
 
+#ifndef AARCH64_USER_VM_REGISTER_OVERRIDE
 static uint64_t read_ttbr0_el1(void)
 {
     uint64_t value;
@@ -32,31 +35,73 @@ static uint64_t read_tcr_el1(void)
     __asm__ __volatile__("mrs %0, tcr_el1" : "=r"(value));
     return value;
 }
-
-/* Do not inherit firmware mappings that already grant EL0 access. Cloning
- * such a map would expose unrelated memory before the loader maps anything.
- * The walk is read-only, bounded, and also rejects unsupported TTBR1 layouts. */
-static int vm_kernel_only(uint64_t physical,uint32_t level,uint32_t *budget)
+static uint64_t read_ttbr1_el1(void)
 {
+    uint64_t value;
+    __asm__ __volatile__("mrs %0, ttbr1_el1" : "=r"(value));
+    return value;
+}
+#endif
+
+typedef struct vm_audit_failure {
+    uint64_t table,descriptor;
+    uint32_t level,index;
+} vm_audit_failure;
+
+/* Check effective access, not just AP bits on a leaf. A table-level EL0
+ * prohibitions protect their subtree when hierarchical permissions are enabled.
+ * Data and execute permissions are independent: an execute-only EL0 mapping
+ * can have AP[1] clear. TTBR1 must deny both kinds of inherited EL0 access. */
+static int vm_kernel_only(uint64_t physical,uint32_t level,uint32_t *budget,
+                          uint8_t hierarchical,uint8_t denied,vm_audit_failure *failure)
+{
+    *failure=(vm_audit_failure){.table=physical,.level=level};
     if(!physical || !*budget)return -1;
     --*budget;
     const uint64_t *table=(const uint64_t*)pmem_phys_to_virt(physical);
     if(!table)return -1;
     for(uint32_t i=0;i<512;++i){
         uint64_t desc=table[i];if(!(desc&1))continue;
+        failure->descriptor=desc;failure->index=i;
         if(level<3 && (desc&2)){
-            if(vm_kernel_only(desc&A64_ADDR_MASK,level+1,budget))return -1;
-        }else if(desc&(1ull<<6))return -1;
+            uint8_t child_denied=denied;
+            if(hierarchical) {
+                if(desc&A64_TABLE_NO_EL0)child_denied|=1u;
+                if(desc&A64_TABLE_UXN)child_denied|=2u;
+            }
+            if(child_denied==3u)continue;
+            int rc=vm_kernel_only(desc&A64_ADDR_MASK,level+1,budget,hierarchical,child_denied,failure);
+            if(rc)return rc;
+            failure->table=physical;failure->level=level;
+        }else {
+            if(!(denied&1u) && (desc&A64_AP_EL0_RW))return -2;
+            if(!(denied&2u) && !(desc&A64_DESC_UXN))return -3;
+        }
     }
     return 0;
 }
 
+static void vm_report_audit(const char *reason,uint64_t tcr,uint64_t root,
+                             const vm_audit_failure *failure)
+{
+    terminal_print("[K:PROC] EL0 VM inherited-map audit: ");terminal_print(reason);
+    terminal_print(" TCR=");terminal_print_inline_hex64(tcr);
+    terminal_print(" root=");terminal_print_inline_hex64(root);
+    terminal_print(" table=");terminal_print_inline_hex64(failure->table);
+    terminal_print(" level=");terminal_print_inline_hex64(failure->level);
+    terminal_print(" index=");terminal_print_inline_hex64(failure->index);
+    terminal_print(" descriptor=");terminal_print_inline_hex64(failure->descriptor);
+    terminal_flush_log();
+}
+
+#ifndef AARCH64_USER_VM_REGISTER_OVERRIDE
 static uint64_t read_mair_el1(void)
 {
     uint64_t value;
     __asm__ __volatile__("mrs %0, mair_el1" : "=r"(value));
     return value;
 }
+#endif
 
 static uint32_t vm_start_level(uint32_t va_bits)
 {
@@ -97,7 +142,7 @@ static uint64_t *vm_alloc_table(aarch64_user_vm *vm)
     return table;
 }
 
-static uint64_t *vm_clone_table(aarch64_user_vm *vm, const uint64_t *source,uint32_t level)
+static uint64_t *vm_clone_table(aarch64_user_vm *vm, const uint64_t *source,uint32_t level,uint8_t deep)
 {
     uint64_t *table = vm_alloc_table(vm);
 
@@ -110,7 +155,25 @@ static uint64_t *vm_clone_table(aarch64_user_vm *vm, const uint64_t *source,uint
          * block with a table. Retaining a firmware contiguous group would
          * leave inconsistent descriptors within that group. Unfold every
          * leaf hint in the cloned table, without touching firmware tables. */
-        if((descriptor&A64_DESC_VALID) && (level==3 || !(descriptor&A64_DESC_TABLE)))descriptor&=~A64_DESC_CONTIGUOUS;
+        if(descriptor&A64_DESC_VALID) {
+            if(level==3 || !(descriptor&A64_DESC_TABLE)) {
+                descriptor&=~(A64_DESC_CONTIGUOUS|A64_AP_EL0_RW);
+                descriptor|=A64_DESC_UXN;
+            } else if(deep) {
+                /* With HPD0 set, table guards are ignored by the MMU. Own
+                 * and restrict every inherited leaf instead. The normal
+                 * owned-table budget bounds allocation and rollback. */
+                const uint64_t *next=pmem_phys_to_virt(descriptor&A64_ADDR_MASK);
+                uint64_t *child=vm_clone_table(vm,next,level+1u,1u);
+                if(!child)return 0;
+                descriptor=(pmem_virt_to_phys(child)&A64_ADDR_MASK)|A64_DESC_VALID|A64_DESC_TABLE;
+            } else {
+                /* Shared descendants stay immutable. COW mapping later
+                 * clones this branch, protects its siblings, then removes
+                 * these table restrictions only on the private user path. */
+                descriptor|=A64_TABLE_NO_EL0|A64_TABLE_UXN;
+            }
+        }
         table[i] = descriptor;
     }
     return table;
@@ -246,7 +309,7 @@ static uint64_t *vm_private_child(aarch64_user_vm *vm, uint64_t *parent,
         return (uint64_t *)pmem_phys_to_virt(desc & A64_ADDR_MASK);
     child = vm_clone_table(vm,
                            (const uint64_t *)pmem_phys_to_virt(desc &
-                                                                A64_ADDR_MASK),level+1);
+                                                                A64_ADDR_MASK),level+1,0u);
     if (!child)
         return 0;
     parent[index] = make_table_desc(pmem_virt_to_phys(child));
@@ -345,17 +408,23 @@ int aarch64_user_vm_create(aarch64_user_vm *vm)
     if (!source_root)
         return -4;
     uint32_t walk_budget=4096;
-    if(vm_kernel_only(read_ttbr0_el1()&A64_ADDR_MASK,vm_start_level(va_bits),&walk_budget))return -6;
+    vm_audit_failure failure={0};
     if(!(tcr&(1ull<<23))){
-        uint64_t ttbr1;__asm__ volatile("mrs %0,ttbr1_el1":"=r"(ttbr1));
+        uint64_t ttbr1=read_ttbr1_el1();
         if(ttbr1&A64_ADDR_MASK){
             uint32_t bits=64u-(uint32_t)((tcr>>16)&63);
-            if(((tcr>>30)&3)!=2 || bits<39 || bits>48 ||
-               vm_kernel_only(ttbr1&A64_ADDR_MASK,vm_start_level(bits),&walk_budget))return -6;
+            if(((tcr>>30)&3)!=2 || bits<39 || bits>48) {
+                vm_report_audit("TTBR1 unsupported translation layout",tcr,ttbr1,&failure);return -6;
+            }
+            walk_budget=4096;
+            if(vm_kernel_only(ttbr1&A64_ADDR_MASK,vm_start_level(bits),&walk_budget,
+                !(tcr&(1ull<<42)),0u,&failure)) {
+                vm_report_audit("TTBR1 permits EL0 access or cannot be audited",tcr,ttbr1,&failure);return -6;
+            }
         }
     }
     vm->va_bits = va_bits;
-    root = vm_clone_table(vm, source_root,vm_start_level(va_bits));
+    root = vm_clone_table(vm, source_root,vm_start_level(va_bits),(tcr&(1ull<<41))!=0);
     if (!root)
     {
         aarch64_user_vm_release(vm);
@@ -363,6 +432,12 @@ int aarch64_user_vm_create(aarch64_user_vm *vm)
     }
     vm->root_phys = pmem_virt_to_phys(root);
     vm->normal_memory_attr_index = normal_memory_attr_index;
+    walk_budget=4096;
+    if(vm_kernel_only(vm->root_phys,vm_start_level(va_bits),&walk_budget,
+        !(tcr&(1ull<<41)),0u,&failure)) {
+        vm_report_audit("private TTBR0 protection failed",tcr,vm->root_phys,&failure);
+        aarch64_user_vm_release(vm);return -6;
+    }
     return 0;
 }
 

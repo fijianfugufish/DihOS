@@ -27,7 +27,10 @@ param(
   # regenerate.  Opt in when investigating a crash; normal builds remove any
   # stale deployed map so it cannot describe the wrong kernel.
   [switch]$KernelOnly,
-  [switch]$CrashMap
+  [switch]$CrashMap,
+  [string]$Subsystem = "",
+  [ValidateSet('process-report')][string]$Module,
+  [string]$ModuleKey = ""
 )
 
 $ErrorActionPreference = "Stop"
@@ -42,13 +45,38 @@ $ldelf = "ld.lld"
 # Dirs
 $ProjectRoot = (Resolve-Path -LiteralPath $ProjectRoot).Path
 $BuildDir = Join-Path $ProjectRoot "build"
+New-Item -Force -ItemType Directory -Path $BuildDir | Out-Null
+try {
+  $buildLock = [IO.File]::Open((Join-Path $BuildDir 'dihos-build.lock'), 'OpenOrCreate', 'ReadWrite', 'None')
+} catch [IO.IOException] {
+  throw 'Another DiHOS build holds the workspace build lock. Retry after it finishes.'
+}
+try {
+$ModuleArtifact = Join-Path $ProjectRoot 'OS\aa64\Modules\process-report.kmod'
+$ModuleBuilder = Join-Path $ProjectRoot 'tools\build_kernel_module.ps1'
+if ($Module) {
+  if (!$ModuleKey -or $Subsystem -or $DeployUsb -or $DeployHyperV) {
+    throw 'Use -Module process-report with -ModuleKey and copy the module to the boot volume.'
+  }
+  & $ModuleBuilder -KeyPath $ModuleKey -Config $Config -Output $ModuleArtifact
+  return
+}
+if ($Subsystem -and ($ModuleKey -or $CrashMap -or $DeployUsb -or $DeployHyperV)) {
+  throw '-Subsystem compiles objects only. Use a separate command to link, package, or deploy.'
+}
 $ObjBootAA64 = Join-Path $BuildDir "obj_boot_aa64"
 $ObjBootX64  = Join-Path $BuildDir "obj_boot_x64"
 $ObjS2AA64   = Join-Path $BuildDir "obj_stage2_aa64"
 $ObjS2X64    = Join-Path $BuildDir "obj_stage2_x64"
-$ObjKAA64 = Join-Path $BuildDir "obj_kernel_aa64"
-$ObjKX64  = Join-Path $BuildDir "obj_kernel_x64"
+$ObjKAA64 = Join-Path $BuildDir "obj_kernel_aa64\$Config"
+$ObjKX64  = Join-Path $BuildDir "obj_kernel_x64\$Config"
 New-Item -Force -ItemType Directory -Path $BuildDir,$ObjBootAA64,$ObjBootX64,$ObjS2AA64,$ObjS2X64,$ObjKAA64,$ObjKX64 | Out-Null
+$moduleTrustHeader = Join-Path $BuildDir 'dihos_module_trust_key.h'
+if ($ModuleKey) {
+  & $ModuleBuilder -KeyPath $ModuleKey -TrustHeader $moduleTrustHeader -Config $Config -Output $ModuleArtifact
+} elseif (!(Test-Path -LiteralPath $moduleTrustHeader)) {
+  [IO.File]::WriteAllText($moduleTrustHeader, '#define DIHOS_MODULE_PUBLIC_KEY {0}')
+}
 
 if ($KernelOut) {
   # Back-compat for older invocations: -KernelOut now means "AA64 kernel output".
@@ -265,7 +293,8 @@ function Compile-C {
     [string[]]$Sources,
     [string]$ObjDir,
     [string[]]$CFlags,
-    [string[]]$CppFlags = @()
+    [string[]]$CppFlags = @(),
+    [switch]$Incremental
   )
 
   $objs=@()
@@ -276,22 +305,54 @@ function Compile-C {
 
     if ($ext -eq ".cpp") {
       if (!$CppFlags) { throw "C++ source needs CppFlags: $f" }
-      & $clang $CppFlags "-c" $f "-o" $o
+      $fileCFlags = $CppFlags
     } else {
       # Fault reporting must work even with alignment checking enabled.
       # In particular, packed RGB constants must not become unaligned LDRH.
       $fileCFlags = @($CFlags)
-      if ([IO.Path]::GetFileName($f) -in @('knet_tls.c','knet_tls_platform.c','kwifi_peap_tls.c','kwifi_rsn.c')) {
+      if ([IO.Path]::GetFileName($f) -eq 'dihos_process_module.c') {
+        $fileCFlags += @('-I', $BuildDir)
+      }
+      if ([IO.Path]::GetFileName($f) -in @('knet_tls.c','knet_tls_platform.c','kwifi_peap_tls.c','kwifi_rsn.c','profile_password.c')) {
         $fileCFlags = (Include-Flags -Dirs @((Join-Path $MbedDir 'compat'),(Join-Path $MbedDir 'include'),(Join-Path $MbedDir 'library'))) + $fileCFlags
       }
       if ([IO.Path]::GetFileName($f) -eq 'aa64_exceptions.c' -and
           ($CFlags -match 'aarch64')) {
         $fileCFlags += '-mstrict-align'
       }
-      & $clang $fileCFlags "-c" $f "-o" $o
     }
 
+    if ($Incremental) {
+      $relative = $f.Substring($ProjectRoot.Length + 1)
+      $o = Join-Path $ObjDir "$relative.o"
+      $dep = "$o.d"
+      $stamp = "$o.args"
+      $signature = ConvertTo-Json -Compress -InputObject @($CompilerIdentity, $fileCFlags)
+      if ((Test-Path -LiteralPath $stamp) -and (Get-Content -LiteralPath $stamp -Raw) -ceq $signature -and
+          (Test-Path -LiteralPath $o) -and (Test-Path -LiteralPath $dep)) {
+        $make = (Get-Content -LiteralPath $dep -Raw) -replace '\\\r?\n', ' '
+        $dependencies = [regex]::Matches(($make -replace '^deps:\s*', ''), '(?:\\[ #\\]|[^\s])+')
+        $compiled = (Get-Item -LiteralPath $o).LastWriteTimeUtc
+        $current = $dependencies.Count -gt 0
+        foreach ($entry in $dependencies) {
+          $inputPath = $entry.Value -replace '\\([ #\\])', '$1' -replace '\$\$', '$'
+          if (!$dependencyTimes.ContainsKey($inputPath)) {
+            $dependencyTimes[$inputPath] = [IO.File]::GetLastWriteTimeUtc($inputPath)
+          }
+          $inputTime = $dependencyTimes[$inputPath]
+          if ($inputTime.Year -eq 1601 -or $inputTime -gt $compiled) { $current = $false; break }
+        }
+        if ($current) { $objs += $o; continue }
+      }
+      New-Item -Force -ItemType Directory (Split-Path -Parent $o) | Out-Null
+      Remove-ExistingOutput -Path $stamp
+      Write-Host "CC $relative"
+      & $clang $fileCFlags '-MD' '-MF' $dep '-MT' 'deps' '-c' $f '-o' $o
+    } else {
+      & $clang $fileCFlags '-c' $f '-o' $o
+    }
     if ($LASTEXITCODE) { throw "clang failed on $f" }
+    if ($Incremental) { [IO.File]::WriteAllText($stamp, $signature) }
 
     $objs += $o
   }
@@ -321,9 +382,17 @@ function Build-Kernel {
   $sources = Get-KernelSourcesForArch -Arch $Arch
   $cflags = New-Kernel-CFlags -Arch $Arch -Target $Target
   $cppflags = New-Kernel-CppFlags -Arch $Arch -Target $Target
-  $objs = Compile-C -Sources $sources -ObjDir $ObjDir -CFlags $cflags -CppFlags $cppflags
+  $targetNames = @('core','acpi','apps','asm','crypto','filesystem','gpio','gpu','hardware_probes','hyperv','i2c','kwrappers','memory','mesart','net','pci','process','shell','system','terminal','usb','wifi','bearssl','mbedtls')
+  if ($Subsystem -and $Subsystem -notin $targetNames) { throw "Unknown subsystem '$Subsystem'. Choose from $($targetNames -join ', ')." }
+  $sources = @($sources | Where-Object {
+    $relative = $_.Substring($KerDir.Length + 1)
+    $target = if ($relative -match '^[^\\/]+[\\/]') { $Matches[0].TrimEnd('\','/') } else { 'core' }
+    if ($target -notin $targetNames) { throw "No subsystem assigned to $relative" }
+    !$Subsystem -or $target -eq $Subsystem
+  })
+  $objs = Compile-C -Sources $sources -ObjDir $ObjDir -CFlags $cflags -CppFlags $cppflags -Incremental
 
-  if (Test-Path -LiteralPath $BearSrc) {
+  if ((!$Subsystem -or $Subsystem -eq 'bearssl') -and (Test-Path -LiteralPath $BearSrc)) {
     $bearSources = Get-ChildItem -Recurse -Path $BearSrc -Filter "*.c" -File
     $bearFlags = @($cflags) + (Include-Flags -Dirs @($BearCompat, $BearSrc, $BearInc)) + @(
       "-DBR_USE_GETENTROPY=0",
@@ -331,9 +400,10 @@ function Build-Kernel {
       "-DBR_USE_WIN32_RAND=0",
       "-DBR_RDRAND=0"
     )
-    $objs += Compile-C -Sources ($bearSources.FullName) -ObjDir $ObjDir -CFlags $bearFlags
+    $objs += Compile-C -Sources ($bearSources.FullName) -ObjDir $ObjDir -CFlags $bearFlags -Incremental
   }
 
+  if (!$Subsystem -or $Subsystem -eq 'mbedtls') {
   $mbedLockPath = Join-Path $MbedDir 'source.lock.json'
   if (!(Test-Path -LiteralPath $mbedLockPath)) { throw 'Pinned native TLS sources are missing' }
   $mbedLock = Get-Content -LiteralPath $mbedLockPath -Raw | ConvertFrom-Json
@@ -345,22 +415,37 @@ function Build-Kernel {
   New-Item -ItemType Directory -Force $mbedObj | Out-Null
   $mbedFlags = (Include-Flags -Dirs @((Join-Path $MbedDir 'compat'),(Join-Path $MbedDir 'include'),(Join-Path $MbedDir 'library'))) + @($cflags) + @('-DNDEBUG','-include',(Join-Path $KerInc 'net/dihos_tls_build.h'))
   $mbedSources = Get-ChildItem -LiteralPath (Join-Path $MbedDir 'library') -Filter '*.c' -File
-  $objs += Compile-C -Sources ($mbedSources.FullName) -ObjDir $mbedObj -CFlags $mbedFlags
+  $objs += Compile-C -Sources ($mbedSources.FullName) -ObjDir $mbedObj -CFlags $mbedFlags -Incremental
+  }
+  if ($Subsystem) { return }
 
-  Remove-ExistingOutput -Path $OutFile
   $linkRsp = Join-Path $ObjDir "kernel_link.rsp"
-  $linkArgs = @("-o", $OutFile, "-T", $LinkerScript, "-pie", "-nostdlib") + @($objs)
+  $linkStamp = Join-Path (Split-Path -Parent $ObjDir) 'kernel_link.state'
+  $linkArgs = @("-o", "$OutFile.tmp", "-T", $LinkerScript, "-pie", "-nostdlib") + @($objs)
   $linkRspLines = @($linkArgs | ForEach-Object {
     '"' + ([string]$_).Replace('"', '\"') + '"'
   })
+  $linkState = (@($LinkerIdentity) + $linkRspLines) -join "`n"
+  if ((Test-Path -LiteralPath $OutFile) -and (Test-Path -LiteralPath $linkStamp)) {
+    $linked = (Get-Item -LiteralPath $OutFile).LastWriteTimeUtc
+    if ((Get-Content -LiteralPath $linkStamp -Raw) -ceq "$($linked.Ticks)`n$linkState" -and
+        !(Get-Item -LiteralPath (@($LinkerScript) + @($objs)) | Where-Object LastWriteTimeUtc -GT $linked | Select-Object -First 1)) {
+      Write-Host "Kernel $Arch is up to date"
+      return
+    }
+  }
   [IO.File]::WriteAllLines($linkRsp, $linkRspLines, [Text.UTF8Encoding]::new($false))
   & $ldelf "@$linkRsp"
   if ($LASTEXITCODE) { throw "ld.lld (kernel $Arch) failed" }
+  Move-Item -LiteralPath "$OutFile.tmp" -Destination $OutFile -Force
+  $linked = (Get-Item -LiteralPath $OutFile).LastWriteTimeUtc
+  [IO.File]::WriteAllText($linkStamp, "$($linked.Ticks)`n$linkState")
 
   Write-Host "Built: $OutFile" -ForegroundColor Green
 }
 
 # ---- BOOT ----
+if (!$KernelOnly -and !$Subsystem) {
 Write-Host "== BOOT aa64 -> $BootOutFull ==" -ForegroundColor Cyan
 $bootAa64Objs = Compile-C -Sources @($bootSrc.FullName) -ObjDir $ObjBootAA64 -CFlags $uefiAA64CFlags
 Remove-ExistingOutput -Path $BootOutFull
@@ -394,12 +479,17 @@ if (!$ArmOnly) {
   Write-Host "Built: $Stage2X64OutFull" -ForegroundColor Green
 }
 
+}
+
 # ---- KERNELS (PIE ELF) ----
+$CompilerIdentity = (Get-Command $clang).Source + ':' + (Get-Item -LiteralPath (Get-Command $clang).Source).LastWriteTimeUtc.Ticks
+$LinkerIdentity = (Get-Command $ldelf).Source + ':' + (Get-Item -LiteralPath (Get-Command $ldelf).Source).LastWriteTimeUtc.Ticks
+$dependencyTimes = @{}
 $ldsAA64 = Join-Path $KerDir "kernel.ld"
 $ldsX64  = Join-Path $KerDir "kernel_x64.ld"
 Build-Kernel -Arch "aa64" -Target "aarch64-unknown-none-elf" -ObjDir $ObjKAA64 -OutFile $KernelAa64OutFull -LinkerScript $ldsAA64
 $CrashMapAa64 = Join-Path (Split-Path -Parent $KernelAa64OutFull) "KERNEL.CRASHMAP"
-if ($CrashMap) {
+if ($CrashMap -and !$Subsystem) {
   & py -3 (Join-Path $ProjectRoot "tools\gen_crash_map.py") $KernelAa64OutFull $CrashMapAa64
   if ($LASTEXITCODE) { throw "crash map generation failed" }
 } else {
@@ -409,7 +499,7 @@ if (!$ArmOnly) {
   Build-Kernel -Arch "x64" -Target "x86_64-unknown-none-elf" -ObjDir $ObjKX64 -OutFile $KernelX64OutFull -LinkerScript $ldsX64
 }
 
-if ($KernelOnly) { return }
+if ($KernelOnly -or $Subsystem) { return }
 
 $terminalTools = @(
   @{ Name = 'dite'; Mode = 1 },
@@ -430,17 +520,21 @@ foreach ($tool in $terminalTools) {
   & (Join-Path $ProjectRoot 'build_sacx_app.ps1') @terminalToolBuild
 }
 
-# ---- IMAGE EDITOR SACX (fat AA64 + x64 package) ----
+# ---- DIHCASSO SACX (fat AA64 + x64 package) ----
 $imageEditorBuild = Join-Path $ProjectRoot "build_sacx_app.ps1"
 $imageEditorSources = @(
   (Join-Path $ProjectRoot "sdk\sacx\apps\image_viewer\main.cpp"),
   (Join-Path $ProjectRoot "sdk\sacx\apps\image_viewer\document.cpp"),
+  (Join-Path $ProjectRoot "sdk\sacx\apps\image_viewer\creative.cpp"),
+  (Join-Path $ProjectRoot "sdk\sacx\apps\image_viewer\animation.cpp"),
+  (Join-Path $ProjectRoot "sdk\sacx\apps\image_viewer\adjustments.cpp"),
+  (Join-Path $ProjectRoot "sdk\sacx\apps\image_viewer\typography.cpp"),
   (Join-Path $ProjectRoot "sdk\sacx\apps\image_viewer\project.cpp"),
   (Join-Path $ProjectRoot "sdk\sacx\apps\image_viewer\runtime.cpp")
 )
-$imageEditorOut = Join-Path $ProjectRoot "build\sacx\image_viewer.sacx"
-$imageEditorElfAA64 = Join-Path $ProjectRoot "build\sacx\image_viewer_aa64.elf"
-$imageEditorElfX64 = Join-Path $ProjectRoot "build\sacx\image_viewer_x64.elf"
+$imageEditorOut = Join-Path $ProjectRoot "build\sacx\dihcasso.sacx"
+$imageEditorElfAA64 = Join-Path $ProjectRoot "build\sacx\dihcasso_aa64.elf"
+$imageEditorElfX64 = Join-Path $ProjectRoot "build\sacx\dihcasso_x64.elf"
 $imageEditorImports = Join-Path $ProjectRoot "sdk\sacx\imports\default.imports.txt"
 
 & $imageEditorBuild `
@@ -451,8 +545,10 @@ $imageEditorImports = Join-Path $ProjectRoot "sdk\sacx\imports\default.imports.t
   -OutElfX64 $imageEditorElfX64 `
   -Imports $imageEditorImports `
   -Config $Config `
-  -BuildX64
-if ($LASTEXITCODE) { throw "image editor SACX build failed" }
+  -BuildX64:(!$ArmOnly)
+if ($LASTEXITCODE) { throw "Dihcasso SACX build failed" }
+# Preserve the historical build artifact for existing scripts and launchers.
+Copy-Item -LiteralPath $imageEditorOut -Destination (Join-Path $ProjectRoot "build\sacx\image_viewer.sacx") -Force
 
 # ---- USB copy (U:\) if present ----
 $FirmwareSource = Join-Path $ProjectRoot "OS\Firmware"
@@ -489,18 +585,25 @@ if ($DeployUsb -and (Test-Path $UsbRoot)) {
   $destX64  = Join-Path $UsbRoot "OS\x64"
   $destFirmware = Join-Path $UsbRoot "OS\Firmware"
   $destMesaRuntime = Join-Path $UsbRoot "OS\MesaRuntime"
-  $destImageEditor = Join-Path $UsbRoot "OS\System\Programs\Image Viewer"
-  New-Item -Force -ItemType Directory -Path $destBoot,$destAA64,$destX64,$destImageEditor | Out-Null
+  $destImageEditor = Join-Path $UsbRoot "OS\System\Programs\Dihcasso"
+  $destLegacyViewer = Join-Path $UsbRoot "OS\System\Programs\Image Viewer"
+  New-Item -Force -ItemType Directory -Path $destBoot,$destAA64,$destX64,$destImageEditor,$destLegacyViewer | Out-Null
 
   Copy-Item -Force $BootOutFull       (Join-Path $destBoot "BOOTAA64.EFI")
   Copy-Item -Force $Stage2OutFull     (Join-Path $destAA64 "STAGE2.EFI")
   Copy-Item -Force $KernelAa64OutFull (Join-Path $destAA64 "KERNEL.ELF")
+  if (Test-Path -LiteralPath $ModuleArtifact) {
+    $moduleDestination = Join-Path $destAA64 'Modules'
+    New-Item -ItemType Directory -Force -Path $moduleDestination | Out-Null
+    Copy-Item -Force -LiteralPath $ModuleArtifact -Destination $moduleDestination
+  }
   if ($CrashMap) {
     Copy-Item -Force $CrashMapAa64 (Join-Path $destAA64 "KERNEL.CRASHMAP")
   } else {
     Remove-Item -LiteralPath (Join-Path $destAA64 "KERNEL.CRASHMAP") -Force -ErrorAction SilentlyContinue
   }
-  Copy-Item -Force $imageEditorOut    (Join-Path $destImageEditor "image_viewer.sacx")
+  Copy-Item -Force $imageEditorOut    (Join-Path $destImageEditor "dihcasso.sacx")
+  Copy-Item -Force $imageEditorOut    (Join-Path $destLegacyViewer "image_viewer.sacx")
   $destPrograms = Join-Path $UsbRoot 'OS\System\Programs'
   foreach ($tool in $terminalTools) {
     Copy-Item -Force -LiteralPath (Join-Path $ProjectRoot "OS\System\Programs\$($tool.Name).sacx") -Destination $destPrograms
@@ -517,6 +620,10 @@ if ($DeployUsb -and (Test-Path $UsbRoot)) {
   foreach ($fixture in @('run.sac', 'result.sac')) {
     Copy-Item -Force -LiteralPath (Join-Path $ProjectRoot "OS\System\Programs\Shell\test\$fixture") -Destination $destShellTests
   }
+  $destDihcassoFonts = Join-Path $UsbRoot "OS\System\Fonts\Web"
+  New-Item -Force -ItemType Directory -Path $destDihcassoFonts | Out-Null
+  Get-ChildItem -LiteralPath (Join-Path $ProjectRoot "OS\System\Fonts\Web") -File |
+    Copy-Item -Destination $destDihcassoFonts -Force
   Copy-DihosFirmware -Destination $destFirmware
   Copy-DihosMesaRuntime -Destination $destMesaRuntime
   if (!$ArmOnly) {
@@ -531,7 +638,7 @@ if ($DeployUsb -and (Test-Path $UsbRoot)) {
   Write-Host "  U:\OS\aa64\KERNEL.ELF"
   Write-Host "  U:\OS\Firmware\..."
   Write-Host "  U:\OS\MesaRuntime\..."
-  Write-Host "  U:\OS\System\Programs\Image Viewer\image_viewer.sacx"
+  Write-Host "  U:\OS\System\Programs\Dihcasso\dihcasso.sacx"
   if (!$ArmOnly) {
     Write-Host "  U:\EFI\BOOT\BOOTX64.EFI"
     Write-Host "  U:\OS\x64\STAGE2.EFI"
@@ -544,7 +651,7 @@ if ($DeployUsb -and (Test-Path $UsbRoot)) {
   Write-Host ("  \EFI\BOOT\BOOTAA64.EFI   <= " + $BootOutFull)
   Write-Host ("  \OS\aa64\STAGE2.EFI       <= " + $Stage2OutFull)
   Write-Host ("  \OS\aa64\KERNEL.ELF       <= " + $KernelAa64OutFull)
-  Write-Host ("  \OS\System\Programs\Image Viewer\image_viewer.sacx <= " + $imageEditorOut)
+  Write-Host ("  \OS\System\Programs\Dihcasso\dihcasso.sacx <= " + $imageEditorOut)
   if (!$ArmOnly) {
     Write-Host ("  \EFI\BOOT\BOOTX64.EFI    <= " + $BootX64OutFull)
     Write-Host ("  \OS\x64\STAGE2.EFI        <= " + $Stage2X64OutFull)
@@ -557,4 +664,7 @@ if ($DeployHyperV) {
   $package = Join-Path $BuildDir ("hyperv-package-" + [DateTime]::UtcNow.ToString('yyyyMMddHHmmssfff'))
   & (Join-Path $ProjectRoot 'tools\hyperv.ps1') -Action Package -ProjectRoot $ProjectRoot -AssetSource $AssetSource -PackagePath $package
   & (Join-Path $ProjectRoot 'tools\hyperv.ps1') -Action Update -ProjectRoot $ProjectRoot -PackagePath $package -VMName $VMName -VhdPath $VhdPath
+}
+} finally {
+  $buildLock.Dispose()
 }

@@ -21,6 +21,8 @@ extern "C"
     int kgfx_init(const boot_info *bi);
     void kgfx_set_coherent_cpu_present(uint8_t enabled);
     const kfb *kgfx_info(void);
+    /* Consume pending CPU presentation damage; unreturned rectangles remain
+       queued across render calls until a display consumer takes them. */
     uint32_t kgfx_cpu_present_damage(gpu_render_rect *out, uint32_t capacity);
     void kgfx_fill(kcolor c);
     void kgfx_rect(uint32_t x, uint32_t y, uint32_t w, uint32_t h, kcolor c);
@@ -28,6 +30,9 @@ extern "C"
     /* Emergency path: draw/present a screen without involving the scene graph. */
     void kgfx_panic_begin(kcolor background);
     void kgfx_panic_present(void);
+    void kgfx_session_clear(kcolor background);
+    void kgfx_session_rect(int x,int y,unsigned w,unsigned h,kcolor fill,kcolor edge,
+                           unsigned border,unsigned radius,unsigned shadow);
 
     /* =================== Scene graph: multiple shapes =================== */
 
@@ -43,6 +48,10 @@ extern "C"
     {
         int32_t x, y;
         uint32_t w, h;
+        uint8_t legacy[8]; /* keep kgfx_rect_ref compatibility fields separate */
+        uint8_t radius, shadow, top_only, blur;
+        int16_t visual_y;
+        uint16_t reveal; /* 0 = full; otherwise visible height in 256ths */
     } kgfx_rect_data;
 
     typedef struct
@@ -82,6 +91,7 @@ extern "C"
     {
         KGFX_IMAGE_SAMPLE_NEAREST = 0,
         KGFX_IMAGE_SAMPLE_BILINEAR = 1,
+        KGFX_IMAGE_SAMPLE_SHARP = 2,
     } kgfx_image_sample_mode;
 
     typedef struct
@@ -129,6 +139,7 @@ extern "C"
     int kgfx_gpu_backbuffer_texture(gpu_render_texture *out_texture);
     uint8_t kgfx_gpu_frame_dirty(void);
     int kgfx_gpu_frame_damage(gpu_render_rect *out_damage);
+    void kgfx_gpu_force_composition_frame(void);
     void kgfx_gpu_frame_submitted(void);
     void kgfx_present_backbuffer_cpu(void);
 
@@ -140,7 +151,10 @@ extern "C"
         gpu_render_rect destination_rect;
         int32_t z;
         uint16_t root_idx;
+        uint8_t blur, radius, revealing;
+        uint32_t pad;
     } kgfx_composition_layer;
+    void kgfx_gpu_backdrop_enable(uint8_t enabled);
 
     /* The window manager supplies opaque top-level roots. KGFX retains each
      * subtree in its own neutral surface, while motion changes only the
@@ -152,7 +166,10 @@ extern "C"
     uint32_t kgfx_window_layers_snapshot(kgfx_composition_layer *out_layers,
                                          uint32_t capacity);
     void kgfx_window_layers_disable(void);
-#define KGFX_MAX_GPU_FOREGROUND_ROOTS 4u
+    int kgfx_window_thumbnail(kgfx_obj_handle root,uint32_t *pixels,
+                              uint32_t width,uint32_t height,uint64_t *version);
+// Six shell overlays, screenshot selector and the top glass window stack.
+#define KGFX_MAX_GPU_FOREGROUND_ROOTS (7u + KGFX_MAX_COMPOSITION_LAYERS)
     void kgfx_gpu_foreground_set(const kgfx_obj_handle *roots,
                                  uint32_t count);
     void kgfx_gpu_overlay_set(kgfx_obj_handle object);
@@ -175,6 +192,8 @@ extern "C"
                                        uint32_t stride_px);
 
     kgfx_obj *kgfx_obj_ref(kgfx_obj_handle h);
+    void kgfx_session_cursor(kgfx_obj_handle cursor);
+    void kgfx_session_icon(int x,int y,unsigned side,const uint32_t *pixels16);
 
     static inline void kgfx_obj_set_fill(kgfx_obj_handle h, kcolor c)
     {
@@ -276,12 +295,11 @@ extern "C"
             o->u.image.sample_mode = (uint8_t)mode;
     }
 
-    static inline void kgfx_image_touch(kgfx_obj_handle h)
-    {
-        kgfx_obj *o = kgfx_obj_ref(h);
-        if (o && o->kind == KGFX_OBJ_IMAGE)
-            ++o->u.image.content_version;
-    }
+    void kgfx_image_touch(kgfx_obj_handle h);
+    /* Source-pixel damage; unknown/scaled transforms conservatively repaint
+       the complete image. Full touches invalidate any pending region hint. */
+    void kgfx_image_touch_region(kgfx_obj_handle h, uint32_t x, uint32_t y,
+                                 uint32_t width, uint32_t height);
 
     static inline void kgfx_image_set_opaque_hint(kgfx_obj_handle h, uint8_t opaque)
     {
@@ -392,6 +410,33 @@ extern "C"
     void kgfx_render_all(kcolor clear_color);
     uint64_t kgfx_rendered_frame_count(void);
     uint64_t kgfx_last_render_us(void);
+    typedef struct kgfx_render_metrics {
+        uint64_t calls, idle_calls, layer_builds, layer_paint_pixels, layer_clean_bytes;
+        uint64_t objects_visited, objects_drawn, objects_occluded;
+        uint64_t present_bytes, flush_bytes, last_prepare_us, last_paint_us, last_total_us;
+        uint64_t gpu_jobs, gpu_draws, gpu_vertices, gpu_upload_bytes, gpu_parity_failures, gpu_submit_errors;
+        uint64_t gpu_completed_jobs, gpu_last_job_us, gpu_max_job_us;
+        int32_t gpu_last_error;
+    } kgfx_render_metrics;
+    void kgfx_render_metrics_read(kgfx_render_metrics *out);
+    void kgfx_render_metrics_reset(void);
+    uint8_t kgfx_gpu_ui_busy(void);
+    /* Boot only, before gpu_core_init attaches the native translation domain. */
+    int kgfx_gpu_ui_prepare_resources(void);
+    uint8_t kgfx_gpu_ui_needs_present(void);
+    void kgfx_gpu_ui_frame_submitted(void);
+    void kgfx_gpu_ui_update(int completed, uint8_t device_busy);
+    void kgfx_gpu_ui_enable(uint8_t enabled);
+    uint32_t kgfx_gpu_ui_status(void); /* 0=off, 1=armed, 2=verified, 3=failed */
+    typedef struct kgfx_gpu_ui_diagnostic {
+        int32_t error;
+        uint32_t x, y, expected, actual;
+        uint8_t parity, foreground;
+    } kgfx_gpu_ui_diagnostic;
+    /* Retained across benchmark metric resets so boot failures remain visible. */
+    void kgfx_gpu_ui_diagnostic_read(kgfx_gpu_ui_diagnostic *out);
+    int kgfx_gpu_overlay_submit(const gpu_render_target *target,
+                                const gpu_render_rect *damage);
 
 #ifdef __cplusplus
 }

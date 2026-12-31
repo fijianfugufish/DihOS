@@ -44,6 +44,27 @@ static void dbg_byte_bits(int dot_base, unsigned char v)
     usbh_dbg_dot(dot_base + 8, 0x00FFFFu);
 }
 
+/* Read cached allocation data only. Never walk a USB FAT on the UI thread. */
+int kfile_volume_snapshot(kfile_volume_info *out)
+{
+    if (!out || !g_fs.fs_type || g_fs.n_fatent < 2 || !g_fs.csize) return -1;
+#if FF_MAX_SS != FF_MIN_SS
+    uint32_t sector = g_fs.ssize;
+#else
+    uint32_t sector = FF_MIN_SS;
+#endif
+    uint32_t clusters = g_fs.n_fatent - 2;
+    *out = (kfile_volume_info){0};
+    out->type = g_fs.fs_type;
+    out->cluster_bytes = sector * g_fs.csize;
+    out->capacity = (uint64_t)clusters * out->cluster_bytes;
+#if !FF_FS_READONLY
+    out->free_known = g_fs.free_clst <= clusters;
+    if (out->free_known) out->available = (uint64_t)g_fs.free_clst * out->cluster_bytes;
+#endif
+    return 0;
+}
+
 int kfile_mount0(void)
 {
     usbh_dbg_dot(358, 0x00FFFFu); // entered

@@ -1,0 +1,20 @@
+GIMP Palette
+Name: DihOS Palette
+Columns: 8
+#
+0   0   0     Black
+64  64  64    Charcoal
+128 128 128   Gray
+192 192 192   Silver
+255 255 255   White
+0   0   128   Navy
+64  64  255   Blue
+0   128 128   Teal
+0   255 255   Cyan
+0   128 0     Dark Green
+0   255 0     Green
+128 0   0     Maroon
+255 0   0     Red
+128 128 0     Ochre
+255 255 0     Yellow
+128 0   128   Purple

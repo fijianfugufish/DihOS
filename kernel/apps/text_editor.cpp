@@ -1,4 +1,6 @@
 #include "apps/text_editor_api.h"
+#include "desktop_drop.h"
+#include "apps/desktop_shell_api.h"
 #include "apps/file_explorer_api.h"
 
 extern "C"
@@ -848,12 +850,15 @@ namespace
     class TextEditor
     {
     public:
+        bool HasChanges() const {return dirty_!=0;}
         void Init(const kfont *font);
         void Update();
         void Activate();
         void Hide();
         int Visible() const;
         int Initialized() const;
+        bool PasteFocused();
+        int Drop(const char *path,int x,int y,bool released);
         void NewDocument();
         int OpenPath(const char *raw_path, const char *friendly_path);
 
@@ -996,6 +1001,7 @@ namespace
         kgfx_obj_handle path_strip_;
         kgfx_obj_handle path_text_;
         kgfx_obj_handle viewport_;
+        bool drop_hover_,drop_outline_;
         kgfx_obj_handle status_strip_;
         kgfx_obj_handle status_text_;
         kgfx_obj_handle line_objs_[MAX_VISIBLE_LINES];
@@ -1048,10 +1054,27 @@ namespace
     class TextEditorApp
     {
     public:
+        bool HasChanges() const {
+            for(const auto &editor:editors_)if(editor.HasChanges())return true;
+            return false;
+        }
         void Init(const kfont *font);
         void Update();
         void Activate();
         void HideAll();
+        int PasteFocused(){
+            for(auto &editor:editors_)if(editor.PasteFocused())return 1;
+            return 0;
+        }
+        int Drop(const char *path,int x,int y,bool released){
+            if(!notes_drop_path(path))return 0;
+            for(auto &editor:editors_){
+                if(!editor.Initialized() || !editor.Visible())continue;
+                int result=editor.Drop(path,x,y,released);
+                if(result)return result;
+            }
+            return 0;
+        }
         int Visible() const;
         int OpenPath(const char *raw_path, const char *friendly_path);
 
@@ -1155,6 +1178,8 @@ namespace
         }
 
         action_style_ = kbutton_style_default();
+        action_style_.theme_role = KBUTTON_STANDARD;
+        action_style_.theme_app = ui_theme_key("Notes");
         action_style_.fill = rgb(42, 55, 79);
         action_style_.hover_fill = rgb(58, 74, 106);
         action_style_.pressed_fill = rgb(76, 97, 136);
@@ -1180,6 +1205,8 @@ namespace
     void TextEditor::CreateWindow()
     {
         kwindow_style style = kwindow_style_default();
+        style.theme_app = ui_theme_key("Notes");
+        style.remember_bounds = 1;
 
         style.body_fill = rgb(14, 18, 24);
         style.body_outline = rgb(98, 122, 166);
@@ -2914,13 +2941,6 @@ namespace
                     clipboard_[clip_len] = 0;
                     SetStatus("pasted", rgb(188, 202, 224));
                 }
-                else if (clipboard_len_ > 0u)
-                {
-                    SaveUndoSnapshot();
-                    ClearRedoSnapshot();
-                    ReplaceSelectionWithText(clipboard_);
-                    SetStatus("pasted", rgb(188, 202, 224));
-                }
                 return;
             }
 
@@ -3401,6 +3421,7 @@ namespace
         ClearSelection();
         RefreshPathVisual();
         SetStatus("file opened", rgb(148, 232, 180));
+        desktop_shell_recent(raw_path,0,1);
         view_dirty_ = 1u;
         return 0;
     }
@@ -3435,9 +3456,12 @@ namespace
         }
 
         dirty_ = 0u;
+        if(strcmp(current_raw_,raw_path)!=0)desktop_shell_saved(raw_path);
         copy_text(current_raw_, sizeof(current_raw_), raw_path);
         copy_text(current_friendly_, sizeof(current_friendly_), friendly_path);
         RefreshPathVisual();
+        desktop_shell_files_changed(raw_path);
+        desktop_shell_recent(raw_path,0,1);
         SetStatus("file saved", rgb(148, 232, 180));
         view_dirty_ = 1u;
         return 0;
@@ -3512,6 +3536,16 @@ namespace
         self->Activate();
     }
 
+    bool TextEditor::PasteFocused()
+    {
+        if(!initialized_ || !kwindow_focused(window_) || !kclipboard_length())return false;
+        clipboard_len_=kclipboard_copy_text(clipboard_,sizeof clipboard_);
+        SaveUndoSnapshot();
+        ClearRedoSnapshot();
+        ReplaceSelectionWithText(clipboard_);
+        return true;
+    }
+
     void TextEditor::Activate()
     {
         if (window_.idx < 0)
@@ -3542,9 +3576,24 @@ namespace
 
     int TextEditor::OpenPath(const char *raw_path, const char *friendly_path)
     {
+        if(dirty_){
+            Activate();
+            SetStatus("Save changes before opening another file",rgb(255,190,100));
+            return -1;
+        }
         int rc = LoadFromPath(raw_path, friendly_path);
         Activate();
         return rc;
+    }
+
+    int TextEditor::Drop(const char *path,int x,int y,bool released)
+    {
+        auto root=RootObject(),view=kgfx_obj_ref(viewport_);
+        if(!root || !view || !notes_drop_inside(x,y,root->u.rect.x+view->u.rect.x,
+            root->u.rect.y+view->u.rect.y,view->u.rect.w,view->u.rect.h) ||
+            !kwindow_point_can_receive_input(window_,x,y))return 0;
+        if(!released){drop_hover_=true;return 1;}
+        return OpenPath(path,path+2)==0?1:-1;
     }
 
     void TextEditor::Update()
@@ -3575,6 +3624,14 @@ namespace
         if (layout_dirty_)
             Layout();
 
+        if(drop_hover_!=drop_outline_){
+            if(auto v=kgfx_obj_ref(viewport_)){
+                v->outline_width=drop_hover_?3:1;
+                v->outline=drop_hover_?(dirty_?rgb(240,175,83):rgb(90,195,255)):rgb(66,82,110);
+            }
+            drop_outline_=drop_hover_;
+        }
+        drop_hover_=false;
         HandleMouse();
         HandleKeys();
 
@@ -3673,6 +3730,11 @@ namespace
     }
 }
 
+extern "C" int text_editor_paste_focused(void)
+{
+    return g_editor_app.PasteFocused();
+}
+
 extern "C" void text_editor_init(const kfont *font)
 {
     g_editor_app.Init(font);
@@ -3693,9 +3755,15 @@ extern "C" void text_editor_hide(void)
     g_editor_app.HideAll();
 }
 
+extern "C" int text_editor_unsaved(void){return g_editor_app.HasChanges();}
 extern "C" int text_editor_visible(void)
 {
     return g_editor_app.Visible();
+}
+
+extern "C" int text_editor_drop(const char *path,int x,int y,int released)
+{
+    return g_editor_app.Drop(path,x,y,released!=0);
 }
 
 extern "C" int text_editor_open_path(const char *raw_path, const char *friendly_path)

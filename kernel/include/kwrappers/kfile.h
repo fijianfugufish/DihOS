@@ -38,6 +38,12 @@ int kfile_bind_blockdev(void *blockdev_ptr);
 int kfile_mount0(void);
 int kfile_umount0(void);
 int kfile_storage_writable(void);
+typedef struct kfile_volume_info {
+    uint64_t capacity, available;
+    uint32_t cluster_bytes;
+    uint8_t type, free_known;
+} kfile_volume_info;
+int kfile_volume_snapshot(kfile_volume_info *out);
 int kfile_last_result(void);
 
 int kfile_open(KFile *f, const char *path, uint32_t flags);

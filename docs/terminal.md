@@ -86,7 +86,7 @@ Use Shift with the arrows to select, Ctrl+Shift with Left or Right to select by 
 | F2 | Main prompt or end of a draft line | Browse built-in commands matching the prefix. The footer shows the selected command's usage. Enter completes the command without running it. |
 | F2 | Direct local function call in a draft or Dite | Show the `fn` declaration from this document. In a draft, put the caret at the end of the line. |
 | F3 | Idle terminal prompt | Browse the most recent table with rows. Left and Right pan the columns. Enter copies the row as plain text with tabs between recorded cells. |
-| F6 | Draft or Dite `.sac` document | On a block opener, fold through its matching `end`. F6 again unfolds it. Up and Down skip the folded lines. |
+| Shift+F6 | Draft or Dite `.sac` document | On a block opener, fold through its matching `end`. Shift+F6 again unfolds it. Up and Down skip the folded lines. |
 
 The F2 and F3 lists open in the terminal grid. Type to filter, use Up, Down, Page Up or Page Down to move, and Escape to return. F3 snapshots up to 512 rows. A table without recorded cells uses the displayed lines. The snapshot stays still if a job prints more output.
 

@@ -49,6 +49,8 @@ typedef struct smp_snapshot
 typedef void (*smp_worker_poll_fn)(uint32_t logical_id);
 
 void smp_init(uint64_t acpi_rsdp_phys);
+int smp_power_supported(int restart);
+int smp_power_request(int restart);
 void smp_set_worker_poll(smp_worker_poll_fn fn);
 void smp_signal_workers(void);
 uint32_t smp_current_logical_id(void);

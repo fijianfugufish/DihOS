@@ -12,6 +12,8 @@
 void aarch64_mmu_print_state(void);
 /* Boot CPU only, before secondary CPUs and userspace address spaces exist. */
 int aarch64_mmu_prepare_normal_nc(void);
+/* Before SMP, seal one owned identity-mapped RAM page as EL1 RX, EL0 inaccessible. */
+int aarch64_mmu_seal_kernel_code(void *page);
 int  aarch64_mmu_map_device_identity(uint64_t phys, uint64_t size);
 /* Exclusive owned RAM only; caller cleans/invalidates caches before remap.
  * Requires an existing MAIR Normal-NC slot, never substitutes Device memory. */

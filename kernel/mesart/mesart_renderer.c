@@ -553,7 +553,9 @@ void mesart_renderer_release(mesart_renderer_service *service)
                                                    service->scheduler_client);
         }
     }
+#if defined(__aarch64__)
     aarch64_user_vm_release(&service->vm);
+#endif
     mesart_elf_release_image(&service->image);
     if (service->stack_memory && service->stack_pages)
         pmem_free_pages(service->stack_memory, service->stack_pages);
@@ -818,7 +820,7 @@ int mesart_renderer_admit(dihos_process_table *processes,
     *out_service = (mesart_renderer_service){0};
     root = mesart_kernel_trust_root();
     if (!root)
-        return -2; /* No configured debug/release root for this kernel. */
+        return -2; /* Neither a release nor a development signer is configured. */
     if ((MESART_RENDERER_STACK_TOP &
          (AARCH64_USER_VM_PAGE_SIZE - 1u)) ||
         MESART_RENDERER_STACK_TOP < stack_bytes)
@@ -835,6 +837,9 @@ int mesart_renderer_admit(dihos_process_table *processes,
     rc = aarch64_user_vm_create(&service.vm);
     if (rc != 0)
     {
+        terminal_print("Mesart renderer admission: address-space creation failed rc=");
+        terminal_print_inline_hex64((uint64_t)(uint32_t)(-rc));
+        terminal_flush_log();
         rc = -30 + rc;
         goto failed;
     }

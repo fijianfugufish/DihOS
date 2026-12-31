@@ -576,6 +576,23 @@ int kimg_save_encoded(const char *path, const uint8_t *data, uint32_t size, uint
     return 0;
 }
 
+int kimg_create_png(const kimg *img,const char *path)
+{
+    if(!path || !*path || !kimg_encode_bound(img,KIMG_FORMAT_PNG))return -1;
+    kimg_writer writer={0};
+    FRESULT opened=f_open(&writer.file.fil,path,FA_WRITE|FA_CREATE_NEW);
+    if(opened!=FR_OK)return opened==FR_EXIST?1:-1;
+    kbusy_begin();
+    int rc=kimg_write_png(img,&writer);
+    FRESULT closed=f_close(&writer.file.fil);
+    if(rc || writer.failed || closed!=FR_OK){
+        if(closed==FR_OK)(void)f_unlink(path);
+        rc=-1;
+    }
+    kbusy_end();
+    return rc;
+}
+
 int kimg_save_ex(const kimg *img, const char *path, uint32_t format, uint32_t quality, uint32_t flags)
 {
     kimg_writer writer;

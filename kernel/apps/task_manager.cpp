@@ -2,6 +2,7 @@
 #include "apps/file_explorer_api.h"
 #include "apps/text_editor_api.h"
 #include "apps/sacx_runtime.h"
+#include "process/dihos_process_report.h"
 #include "terminal/terminal_api.h"
 
 extern "C"
@@ -9,6 +10,8 @@ extern "C"
 #include "kwrappers/colors.h"
 #include "kwrappers/kbutton.h"
 #include "kwrappers/kgfx.h"
+#include "kwrappers/kmouse.h"
+#include "kwrappers/string.h"
 #include "kwrappers/ktext.h"
 #include "kwrappers/kui.h"
 #include "kwrappers/kwindow.h"
@@ -20,6 +23,8 @@ extern "C"
 #include "system/task_accounting.h"
 }
 
+#include "kwrappers/kui_dialog.hpp"
+
 namespace
 {
     enum
@@ -27,9 +32,12 @@ namespace
         VIEW_APPS = 0,
         VIEW_PERF = 1,
         VIEW_DEVICES = 2,
-        MAX_APP_ROWS = 20,
-        MAX_DEVICE_ROWS = 18,
-        PERF_LINE_COUNT = 12,
+        MAX_APP_ROWS = 12,
+        MAX_DEVICE_ROWS = 12,
+        MAX_DEVICE_RECORDS = 64,
+        TABLE_ROW_HEIGHT = 30,
+        TABLE_TOP = 48,
+        TABLE_FOOTER = 86,
         PERF_TAB_COUNT = 5,
         PERF_HISTORY_COUNT = 48,
         PERF_GRAPH_BARS = 48,
@@ -42,6 +50,7 @@ namespace
     enum row_kind
     {
         ROW_NONE = 0,
+        ROW_NATIVE,
         ROW_SACX,
         ROW_KERNEL,
         ROW_PROTECTED
@@ -54,7 +63,13 @@ namespace
         ACTION_RELEASE = 3,
         ACTION_CONFIRM_TERMINATE = 4,
         ACTION_CANCEL_MODAL = 5,
-        ACTION_PERF_SELECT = 6
+        ACTION_PERF_SELECT = 6,
+        ACTION_SELECT_PROCESS,
+        ACTION_SELECT_DEVICE,
+        ACTION_SORT,
+        ACTION_FILTER,
+        ACTION_PROCESS_SCROLL,
+        ACTION_DEVICE_SCROLL
     };
 
     enum perf_tab
@@ -89,20 +104,10 @@ namespace
         Label state;
         Label memory;
         Label activity;
-        Button focus;
-        Button action;
+        Button select;
         row_kind row_type;
         uint32_t task_id;
-        uint32_t kernel_id;
         uint32_t visible;
-        uint32_t protected_entry;
-    };
-
-    struct PerfLine
-    {
-        Label name;
-        Label value;
-        kgfx_obj_handle bar;
     };
 
     struct DeviceRow
@@ -111,7 +116,7 @@ namespace
         Label group;
         Label name;
         Label status;
-        Label detail;
+        Button select;
     };
 
     class TaskManager
@@ -132,6 +137,9 @@ namespace
         void RefreshApps();
         void RefreshPerformance();
         void RefreshDevices();
+        void ScrollRows(uint32_t &offset, uint32_t count, uint32_t visible, int32_t direction);
+        void SetButtonVisible(Button &button, bool visible);
+        void PlaceLabel(Label &label, int32_t x, int32_t y);
         void RefreshPerformanceLayoutText(uint64_t total_bytes, uint64_t used_bytes, uint64_t free_bytes,
                                           const pmem_stats &stats, const task_accounting_snapshot &accounting,
                                           uint64_t total_ticks);
@@ -147,12 +155,11 @@ namespace
         Label AddLabel(kgfx_obj_handle parent, const char *text, int32_t x, int32_t y, kcolor color, uint32_t scale);
         Button AddButton(kgfx_obj_handle parent, const char *text, uint32_t action, uint32_t row);
         void PositionButton(Button &button, int32_t x, int32_t y, uint32_t w, uint32_t h);
-        void ShowKernelWarning(uint32_t row_index);
+        void ConfirmEnd();
         void ShowProtectedWarning(const char *name);
         void HideModal();
         void PerformKernelTerminate(uint32_t kernel_id);
         void FocusKernel(uint32_t kernel_id);
-        const char *SacxStateName(uint32_t state) const;
         void FormatBytes(uint64_t bytes, char *out, uint32_t cap) const;
         void FormatPercent(uint64_t value, uint64_t total, char *out, uint32_t cap) const;
         void FormatUInt(uint32_t value, char *out, uint32_t cap) const;
@@ -166,7 +173,6 @@ namespace
         void CopyText(char *dst, uint32_t cap, const char *src) const;
         void AppendText(char *dst, uint32_t cap, const char *src) const;
         void AppendUInt(char *dst, uint32_t cap, uint32_t value) const;
-        const char *Basename(const char *path) const;
 
         static void NavChanged(uint32_t widget, int32_t value, void *user);
         static void ButtonClicked(kbutton_handle button, void *user);
@@ -187,7 +193,6 @@ namespace
         Label title_;
         Label summary_;
         AppRow app_rows_[MAX_APP_ROWS];
-        PerfLine perf_lines_[PERF_LINE_COUNT];
         Button perf_tabs_[PERF_TAB_COUNT];
         Label perf_heading_;
         Label perf_subheading_;
@@ -222,24 +227,44 @@ namespace
         uint32_t device_name_w_;
         uint32_t device_status_w_;
         uint32_t device_detail_w_;
-        uint32_t perf_detail_x_;
-        uint32_t perf_detail_w_;
         uint32_t perf_detail_value_w_;
         uint32_t perf_top_value_w_;
         uint32_t refresh_tick_;
-        uint32_t pending_kernel_row_;
+        row_kind pending_kind_;
+        uint32_t pending_id_;
+        row_kind selected_kind_;
+        uint32_t selected_id_;
+        char selected_name_[DIHOS_REPORT_NAME_BYTES];
+        bool kernel_apps_;
+        bool sort_descending_;
+        uint32_t sort_column_;
+        uint32_t process_offset_, process_count_, process_visible_;
+        uint32_t device_offset_, device_count_, device_visible_;
+        char selected_device_group_[DEVICE_INVENTORY_NAME_CAP];
+        char selected_device_name_[DEVICE_INVENTORY_NAME_CAP];
+        device_inventory_row device_records_[MAX_DEVICE_RECORDS];
+        Label process_detail_, device_detail_, device_columns_[3];
+        Button process_sort_[5], process_filter_, process_prev_, process_next_;
+        Button selected_focus_, selected_action_, device_prev_, device_next_;
         kwindow_handle modal_window_;
         Label modal_title_;
         Label modal_body_;
         Label modal_body_2_;
         Button modal_confirm_;
         Button modal_cancel_;
+        KuiDialog dialog_;
+        void StyleDialog(){
+            dialog_.style(KuiDialog::Cancel,modal_cancel_.button,button_style_);
+            dialog_.style(KuiDialog::Primary,modal_confirm_.button,danger_style_);
+        }
         kbutton_style button_style_;
         kbutton_style selected_style_;
         kbutton_style danger_style_;
     };
 
     static TaskManager g_task_manager;
+    static_assert((uint32_t)ROW_NATIVE == DIHOS_REPORT_NATIVE && (uint32_t)ROW_SACX == DIHOS_REPORT_SACX,
+                  "process snapshot kinds must match selectable Task Manager rows");
 
     static kcolor rgb(uint8_t r, uint8_t g, uint8_t b)
     {
@@ -505,17 +530,6 @@ namespace
         AppendText(out, cap, "%");
     }
 
-    const char *TaskManager::Basename(const char *path) const
-    {
-        const char *last = path;
-        if (!path || !path[0])
-            return "SACX App";
-        for (const char *p = path; *p; ++p)
-            if (*p == '/' || *p == '\\')
-                last = p + 1;
-        return last && last[0] ? last : path;
-    }
-
     void TaskManager::SetObjectVisible(kgfx_obj_handle obj, uint32_t visible)
     {
         kgfx_obj *o = kgfx_obj_ref(obj);
@@ -626,9 +640,7 @@ namespace
         active_view_ = VIEW_APPS;
         active_perf_tab_ = PERF_MEMORY;
         perf_history_pos_ = 0u;
-        pending_kernel_row_ = 0xFFFFFFFFu;
-        perf_detail_x_ = 0u;
-        perf_detail_w_ = 0u;
+        pending_kind_ = ROW_NONE;
         perf_detail_value_w_ = 0u;
         perf_top_value_w_ = 0u;
         for (uint32_t i = 0u; i < PERF_HISTORY_COUNT; ++i)
@@ -639,6 +651,8 @@ namespace
         }
 
         button_style_ = kbutton_style_default();
+        button_style_.theme_app = ui_theme_key("Task Manager");
+        button_style_.theme_role = KBUTTON_STANDARD;
         button_style_.fill = rgb(34, 45, 63);
         button_style_.hover_fill = rgb(48, 63, 86);
         button_style_.pressed_fill = rgb(61, 82, 112);
@@ -646,12 +660,14 @@ namespace
         button_style_.outline_width = 1u;
 
         selected_style_ = button_style_;
+        selected_style_.theme_role = KBUTTON_SELECTED;
         selected_style_.fill = rgb(43, 54, 68);
         selected_style_.hover_fill = rgb(56, 70, 88);
         selected_style_.pressed_fill = rgb(36, 47, 62);
         selected_style_.outline = rgb(80, 170, 245);
 
         danger_style_ = button_style_;
+        danger_style_.theme_role = KBUTTON_CUSTOM;
         danger_style_.fill = rgb(126, 48, 48);
         danger_style_.hover_fill = rgb(154, 62, 62);
         danger_style_.pressed_fill = rgb(96, 36, 36);
@@ -670,25 +686,34 @@ namespace
     void TaskManager::CreateWindow()
     {
         kwindow_style style = kwindow_style_default();
-        style.body_fill = rgb(13, 17, 23);
-        style.body_outline = rgb(82, 112, 154);
-        style.titlebar_fill = rgb(25, 34, 47);
+        style.theme_app = ui_theme_key("Task Manager");
+        style.remember_bounds = 1;
+        style.body_fill = rgb(18, 25, 29);
+        style.body_outline = rgb(61, 91, 93);
+        style.titlebar_fill = rgb(26, 40, 43);
         style.title_color = rgb(235, 241, 248);
         style.title_scale = 2u;
-        window_ = kwindow_create(96, 74, 860, 560, 32, font_, "Task Manager", &style);
+        style.min_width = 620u;
+        style.min_height = 430u;
+        const kfb *fb = kgfx_info();
+        uint32_t w = 940u, h = 630u;
+        if (fb && fb->width < w + 32u && fb->width > 32u) w = fb->width - 32u;
+        if (fb && fb->height < h + 96u && fb->height > 96u) h = fb->height - 96u;
+        int32_t x = fb && fb->width > w ? (int32_t)(fb->width - w) / 2 : 16;
+        window_ = kwindow_create(x, 48, w, h, 32, font_, "Task Manager", &style);
         root_ = kwindow_root(window_);
         kwindow_set_close_deferred(window_, 1u);
     }
 
     void TaskManager::CreateViews()
     {
-        const char *nav_items[] = {"Apps", "Performance", "Devices"};
+        const char *nav_items[] = {"Processes", "Performance", "Devices"};
         kui_layout_desc desc = {};
 
-        title_ = AddLabel(root_, "System Dashboard", 18, 26, rgb(233, 240, 248), kwindow_ui_text_scale(2u));
-        summary_ = AddLabel(root_, "", 18, 78, rgb(175, 190, 210), kwindow_ui_text_scale(1u));
+        title_ = AddLabel(root_, "Processes", 16, 51, rgb(233, 240, 248), kwindow_ui_text_scale(1u));
+        summary_ = AddLabel(root_, "", 165, 54, rgb(175, 190, 210), kwindow_ui_text_scale(1u));
 
-        (void)kui_radio_create(root_, 16, 112, 150, 36, 3, nav_items, 3u, VIEW_APPS, NavChanged, this, &nav_, &nav_root_);
+        (void)kui_radio_create(root_, 12, 92, 130, 36, 3, nav_items, 3u, VIEW_APPS, NavChanged, this, &nav_, &nav_root_);
         (void)kui_view_create_rect(root_, 184, 104, 650, 420, 2, rgb(18, 24, 32), 1u, &main_view_, &main_root_);
 
         apps_panel_ = kgfx_obj_add_rect(0, 0, 650, 452, 3, rgb(18, 24, 32), 1u);
@@ -712,6 +737,27 @@ namespace
 
     void TaskManager::CreateRows()
     {
+        const char *columns[] = {"Name", "Type", "State", "Memory", "ID"};
+        for (uint32_t i = 0; i < 5; ++i) {
+            process_sort_[i] = AddButton(apps_panel_, columns[i], ACTION_SORT, i);
+            kbutton_set_callback(process_sort_[i].button, ButtonClicked, &process_sort_[i]);
+        }
+        process_filter_ = AddButton(apps_panel_, "Kernel Apps", ACTION_FILTER, 0);
+        process_prev_ = AddButton(apps_panel_, "Up", ACTION_PROCESS_SCROLL, 0);
+        process_next_ = AddButton(apps_panel_, "Down", ACTION_PROCESS_SCROLL, 1);
+        selected_focus_ = AddButton(apps_panel_, "Focus", ACTION_FOCUS, 0);
+        selected_action_ = AddButton(apps_panel_, "End", ACTION_TERMINATE, 0);
+        device_prev_ = AddButton(devices_panel_, "Up", ACTION_DEVICE_SCROLL, 0);
+        device_next_ = AddButton(devices_panel_, "Down", ACTION_DEVICE_SCROLL, 1);
+        Button *controls[] = {&process_filter_, &process_prev_, &process_next_, &selected_focus_,
+                              &selected_action_, &device_prev_, &device_next_};
+        for (Button *button : controls) kbutton_set_callback(button->button, ButtonClicked, button);
+        kbutton_set_style(selected_action_.button, &danger_style_);
+        process_detail_ = AddLabel(apps_panel_, "", 10, 0, rgb(205, 222, 224), 1u);
+        device_detail_ = AddLabel(devices_panel_, "", 10, 0, rgb(205, 222, 224), 1u);
+        const char *device_headers[] = {"Group", "Device", "Status"};
+        for (uint32_t i = 0; i < 3; ++i)
+            device_columns_[i] = AddLabel(devices_panel_, device_headers[i], 0, 14, rgb(205, 222, 224), 1u);
         for (uint32_t i = 0u; i < MAX_APP_ROWS; ++i)
         {
             AppRow &row = app_rows_[i];
@@ -722,11 +768,8 @@ namespace
             row.state = AddLabel(row.root, "", 282, 10, rgb(184, 214, 190), kwindow_ui_text_scale(1u));
             row.memory = AddLabel(row.root, "", 380, 10, rgb(218, 208, 168), kwindow_ui_text_scale(1u));
             row.activity = AddLabel(row.root, "", 480, 10, rgb(174, 200, 230), kwindow_ui_text_scale(1u));
-            row.focus = AddButton(row.root, "Focus", ACTION_FOCUS, i);
-            row.action = AddButton(row.root, "End", ACTION_TERMINATE, i);
-            kbutton_set_callback(row.focus.button, ButtonClicked, &row.focus);
-            kbutton_set_callback(row.action.button, ButtonClicked, &row.action);
-            kbutton_set_style(row.action.button, &danger_style_);
+            row.select = AddButton(row.root, "Select", ACTION_SELECT_PROCESS, i);
+            kbutton_set_callback(row.select.button, ButtonClicked, &row.select);
             SetRowVisible(row, 0u);
         }
 
@@ -742,7 +785,7 @@ namespace
         perf_top_value_ = AddLabel(perf_panel_, "", 0, 22, rgb(236, 244, 255), kwindow_ui_text_scale(1u));
         perf_top_detail_ = AddLabel(perf_panel_, "", 0, 54, rgb(178, 195, 216), kwindow_ui_text_scale(1u));
         perf_graph_label_ = AddLabel(perf_panel_, "", 192, 88, rgb(210, 224, 240), kwindow_ui_text_scale(1u));
-        perf_graph_left_ = AddLabel(perf_panel_, "60 seconds", 192, 0, rgb(178, 190, 204), 1u);
+        perf_graph_left_ = AddLabel(perf_panel_, "Recent samples", 192, 0, rgb(178, 190, 204), 1u);
         perf_graph_right_ = AddLabel(perf_panel_, "now", 0, 0, rgb(178, 190, 204), 1u);
         perf_comp_label_ = AddLabel(perf_panel_, "Memory composition", 192, 0, rgb(210, 224, 240), 1u);
         perf_graph_bg_ = kgfx_obj_add_rect(190, 112, 420, 190, 4, rgb(13, 21, 34), 1u);
@@ -774,17 +817,6 @@ namespace
             perf_detail_values_[i] = AddLabel(perf_panel_, "", 192, 0, rgb(238, 245, 252), kwindow_ui_text_scale(1u));
         }
 
-        for (uint32_t i = 0u; i < PERF_LINE_COUNT; ++i)
-        {
-            PerfLine &line = perf_lines_[i];
-            line.name = AddLabel(perf_panel_, "", 20, 20 + (int32_t)i * 34, rgb(218, 229, 240), 1u);
-            line.value = AddLabel(perf_panel_, "", 300, 20 + (int32_t)i * 34, rgb(188, 207, 226), 1u);
-            line.bar = kgfx_obj_add_rect(470, 22 + (int32_t)i * 34, 1, 14, 4, rgb(72, 126, 180), 0u);
-            kgfx_obj_set_parent(line.bar, perf_panel_);
-            SetObjectVisible(line.name.obj, 0u);
-            SetObjectVisible(line.value.obj, 0u);
-        }
-
         for (uint32_t i = 0u; i < MAX_DEVICE_ROWS; ++i)
         {
             DeviceRow &row = device_rows_[i];
@@ -793,7 +825,8 @@ namespace
             row.group = AddLabel(row.root, "", 8, 8, rgb(180, 202, 230), kwindow_ui_text_scale(1u));
             row.name = AddLabel(row.root, "", 112, 8, rgb(232, 239, 248), kwindow_ui_text_scale(1u));
             row.status = AddLabel(row.root, "", 292, 8, rgb(184, 214, 190), kwindow_ui_text_scale(1u));
-            row.detail = AddLabel(row.root, "", 18, 38, rgb(178, 190, 204), kwindow_ui_text_scale(1u));
+            row.select = AddButton(row.root, "Select", ACTION_SELECT_DEVICE, i);
+            kbutton_set_callback(row.select.button, ButtonClicked, &row.select);
             SetDeviceRowVisible(row, 0u);
         }
     }
@@ -801,12 +834,13 @@ namespace
     void TaskManager::CreateModal()
     {
         kwindow_style style = kwindow_style_default();
+        style.theme_app = ui_theme_key("Task Manager");
         style.body_fill = rgb(22, 20, 24);
         style.body_outline = rgb(210, 132, 88);
         style.titlebar_fill = rgb(76, 45, 36);
         style.title_color = rgb(255, 232, 210);
         style.title_scale = 1u;
-        modal_window_ = kwindow_create(0, 0, 640, 280, 80, font_, "Kernel App Warning", &style);
+        modal_window_ = kwindow_create(0, 0, 640, 280, 80, font_, "Confirm Task Action", &style);
         kwindow_set_close_deferred(modal_window_, 1u);
         kwindow_set_visible(modal_window_, 0u);
         modal_title_ = AddLabel(kwindow_root(modal_window_), "", 18, 54, rgb(255, 226, 190), kwindow_ui_text_scale(1u));
@@ -826,16 +860,12 @@ namespace
         kgfx_obj *root = kgfx_obj_ref(root_);
         uint32_t w = 860u;
         uint32_t h = 560u;
-        uint32_t left_w = 162u;
+        uint32_t left_w = 130u;
         uint32_t main_x = left_w + 24u;
-        uint32_t main_y = 124u;
+        uint32_t main_y = 82u;
         uint32_t main_w = 1u;
         uint32_t main_h = 1u;
         uint32_t row_w = 1u;
-        uint32_t action_w = 88u;
-        uint32_t focus_w = 76u;
-        uint32_t actions_total = 178u;
-        uint32_t app_cols_w = 1u;
         uint32_t x = 8u;
 
         if (!root || root->kind != KGFX_OBJ_RECT)
@@ -843,51 +873,48 @@ namespace
 
         w = root->u.rect.w;
         h = root->u.rect.h;
+        last_w_ = w;
+        last_h_ = h;
         if (w < 620u)
             w = 620u;
         if (h < 430u)
             h = 430u;
-        last_w_ = w;
-        last_h_ = h;
 
         main_w = w > main_x + 18u ? w - main_x - 18u : 1u;
         main_h = h > main_y + 20u ? h - main_y - 20u : 1u;
         row_w = main_w > 20u ? main_w - 20u : 1u;
-        if (main_w >= 760u)
-        {
-            focus_w = 84u;
-            action_w = 96u;
-            actions_total = 194u;
+        uint32_t cols = row_w - 94u;
+        app_name_w_ = cols * 32u / 100u;
+        app_kind_w_ = cols * 15u / 100u;
+        app_state_w_ = cols * 18u / 100u;
+        app_mem_w_ = cols * 19u / 100u;
+        app_activity_w_ = cols - app_name_w_ - app_kind_w_ - app_state_w_ - app_mem_w_;
+        device_group_w_ = cols * 20u / 100u;
+        device_name_w_ = cols * 49u / 100u;
+        device_status_w_ = cols - device_group_w_ - device_name_w_;
+        device_detail_w_ = row_w;
+        uint32_t visible = (main_h - TABLE_TOP - TABLE_FOOTER) / TABLE_ROW_HEIGHT;
+        process_visible_ = visible > MAX_APP_ROWS ? MAX_APP_ROWS : visible;
+        device_visible_ = visible > MAX_DEVICE_ROWS ? MAX_DEVICE_ROWS : visible;
+        const uint32_t widths[] = {app_name_w_, app_kind_w_, app_state_w_, app_mem_w_, app_activity_w_};
+        const int32_t footer_y = (int32_t)main_h - TABLE_FOOTER;
+        x = 14;
+        for (uint32_t i = 0; i < 5; ++i) {
+            PositionButton(process_sort_[i], (int32_t)x, 10, widths[i] - 3, 29);
+            x += widths[i];
         }
-        app_cols_w = row_w > actions_total + 22u ? row_w - actions_total - 22u : row_w;
-        app_name_w_ = app_cols_w * 28u / 100u;
-        app_kind_w_ = app_cols_w * 18u / 100u;
-        app_state_w_ = app_cols_w * 15u / 100u;
-        app_mem_w_ = app_cols_w * 16u / 100u;
-        app_activity_w_ = app_cols_w > app_name_w_ + app_kind_w_ + app_state_w_ + app_mem_w_
-                              ? app_cols_w - app_name_w_ - app_kind_w_ - app_state_w_ - app_mem_w_
-                              : 64u;
-        if (app_name_w_ < 110u)
-            app_name_w_ = 110u;
-        if (app_kind_w_ < 76u)
-            app_kind_w_ = 76u;
-        if (app_state_w_ < 70u)
-            app_state_w_ = 70u;
-        if (app_mem_w_ < 76u)
-            app_mem_w_ = 76u;
-        if (app_activity_w_ < 84u)
-            app_activity_w_ = 84u;
-
-        device_group_w_ = row_w * 16u / 100u;
-        device_name_w_ = row_w * 30u / 100u;
-        device_status_w_ = row_w * 16u / 100u;
-        if (device_group_w_ < 72u)
-            device_group_w_ = 72u;
-        if (device_name_w_ < 140u)
-            device_name_w_ = 140u;
-        if (device_status_w_ < 82u)
-            device_status_w_ = 82u;
-        device_detail_w_ = row_w > 28u ? row_w - 28u : 1u;
+        PositionButton(process_filter_, (int32_t)row_w - 78, 10, 96, 29);
+        PlaceLabel(process_detail_, 14, footer_y + 5);
+        PlaceLabel(device_detail_, 14, footer_y + 5);
+        PlaceLabel(device_columns_[0], 17, 14);
+        PlaceLabel(device_columns_[1], (int32_t)device_group_w_ + 17, 14);
+        PlaceLabel(device_columns_[2], (int32_t)(device_group_w_ + device_name_w_) + 17, 14);
+        PositionButton(process_prev_, 14, footer_y + 43, 64, 30);
+        PositionButton(process_next_, 84, footer_y + 43, 64, 30);
+        PositionButton(device_prev_, 14, footer_y + 43, 64, 30);
+        PositionButton(device_next_, 84, footer_y + 43, 64, 30);
+        PositionButton(selected_focus_, (int32_t)row_w - 154, footer_y + 43, 74, 30);
+        PositionButton(selected_action_, (int32_t)row_w - 74, footer_y + 43, 86, 30);
         (void)kui_view_set_bounds(main_view_, (int32_t)main_x, (int32_t)main_y, main_w, main_h);
 
         kgfx_obj *panel = kgfx_obj_ref(apps_panel_);
@@ -902,59 +929,46 @@ namespace
 
         kgfx_obj *nav = kgfx_obj_ref(nav_root_);
         if (nav && nav->kind == KGFX_OBJ_RECT)
-            nav->u.rect = {16, 134, left_w - 28u, 120u};
+            nav->u.rect = {12, 92, left_w, 120u};
 
         {
-            uint32_t perf_side_w = main_w > 520u ? 176u : 146u;
-            uint32_t detail_x = perf_side_w + 24u;
-            uint32_t detail_w = main_w > detail_x + 20u ? main_w - detail_x - 20u : 1u;
-            uint32_t graph_h = main_h > 330u ? (main_h * 32u) / 100u : 140u;
-            if (graph_h < 140u)
-                graph_h = 140u;
-            if (graph_h > 190u)
-                graph_h = 190u;
+            uint32_t detail_x = 16u;
+            uint32_t detail_w = main_w - 32u;
+            uint32_t graph_h = main_h > 380u ? main_h / 3u : 94u;
             uint32_t line_h = kui_text_line_height(kwindow_ui_text_scale(1u), 0);
-            uint32_t heading_h = kui_text_line_height(kwindow_ui_text_scale(2u), 0);
-            uint32_t header_bottom = 18u + heading_h;
-            if (header_bottom < 60u + line_h)
-                header_bottom = 60u + line_h;
-            if (header_bottom < 54u + line_h)
-                header_bottom = 54u + line_h;
-            uint32_t graph_label_y = header_bottom + 26u;
-            uint32_t graph_y = graph_label_y + line_h + 10u;
-            uint32_t comp_y = graph_y + graph_h + 40u;
-            uint32_t comp_h = 50u;
+            uint32_t graph_label_y = 108u;
+            uint32_t graph_y = graph_label_y + line_h + 8u;
+            uint32_t comp_y = graph_y + graph_h + 32u;
+            uint32_t comp_h = 14u;
             kgfx_obj *o = 0;
-            perf_detail_x_ = detail_x;
-            perf_detail_w_ = detail_w;
-            perf_top_value_w_ = detail_w > 720u ? 360u : (detail_w > 460u ? 280u : (detail_w > 2u ? detail_w / 2u : detail_w));
-
-            for (uint32_t i = 0u; i < PERF_TAB_COUNT; ++i)
-                PositionButton(perf_tabs_[i], 14, 24 + (int32_t)i * 62, perf_side_w > 22u ? perf_side_w - 22u : 1u, 50u);
+            perf_top_value_w_ = detail_w / 2u;
+            uint32_t tab_w = detail_w / PERF_TAB_COUNT;
+            for (uint32_t i = 0; i < PERF_TAB_COUNT; ++i)
+                PositionButton(perf_tabs_[i], (int32_t)(detail_x + i * tab_w), 10, tab_w - 5u, 30u);
 
             o = kgfx_obj_ref(perf_heading_.obj);
             if (o && o->kind == KGFX_OBJ_TEXT)
             {
                 o->u.text.x = (int32_t)detail_x;
-                o->u.text.y = 18;
+                o->u.text.y = 45;
             }
             o = kgfx_obj_ref(perf_subheading_.obj);
             if (o && o->kind == KGFX_OBJ_TEXT)
             {
                 o->u.text.x = (int32_t)detail_x + 2;
-                o->u.text.y = 60;
+                o->u.text.y = 81;
             }
             o = kgfx_obj_ref(perf_top_value_.obj);
             if (o && o->kind == KGFX_OBJ_TEXT)
             {
                 o->u.text.x = (int32_t)(detail_x + detail_w > perf_top_value_w_ ? detail_x + detail_w - perf_top_value_w_ : detail_x);
-                o->u.text.y = 22;
+                o->u.text.y = 48;
             }
             o = kgfx_obj_ref(perf_top_detail_.obj);
             if (o && o->kind == KGFX_OBJ_TEXT)
             {
                 o->u.text.x = (int32_t)(detail_x + detail_w > perf_top_value_w_ ? detail_x + detail_w - perf_top_value_w_ : detail_x);
-                o->u.text.y = 54;
+                o->u.text.y = 79;
             }
             o = kgfx_obj_ref(perf_graph_label_.obj);
             if (o && o->kind == KGFX_OBJ_TEXT)
@@ -987,7 +1001,7 @@ namespace
             if (o && o->kind == KGFX_OBJ_RECT)
                 o->u.rect = {(int32_t)detail_x, (int32_t)comp_y, detail_w, comp_h};
 
-            uint32_t detail_y = comp_y + comp_h + 26u;
+            uint32_t detail_y = comp_y + comp_h + 12u;
             uint32_t col_w = detail_w > 2u ? detail_w / 2u : detail_w;
             perf_detail_value_w_ = col_w > 134u ? col_w - 134u : 80u;
             uint32_t detail_count = active_perf_tab_ == PERF_CPU ? 4u : 8u;
@@ -1004,7 +1018,7 @@ namespace
                 uint32_t col = active_perf_tab_ == PERF_CPU ? (i % detail_cols) : (i / 4u);
                 uint32_t row = active_perf_tab_ == PERF_CPU ? (i / detail_cols) : (i % 4u);
                 int32_t tx = (int32_t)(detail_x + col * col_w);
-                int32_t ty = (int32_t)(detail_y + row * (active_perf_tab_ == PERF_CPU ? 30u : 34u));
+                int32_t ty = (int32_t)(detail_y + row * 20u);
                 SetObjectVisible(perf_detail_labels_[i].obj, i < detail_count ? 1u : 0u);
                 SetObjectVisible(perf_detail_values_[i].obj, i < detail_count ? 1u : 0u);
                 o = kgfx_obj_ref(perf_detail_labels_[i].obj);
@@ -1021,94 +1035,57 @@ namespace
             }
         }
 
-        for (uint32_t i = 0u; i < MAX_APP_ROWS; ++i)
-        {
+        for (uint32_t i = 0; i < MAX_APP_ROWS; ++i) {
             AppRow &row = app_rows_[i];
             kgfx_obj *r = kgfx_obj_ref(row.root);
             if (r && r->kind == KGFX_OBJ_RECT)
-                r->u.rect = {10, 54 + (int32_t)i * 60, row_w, 54u};
-            kgfx_obj *t = kgfx_obj_ref(row.name.obj);
-            x = 8u;
-            if (t && t->kind == KGFX_OBJ_TEXT)
-                t->u.text.x = (int32_t)x;
-            x += app_name_w_;
-            t = kgfx_obj_ref(row.kind.obj);
-            if (t && t->kind == KGFX_OBJ_TEXT)
-                t->u.text.x = (int32_t)x;
-            x += app_kind_w_;
-            t = kgfx_obj_ref(row.state.obj);
-            if (t && t->kind == KGFX_OBJ_TEXT)
-                t->u.text.x = (int32_t)x;
-            x += app_state_w_;
-            t = kgfx_obj_ref(row.memory.obj);
-            if (t && t->kind == KGFX_OBJ_TEXT)
-                t->u.text.x = (int32_t)x;
-            x += app_mem_w_;
-            t = kgfx_obj_ref(row.activity.obj);
-            if (t && t->kind == KGFX_OBJ_TEXT)
-                t->u.text.x = (int32_t)x;
-            PositionButton(row.focus, (int32_t)(row_w > actions_total ? row_w - actions_total : 0u), 10, focus_w, 34u);
-            PositionButton(row.action, (int32_t)(row_w > action_w + 8u ? row_w - action_w - 8u : focus_w + 6u), 10, action_w, 34u);
-        }
-
-        for (uint32_t i = 0u; i < MAX_DEVICE_ROWS; ++i)
-        {
-            kgfx_obj *r = kgfx_obj_ref(device_rows_[i].root);
-            if (r && r->kind == KGFX_OBJ_RECT)
-                r->u.rect = {10, 54 + (int32_t)i * 88, row_w, 80u};
-            kgfx_obj *t = kgfx_obj_ref(device_rows_[i].group.obj);
-            x = 8u;
-            if (t && t->kind == KGFX_OBJ_TEXT)
-                t->u.text.x = (int32_t)x;
-            x += device_group_w_;
-            t = kgfx_obj_ref(device_rows_[i].name.obj);
-            if (t && t->kind == KGFX_OBJ_TEXT)
-                t->u.text.x = (int32_t)x;
-            x += device_name_w_;
-            t = kgfx_obj_ref(device_rows_[i].status.obj);
-            if (t && t->kind == KGFX_OBJ_TEXT)
-                t->u.text.x = (int32_t)x;
-            t = kgfx_obj_ref(device_rows_[i].detail.obj);
-            if (t && t->kind == KGFX_OBJ_TEXT)
-            {
-                t->u.text.x = 14;
-                t->u.text.y = 38;
+                r->u.rect = {10, TABLE_TOP + (int32_t)i * TABLE_ROW_HEIGHT, row_w, TABLE_ROW_HEIGHT - 2u};
+            Label *labels[] = {&row.name, &row.kind, &row.state, &row.memory, &row.activity};
+            x = 7;
+            for (uint32_t col = 0; col < 5; ++col) {
+                PlaceLabel(*labels[col], (int32_t)x, 6);
+                x += widths[col];
             }
+            PositionButton(row.select, (int32_t)row_w - 81, 1, 76, TABLE_ROW_HEIGHT - 4u);
+        }
+        for (uint32_t i = 0; i < MAX_DEVICE_ROWS; ++i) {
+            DeviceRow &row = device_rows_[i];
+            kgfx_obj *r = kgfx_obj_ref(row.root);
+            if (r && r->kind == KGFX_OBJ_RECT)
+                r->u.rect = {10, TABLE_TOP + (int32_t)i * TABLE_ROW_HEIGHT, row_w, TABLE_ROW_HEIGHT - 2u};
+            PlaceLabel(row.group, 7, 6);
+            PlaceLabel(row.name, (int32_t)device_group_w_ + 7, 6);
+            PlaceLabel(row.status, (int32_t)(device_group_w_ + device_name_w_) + 7, 6);
+            PositionButton(row.select, (int32_t)row_w - 81, 1, 76, TABLE_ROW_HEIGHT - 4u);
         }
     }
 
-    const char *TaskManager::SacxStateName(uint32_t state) const
+    void TaskManager::PlaceLabel(Label &label, int32_t x, int32_t y)
     {
-        switch (state)
-        {
-        case SACX_TASK_READY:
-            return "ready";
-        case SACX_TASK_SLEEPING:
-            return "sleeping";
-        case SACX_TASK_EXITED:
-            return "exited";
-        case SACX_TASK_FAULTED:
-            return "faulted";
-        default:
-            return "unknown";
+        kgfx_obj *text = kgfx_obj_ref(label.obj);
+        if (text && text->kind == KGFX_OBJ_TEXT) {
+            text->u.text.x = x;
+            text->u.text.y = y;
         }
+    }
+
+    void TaskManager::SetButtonVisible(Button &button, bool visible)
+    {
+        SetObjectVisible(kbutton_root(button.button), visible);
+        SetObjectVisible(button.label, visible);
+        kbutton_set_enabled(button.button, visible);
     }
 
     void TaskManager::SetRowVisible(AppRow &row, uint32_t visible)
     {
-        row.visible = visible ? 1u : 0u;
+        row.visible = visible;
         SetObjectVisible(row.root, visible);
         SetObjectVisible(row.name.obj, visible);
         SetObjectVisible(row.kind.obj, visible);
         SetObjectVisible(row.state.obj, visible);
         SetObjectVisible(row.memory.obj, visible);
         SetObjectVisible(row.activity.obj, visible);
-        SetObjectVisible(kbutton_root(row.focus.button), visible);
-        SetObjectVisible(row.focus.label, visible);
-        SetObjectVisible(kbutton_root(row.action.button), visible);
-        SetObjectVisible(row.action.label, visible);
-        kbutton_set_enabled(row.focus.button, visible ? 1u : 0u);
-        kbutton_set_enabled(row.action.button, visible ? 1u : 0u);
+        SetButtonVisible(row.select, visible);
     }
 
     void TaskManager::SetDeviceRowVisible(DeviceRow &row, uint32_t visible)
@@ -1117,90 +1094,165 @@ namespace
         SetObjectVisible(row.group.obj, visible);
         SetObjectVisible(row.name.obj, visible);
         SetObjectVisible(row.status.obj, visible);
-        SetObjectVisible(row.detail.obj, visible);
+        SetButtonVisible(row.select, visible);
+    }
+
+    void TaskManager::ScrollRows(uint32_t &offset, uint32_t count, uint32_t visible, int32_t direction)
+    {
+        uint32_t limit = count > visible ? count - visible : 0u;
+        if (offset > limit) offset = limit;
+        if (direction < 0 && offset) --offset;
+        if (direction > 0 && offset < limit) ++offset;
     }
 
     void TaskManager::RefreshApps()
     {
-        sacx_task_info tasks[16];
-        uint32_t task_count = sacx_runtime_task_snapshot(tasks, 16u);
-        uint32_t row_idx = 0u;
-        uint32_t running_sacx = 0u;
-        uint32_t kernel_visible = 0u;
-        char buf[TEXT_CAP];
+        struct KernelEntry { const char *name; uint32_t id; bool visible; bool protected_entry; };
+        dihos_report_row rows[DIHOS_REPORT_MAX_ROWS];
+        if (kernel_apps_) {
+            const KernelEntry kernels[] = {
+                {"Terminal", 1, terminal_visible() != 0, false},
+                {"File Explorer", 2, file_explorer_visible() != 0, false},
+                {"Text Editor", 3, text_editor_visible() != 0, false},
+                {"Desktop Shell", 4, true, true},
+                {"Task Manager", 5, true, true},
+                {"SACX Runtime", 6, true, true}
+            };
+            process_count_ = sizeof(kernels) / sizeof(kernels[0]);
+            for (uint32_t i = 0; i < process_count_; ++i) {
+                rows[i] = {};
+                rows[i].kind = kernels[i].protected_entry ? ROW_PROTECTED : ROW_KERNEL;
+                rows[i].id = kernels[i].id;
+                rows[i].state = kernels[i].visible;
+                CopyText(rows[i].name, sizeof(rows[i].name), kernels[i].name);
+            }
+        } else {
+            process_count_ = dihos_report_snapshot(rows, DIHOS_REPORT_MAX_ROWS);
+        }
 
-        const struct KernelEntry
-        {
-            const char *name;
-            uint32_t id;
-            uint32_t visible;
-            uint32_t protected_entry;
-        } kernels[] = {
-            {"Terminal", 1u, (uint32_t)terminal_visible(), 0u},
-            {"File Explorer", 2u, (uint32_t)file_explorer_visible(), 0u},
-            {"Text Editor", 3u, (uint32_t)text_editor_visible(), 0u},
-            {"Desktop Shell", 4u, 1u, 1u},
-            {"Task Manager", 5u, 1u, 1u},
-            {"SACX Runtime", 6u, 1u, 1u},
+        auto compare = [this](const dihos_report_row &a, const dihos_report_row &b) {
+            int order = 0;
+            switch (sort_column_) {
+            case 0: order = strcmp(a.name, b.name); break;
+            case 1: order = a.kind < b.kind ? -1 : a.kind > b.kind; break;
+            case 2: order = a.state < b.state ? -1 : a.state > b.state; break;
+            case 3:
+                if (a.memory_known != b.memory_known) return a.memory_known > b.memory_known;
+                order = a.memory_bytes < b.memory_bytes ? -1 : a.memory_bytes > b.memory_bytes;
+                break;
+            case 4: order = a.id < b.id ? -1 : a.id > b.id; break;
+            }
+            if (order) return sort_descending_ ? order > 0 : order < 0;
+            return a.kind == b.kind ? a.id < b.id : a.kind < b.kind;
         };
-
-        for (uint32_t i = 0u; i < task_count && row_idx < MAX_APP_ROWS; ++i)
-        {
-            AppRow &row = app_rows_[row_idx];
-            uint64_t mem = (uint64_t)tasks[i].arena_size + (uint64_t)tasks[i].image_size +
-                           (uint64_t)tasks[i].memory_size;
-            row.row_type = ROW_SACX;
-            row.task_id = tasks[i].task_id;
-            row.kernel_id = 0u;
-            row.protected_entry = 0u;
-            SetTextEllipsized(row.name, Basename(tasks[i].friendly_path), app_name_w_ ? app_name_w_ - 8u : 120u);
-            SetTextEllipsized(row.kind, "SACX", app_kind_w_ ? app_kind_w_ - 8u : 70u);
-            SetTextEllipsized(row.state, SacxStateName(tasks[i].state), app_state_w_ ? app_state_w_ - 8u : 70u);
-            FormatBytes(mem, buf, sizeof(buf));
-            SetTextEllipsized(row.memory, buf, app_mem_w_ ? app_mem_w_ - 8u : 80u);
-            buf[0] = 0;
-            AppendText(buf, sizeof(buf), "preempt ");
-            AppendUInt(buf, sizeof(buf), tasks[i].preemptions);
-            SetTextEllipsized(row.activity, buf, app_activity_w_ ? app_activity_w_ - 8u : 90u);
-            SetButtonText(row.focus, "Focus");
-            SetButtonText(row.action, (tasks[i].state == SACX_TASK_EXITED || tasks[i].state == SACX_TASK_FAULTED) ? "Release" : "End");
-            row.action.action = (tasks[i].state == SACX_TASK_EXITED || tasks[i].state == SACX_TASK_FAULTED) ? ACTION_RELEASE : ACTION_TERMINATE;
-            SetRowVisible(row, 1u);
-            if (tasks[i].state == SACX_TASK_READY || tasks[i].state == SACX_TASK_SLEEPING)
-                ++running_sacx;
-            ++row_idx;
+        for (uint32_t i = 1; i < process_count_; ++i) {
+            dihos_report_row key = rows[i];
+            uint32_t j = i;
+            while (j && compare(key, rows[j - 1])) {
+                rows[j] = rows[j - 1];
+                --j;
+            }
+            rows[j] = key;
         }
 
-        for (uint32_t i = 0u; i < (uint32_t)(sizeof(kernels) / sizeof(kernels[0])) && row_idx < MAX_APP_ROWS; ++i)
-        {
-            AppRow &row = app_rows_[row_idx];
-            row.row_type = kernels[i].protected_entry ? ROW_PROTECTED : ROW_KERNEL;
-            row.task_id = 0u;
-            row.kernel_id = kernels[i].id;
-            row.protected_entry = kernels[i].protected_entry;
-            SetTextEllipsized(row.name, kernels[i].name, app_name_w_ ? app_name_w_ - 8u : 120u);
-            SetTextEllipsized(row.kind, kernels[i].protected_entry ? "System" : "Kernel App", app_kind_w_ ? app_kind_w_ - 8u : 80u);
-            SetTextEllipsized(row.state, kernels[i].visible ? "visible" : "hidden", app_state_w_ ? app_state_w_ - 8u : 70u);
-            SetTextEllipsized(row.memory, "kernel", app_mem_w_ ? app_mem_w_ - 8u : 80u);
-            SetTextEllipsized(row.activity, "accounted", app_activity_w_ ? app_activity_w_ - 8u : 90u);
-            SetButtonText(row.focus, "Focus");
-            SetButtonText(row.action, kernels[i].protected_entry ? "Info" : "End");
-            row.action.action = ACTION_TERMINATE;
-            SetRowVisible(row, 1u);
-            if (kernels[i].visible && !kernels[i].protected_entry)
-                ++kernel_visible;
-            ++row_idx;
+        ScrollRows(process_offset_, process_count_, process_visible_, 0);
+        const dihos_report_row *selected = nullptr;
+        for (uint32_t i = 0; i < process_count_; ++i)
+            if (rows[i].kind == selected_kind_ && rows[i].id == selected_id_) selected = &rows[i];
+        if (!selected) selected_kind_ = ROW_NONE;
+
+        uint32_t live = 0;
+        for (uint32_t i = 0; i < process_count_; ++i)
+            live += !kernel_apps_ && (rows[i].state == DIHOS_REPORT_LOADING ||
+                    rows[i].state == DIHOS_REPORT_READY || rows[i].state == DIHOS_REPORT_WAITING);
+        char text[TEXT_CAP] = {};
+        if (kernel_apps_) {
+            AppendUInt(text, sizeof(text), process_count_);
+            AppendText(text, sizeof(text), " built-in entries");
+        } else {
+            AppendUInt(text, sizeof(text), live);
+            AppendText(text, sizeof(text), " active  /  ");
+            AppendUInt(text, sizeof(text), process_count_);
+            AppendText(text, sizeof(text), " records");
+        }
+        if (active_view_ == VIEW_APPS)
+            SetTextEllipsized(summary_, text, last_w_ > 190u ? last_w_ - 190u : 360u);
+
+        const char *columns[] = {"Name", "Type", "State", "Memory", "ID"};
+        for (uint32_t i = 0; i < 5; ++i) {
+            CopyText(text, sizeof(text), columns[i]);
+            if (i == sort_column_) AppendText(text, sizeof(text), sort_descending_ ? " -" : " +");
+            SetButtonText(process_sort_[i], text);
+            kbutton_set_style(process_sort_[i].button, i == sort_column_ ? &selected_style_ : &button_style_);
+        }
+        SetButtonText(process_filter_, kernel_apps_ ? "Processes" : "Kernel Apps");
+        kbutton_set_enabled(process_prev_.button, process_offset_ > 0);
+        kbutton_set_enabled(process_next_.button, process_offset_ + process_visible_ < process_count_);
+
+        for (uint32_t i = 0; i < MAX_APP_ROWS; ++i) {
+            AppRow &row = app_rows_[i];
+            if (i >= process_visible_ || process_offset_ + i >= process_count_) {
+                SetRowVisible(row, 0);
+                continue;
+            }
+            const dihos_report_row &item = rows[process_offset_ + i];
+            row.row_type = (row_kind)item.kind;
+            row.task_id = item.id;
+            const char *kind = kernel_apps_ ? (item.kind == ROW_PROTECTED ? "System" : "Kernel app")
+                                            : dihos_report_kind_name(item.kind);
+            const char *state = kernel_apps_ ? (item.state ? "Visible" : "Hidden")
+                                             : dihos_report_state_name(item.state);
+            SetTextEllipsized(row.name, item.name, app_name_w_ - 6);
+            SetTextEllipsized(row.kind, kind, app_kind_w_ - 6);
+            SetTextEllipsized(row.state, state, app_state_w_ - 6);
+            if (item.memory_known) FormatBytes(item.memory_bytes, text, sizeof(text));
+            else CopyText(text, sizeof(text), "--");
+            SetTextEllipsized(row.memory, text, app_mem_w_ - 6);
+            if (kernel_apps_) CopyText(text, sizeof(text), "--");
+            else FormatUInt(item.id, text, sizeof(text));
+            SetTextEllipsized(row.activity, text, app_activity_w_ - 6);
+            bool is_selected = &item == selected;
+            kgfx_obj_set_fill(row.root, is_selected ? rgb(32, 62, 61)
+                                      : ((i & 1u) ? rgb(25, 36, 39) : rgb(22, 32, 36)));
+            SetButtonText(row.select, is_selected ? "Selected" : "Select");
+            SetRowVisible(row, 1);
         }
 
-        while (row_idx < MAX_APP_ROWS)
-            SetRowVisible(app_rows_[row_idx++], 0u);
-
-        buf[0] = 0;
-        AppendText(buf, sizeof(buf), "SACX running ");
-        AppendUInt(buf, sizeof(buf), running_sacx);
-        AppendText(buf, sizeof(buf), " | visible kernel apps ");
-        AppendUInt(buf, sizeof(buf), kernel_visible);
-        SetTextEllipsized(summary_, buf, last_w_ > 36u ? last_w_ - 36u : 560u);
+        bool can_focus = false;
+        bool can_act = false;
+        if (selected) {
+            CopyText(selected_name_, sizeof(selected_name_), selected->name);
+            CopyText(text, sizeof(text), selected->name);
+            AppendText(text, sizeof(text), "  /  ");
+            if (kernel_apps_) {
+                AppendText(text, sizeof(text), selected->kind == ROW_PROTECTED ? "Protected system entry" : "Built-in window");
+                can_focus = selected->id <= 3u || selected->id == 5u;
+                can_act = true;
+                SetButtonText(selected_action_, selected->kind == ROW_PROTECTED ? "Info" : "Hide");
+                selected_action_.action = ACTION_TERMINATE;
+            } else {
+                AppendText(text, sizeof(text), dihos_report_state_name(selected->state));
+                AppendText(text, sizeof(text), "  /  ID ");
+                AppendUInt(text, sizeof(text), selected->id);
+                if (selected->memory_known) {
+                    char bytes[TEXT_CAP];
+                    FormatBytes(selected->memory_bytes, bytes, sizeof(bytes));
+                    AppendText(text, sizeof(text), "  /  ");
+                    AppendText(text, sizeof(text), bytes);
+                }
+                bool ended = selected->state >= DIHOS_REPORT_EXITED;
+                can_focus = selected->kind == ROW_SACX && !ended &&
+                            sacx_runtime_task_has_window(selected->id);
+                can_act = !ended || selected->kind == ROW_SACX;
+                SetButtonText(selected_action_, ended ? "Release" : "End");
+                selected_action_.action = ended ? ACTION_RELEASE : ACTION_TERMINATE;
+            }
+        } else {
+            CopyText(text, sizeof(text), process_count_ ? "Select a row to see details" : "No process records");
+        }
+        SetTextEllipsized(process_detail_, text, device_detail_w_);
+        SetButtonVisible(selected_focus_, can_focus);
+        SetButtonVisible(selected_action_, can_act);
     }
 
     void TaskManager::PushPerfHistory(uint32_t mem_value, uint32_t cpu_pct, uint32_t activity_pct)
@@ -1303,9 +1355,8 @@ namespace
                               selected == PERF_STORAGE ? "Storage" :
                               selected == PERF_NETWORK ? "Network" : "Activity";
         const char *graph_label = selected == PERF_MEMORY ? "Memory usage" :
-                                  selected == PERF_CPU ? "Processor activity" :
-                                  selected == PERF_STORAGE ? "Storage activity" :
-                                  selected == PERF_NETWORK ? "Network activity" : "Kernel activity";
+                                  selected == PERF_CPU ? "Input and rendering share" :
+                                  selected == PERF_ACTIVITY ? "Kernel apps and SACX share" : "";
         SetText(perf_heading_, heading);
         SetText(perf_graph_label_, graph_label);
 
@@ -1349,17 +1400,20 @@ namespace
             smp_get_snapshot(&smp);
             kwork_get_stats(&work);
             uint32_t idx = selected == PERF_CPU ? TASK_ACCOUNT_INPUT_UI :
-                           selected == PERF_STORAGE ? TASK_ACCOUNT_OTHER :
-                           selected == PERF_NETWORK ? TASK_ACCOUNT_OTHER :
                            TASK_ACCOUNT_KERNEL_APPS;
             FormatPercent(idx < TASK_ACCOUNT_BUCKET_COUNT ? accounting.bucket_ticks[idx] : 0u, total_ticks, a, sizeof(a));
             SetText(perf_subheading_, selected == PERF_CPU ? "Rolling kernel accounting" :
-                                      selected == PERF_STORAGE ? "Boot/storage activity estimate" :
-                                      selected == PERF_NETWORK ? "Driver/network activity estimate" :
+                                      selected == PERF_STORAGE ? "Boot volume" :
+                                      selected == PERF_NETWORK ? "Network adapters" :
                                       "Kernel and SACX runtime buckets");
             SetTextEllipsized(perf_top_value_, a, perf_top_value_w_ ? perf_top_value_w_ : 210u);
             SetTextEllipsized(perf_top_detail_, "last sample", perf_top_value_w_ ? perf_top_value_w_ : 210u);
-            if (selected == PERF_CPU)
+            if (selected == PERF_STORAGE || selected == PERF_NETWORK) {
+                SetText(perf_top_value_, "");
+                SetText(perf_top_detail_, "");
+                SetText(perf_graph_label_, "See Devices for current status");
+            }
+            else if (selected == PERF_CPU)
             {
                 FormatMidrSummary(cpu.midr, a, sizeof(a));
                 SetTextEllipsized(perf_top_value_, a, perf_top_value_w_ ? perf_top_value_w_ : 210u);
@@ -1433,7 +1487,6 @@ namespace
     {
         pmem_stats stats;
         task_accounting_snapshot accounting;
-        char value[TEXT_CAP];
         uint64_t total_ticks = 0u;
         uint64_t total_bytes = 0u;
         uint64_t free_bytes = 0u;
@@ -1448,7 +1501,6 @@ namespace
         free_bytes = stats.free_pages * stats.page_size;
         used_bytes = total_bytes > free_bytes ? total_bytes - free_bytes : 0u;
 
-        uint32_t mem_pct = total_bytes ? (uint32_t)((used_bytes * 100u) / total_bytes) : 0u;
         uint32_t mem_mib = (uint32_t)(used_bytes / (1024u * 1024u));
         uint32_t cpu_pct = 0u;
         uint32_t activity_pct = 0u;
@@ -1464,19 +1516,6 @@ namespace
         for (uint32_t i = 0u; i < PERF_TAB_COUNT; ++i)
         {
             kbutton_set_style(perf_tabs_[i].button, i == active_perf_tab_ ? &selected_style_ : &button_style_);
-            if (i == PERF_MEMORY)
-            {
-                FormatBytes(used_bytes, value, sizeof(value));
-                AppendText(value, sizeof(value), " used");
-            }
-            else if (i == PERF_CPU)
-                FormatPercent(cpu_pct, 100u, value, sizeof(value));
-            else if (i == PERF_ACTIVITY)
-                FormatPercent(activity_pct, 100u, value, sizeof(value));
-            else if (i == PERF_STORAGE)
-                CopyText(value, sizeof(value), "boot volume");
-            else
-                CopyText(value, sizeof(value), "driver status");
             SetButtonText(perf_tabs_[i], i == PERF_CPU ? "CPU" :
                                        i == PERF_MEMORY ? "Memory" :
                                        i == PERF_STORAGE ? "Disk" :
@@ -1486,6 +1525,17 @@ namespace
         RefreshPerformanceLayoutText(total_bytes, used_bytes, free_bytes, stats, accounting, total_ticks);
 
         uint32_t show_comp = active_perf_tab_ == PERF_MEMORY ? 1u : 0u;
+        bool show_graph = active_perf_tab_ != PERF_STORAGE && active_perf_tab_ != PERF_NETWORK;
+        SetObjectVisible(perf_graph_bg_, show_graph);
+        SetObjectVisible(perf_graph_left_.obj, show_graph);
+        SetObjectVisible(perf_graph_right_.obj, show_graph);
+        for (kgfx_obj_handle bar : perf_graph_bars_) SetObjectVisible(bar, show_graph);
+        for (kgfx_obj_handle line : perf_grid_lines_) SetObjectVisible(line, show_graph);
+        for (uint32_t i = 0; i < PERF_DETAIL_COUNT; ++i) {
+            bool show = show_graph && i < (active_perf_tab_ == PERF_CPU ? 4u : 8u);
+            SetObjectVisible(perf_detail_labels_[i].obj, show);
+            SetObjectVisible(perf_detail_values_[i].obj, show);
+        }
         SetObjectVisible(perf_comp_label_.obj, show_comp);
         SetObjectVisible(perf_comp_bg_, show_comp);
         for (uint32_t i = 0u; i < PERF_COMPOSITION_SEGMENTS; ++i)
@@ -1497,8 +1547,6 @@ namespace
             DrawPerfGraph(perf_cpu_history_, PERF_CPU, 100u);
         else if (active_perf_tab_ == PERF_ACTIVITY)
             DrawPerfGraph(perf_activity_history_, PERF_ACTIVITY, 100u);
-        else
-            DrawPerfGraph(perf_activity_history_, active_perf_tab_, 100u);
 
         kgfx_obj *comp = kgfx_obj_ref(perf_comp_bg_);
         if (show_comp && comp && comp->kind == KGFX_OBJ_RECT)
@@ -1519,31 +1567,55 @@ namespace
 
     void TaskManager::RefreshDevices()
     {
-        device_inventory_row rows[MAX_DEVICE_ROWS];
-        uint32_t count = device_inventory_snapshot(rows, MAX_DEVICE_ROWS);
-
-        for (uint32_t i = 0u; i < MAX_DEVICE_ROWS; ++i)
-        {
-            if (i < count)
-            {
-                SetTextEllipsized(device_rows_[i].group, rows[i].group, device_group_w_ ? device_group_w_ - 8u : 80u);
-                SetTextEllipsized(device_rows_[i].name, rows[i].name, device_name_w_ ? device_name_w_ - 8u : 140u);
-                SetTextEllipsized(device_rows_[i].status, rows[i].status, device_status_w_ ? device_status_w_ - 8u : 80u);
-                SetTextWrapped(device_rows_[i].detail, rows[i].detail, device_detail_w_ ? device_detail_w_ : 420u, 2u);
-                SetDeviceRowVisible(device_rows_[i], 1u);
+        device_count_ = device_inventory_snapshot(device_records_, MAX_DEVICE_RECORDS);
+        ScrollRows(device_offset_, device_count_, device_visible_, 0);
+        const device_inventory_row *selected = nullptr;
+        for (uint32_t i = 0; i < device_count_; ++i) {
+            const device_inventory_row &record = device_records_[i];
+            if (!strcmp(record.group, selected_device_group_) && !strcmp(record.name, selected_device_name_)) {
+                selected = &record;
+                break;
             }
-            else
-            {
-                SetDeviceRowVisible(device_rows_[i], 0u);
+        }
+        kbutton_set_enabled(device_prev_.button, device_offset_ > 0);
+        kbutton_set_enabled(device_next_.button, device_offset_ + device_visible_ < device_count_);
+        for (uint32_t i = 0; i < MAX_DEVICE_ROWS; ++i) {
+            DeviceRow &row = device_rows_[i];
+            if (i >= device_visible_ || device_offset_ + i >= device_count_) {
+                SetDeviceRowVisible(row, 0);
+                continue;
             }
+            const device_inventory_row &record = device_records_[device_offset_ + i];
+            SetTextEllipsized(row.group, record.group, device_group_w_ - 6);
+            SetTextEllipsized(row.name, record.name, device_name_w_ - 6);
+            SetTextEllipsized(row.status, record.status, device_status_w_ - 6);
+            bool is_selected = &record == selected;
+            kgfx_obj_set_fill(row.root, is_selected ? rgb(32, 62, 61)
+                                      : ((i & 1u) ? rgb(25, 36, 39) : rgb(22, 32, 36)));
+            SetButtonText(row.select, is_selected ? "Selected" : "Select");
+            SetDeviceRowVisible(row, 1);
+        }
+        char text[TEXT_CAP] = {};
+        if (selected) {
+            AppendText(text, sizeof(text), selected->name);
+            AppendText(text, sizeof(text), "  /  ");
+            AppendText(text, sizeof(text), selected->detail[0] ? selected->detail : selected->status);
+        } else {
+            CopyText(text, sizeof(text), device_count_ ? "Select a device to see details" : "No devices reported");
+        }
+        SetTextWrapped(device_detail_, text, device_detail_w_, 2);
+        if (active_view_ == VIEW_DEVICES) {
+            FormatUInt(device_count_, text, sizeof(text));
+            AppendText(text, sizeof(text), " devices");
+            SetText(summary_, text);
         }
     }
 
     void TaskManager::Refresh()
     {
-        RefreshApps();
+        if (active_view_ == VIEW_APPS) RefreshApps();
         RefreshPerformance();
-        RefreshDevices();
+        if (active_view_ == VIEW_DEVICES) RefreshDevices();
     }
 
     void TaskManager::Update()
@@ -1554,6 +1626,7 @@ namespace
             return;
         if (kwindow_close_requested(window_))
         {
+            if(kwindow_visible(modal_window_))HideModal();
             kwindow_set_visible(window_, 0u);
             kwindow_close_accept(window_);
         }
@@ -1566,8 +1639,31 @@ namespace
             return;
 
         root = kgfx_obj_ref(root_);
-        if (root && root->kind == KGFX_OBJ_RECT && (root->u.rect.w != last_w_ || root->u.rect.h != last_h_))
+        if (root && root->kind == KGFX_OBJ_RECT && (root->u.rect.w != last_w_ || root->u.rect.h != last_h_)) {
             Layout();
+            Refresh();
+        }
+
+        if(kwindow_visible(modal_window_)){
+            if(kwindow_focused(modal_window_)){
+                auto before=dialog_.focus;
+                auto action=dialog_.poll();
+                if(before!=dialog_.focus)StyleDialog();
+                if(action==KuiDialog::Cancel)HideModal();
+                else if(action==KuiDialog::Primary && pending_kind_!=ROW_NONE)HandleButton(&modal_confirm_);
+            }
+            return;
+        }
+        int32_t wheel = kwindow_point_can_receive_input(window_, kmouse_x(), kmouse_y())
+                            ? kmouse_wheel() : 0;
+        if (wheel && active_view_ == VIEW_APPS) {
+            ScrollRows(process_offset_, process_count_, process_visible_, wheel > 0 ? -1 : 1);
+            RefreshApps();
+        }
+        if (wheel && active_view_ == VIEW_DEVICES) {
+            ScrollRows(device_offset_, device_count_, device_visible_, wheel > 0 ? -1 : 1);
+            RefreshDevices();
+        }
 
         if ((++refresh_tick_ % 20u) == 0u)
             Refresh();
@@ -1628,24 +1724,26 @@ namespace
         Refresh();
     }
 
-    void TaskManager::ShowKernelWarning(uint32_t row_index)
+    void TaskManager::ConfirmEnd()
     {
         char body[TEXT_CAP];
-        if (row_index >= MAX_APP_ROWS)
-            return;
-        pending_kernel_row_ = row_index;
+        pending_kind_ = selected_kind_;
+        pending_id_ = selected_id_;
+        bool kernel_app = pending_kind_ == ROW_KERNEL;
         body[0] = 0;
-        AppendText(body, sizeof(body), "Terminate kernel app ");
-        AppendText(body, sizeof(body), app_rows_[row_index].name.text);
+        AppendText(body, sizeof(body), kernel_app ? "Hide " : "End ");
+        AppendText(body, sizeof(body), selected_name_);
         AppendText(body, sizeof(body), "?");
         SetText(modal_title_, "");
         SetTextWrapped(modal_body_, body, 590u, 3u);
-        SetTextWrapped(modal_body_2_, "This hides its window/state but keeps kernel code loaded.", 590u, 3u);
-        SetButtonText(modal_confirm_, "Terminate");
+        SetTextWrapped(modal_body_2_, kernel_app ? "You can reopen the window from the desktop." : "The task will stop running.", 590u, 3u);
+        SetButtonText(modal_confirm_, kernel_app ? "Hide" : "End");
         SetButtonText(modal_cancel_, "Cancel");
         SetObjectVisible(kbutton_root(modal_confirm_.button), 1u);
         SetObjectVisible(modal_confirm_.label, 1u);
         kbutton_set_enabled(modal_confirm_.button, 1u);
+        dialog_.begin(false,true,false,true);
+        StyleDialog();
         kwindow_center_on_parent(modal_window_, window_);
         (void)kwindow_set_modal_child(window_, modal_window_);
         kwindow_set_visible(modal_window_, 1u);
@@ -1655,7 +1753,7 @@ namespace
     void TaskManager::ShowProtectedWarning(const char *name)
     {
         char body[TEXT_CAP];
-        pending_kernel_row_ = 0xFFFFFFFFu;
+        pending_kind_ = ROW_NONE;
         body[0] = 0;
         AppendText(body, sizeof(body), name ? name : "This system entry");
         AppendText(body, sizeof(body), " is protected and cannot be terminated.");
@@ -1666,6 +1764,8 @@ namespace
         SetObjectVisible(kbutton_root(modal_confirm_.button), 0u);
         SetObjectVisible(modal_confirm_.label, 0u);
         kbutton_set_enabled(modal_confirm_.button, 0u);
+        dialog_.begin(false,false,false,true);
+        StyleDialog();
         kwindow_center_on_parent(modal_window_, window_);
         (void)kwindow_set_modal_child(window_, modal_window_);
         kwindow_set_visible(modal_window_, 1u);
@@ -1674,7 +1774,7 @@ namespace
 
     void TaskManager::HideModal()
     {
-        pending_kernel_row_ = 0xFFFFFFFFu;
+        pending_kind_ = ROW_NONE;
         kwindow_set_visible(modal_window_, 0u);
         (void)kwindow_clear_modal_child(window_);
     }
@@ -1691,9 +1791,12 @@ namespace
         }
         if (button->action == ACTION_CONFIRM_TERMINATE)
         {
-            if (pending_kernel_row_ < MAX_APP_ROWS)
-                PerformKernelTerminate(app_rows_[pending_kernel_row_].kernel_id);
+            if (pending_kind_ == ROW_KERNEL) PerformKernelTerminate(pending_id_);
+            if (pending_kind_ == ROW_NATIVE) (void)dihos_report_stop_native(pending_id_);
+            if (pending_kind_ == ROW_SACX)
+                (void)sacx_runtime_task_cancel(pending_id_, -1, "ended by Task Manager");
             HideModal();
+            Refresh();
             return;
         }
         if (button->action == ACTION_PERF_SELECT)
@@ -1701,42 +1804,61 @@ namespace
             if (button->row < PERF_TAB_COUNT)
             {
                 active_perf_tab_ = button->row;
+                Layout();
                 RefreshPerformance();
             }
             return;
         }
 
-        if (button->row >= MAX_APP_ROWS || !app_rows_[button->row].visible)
-            return;
-
-        AppRow &row = app_rows_[button->row];
-        if (button->action == ACTION_FOCUS)
-        {
-            if (row.row_type == ROW_KERNEL || row.row_type == ROW_PROTECTED)
-                FocusKernel(row.kernel_id);
-            return;
-        }
-        if (button->action == ACTION_RELEASE && row.row_type == ROW_SACX)
-        {
-            (void)sacx_runtime_task_release(row.task_id);
-            Refresh();
-            return;
-        }
-        if (button->action == ACTION_TERMINATE)
-        {
-            if (row.row_type == ROW_SACX)
+        switch (button->action) {
+        case ACTION_SELECT_PROCESS:
+            if (button->row >= MAX_APP_ROWS || !app_rows_[button->row].visible) return;
+            selected_kind_ = app_rows_[button->row].row_type;
+            selected_id_ = app_rows_[button->row].task_id;
+            RefreshApps();
+            break;
+        case ACTION_SELECT_DEVICE:
+            if (button->row >= device_visible_ || device_offset_ + button->row >= device_count_) return;
             {
-                (void)sacx_runtime_task_cancel(row.task_id, -1, "terminated by task manager");
-                Refresh();
+                const device_inventory_row &row = device_records_[device_offset_ + button->row];
+                CopyText(selected_device_name_, sizeof(selected_device_name_), row.name);
+                CopyText(selected_device_group_, sizeof(selected_device_group_), row.group);
             }
-            else if (row.row_type == ROW_KERNEL)
-            {
-                ShowKernelWarning(button->row);
-            }
-            else if (row.row_type == ROW_PROTECTED)
-            {
-                ShowProtectedWarning(row.name.text);
-            }
+            RefreshDevices();
+            break;
+        case ACTION_FILTER:
+            kernel_apps_ = !kernel_apps_;
+            process_offset_ = 0;
+            selected_kind_ = ROW_NONE;
+            SetText(title_, kernel_apps_ ? "Kernel Apps" : "Processes");
+            RefreshApps();
+            break;
+        case ACTION_SORT:
+            sort_descending_ = button->row == sort_column_ && !sort_descending_;
+            sort_column_ = button->row;
+            process_offset_ = 0;
+            RefreshApps();
+            break;
+        case ACTION_PROCESS_SCROLL:
+            ScrollRows(process_offset_, process_count_, process_visible_, button->row ? 1 : -1);
+            RefreshApps();
+            break;
+        case ACTION_DEVICE_SCROLL:
+            ScrollRows(device_offset_, device_count_, device_visible_, button->row ? 1 : -1);
+            RefreshDevices();
+            break;
+        case ACTION_FOCUS:
+            if (selected_kind_ == ROW_KERNEL || selected_kind_ == ROW_PROTECTED) FocusKernel(selected_id_);
+            if (selected_kind_ == ROW_SACX) (void)sacx_runtime_task_focus(selected_id_);
+            break;
+        case ACTION_RELEASE:
+            if (selected_kind_ == ROW_SACX) (void)sacx_runtime_task_release(selected_id_);
+            RefreshApps();
+            break;
+        case ACTION_TERMINATE:
+            if (selected_kind_ == ROW_PROTECTED) ShowProtectedWarning(selected_name_);
+            else if (selected_kind_ != ROW_NONE) ConfirmEnd();
+            break;
         }
     }
 
@@ -1747,6 +1869,10 @@ namespace
         if (!self || value < 0 || value > 2)
             return;
         self->active_view_ = (uint32_t)value;
+        const char *title = value == VIEW_PERF ? "Performance" : value == VIEW_DEVICES ? "Devices"
+                                              : self->kernel_apps_ ? "Kernel Apps" : "Processes";
+        self->SetText(self->title_, title);
+        self->SetText(self->summary_, "");
         (void)kui_view_set_state(self->main_view_, self->active_view_);
         self->Refresh();
     }

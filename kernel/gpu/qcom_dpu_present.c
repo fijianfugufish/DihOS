@@ -77,7 +77,11 @@ static uint32_t dpu_read32(volatile const uint8_t *base, uint32_t offset)
 
 static void dpu_write_barrier(void)
 {
+#if defined(__aarch64__)
     __asm__ volatile("dsb sy" ::: "memory");
+#else
+    __atomic_thread_fence(__ATOMIC_SEQ_CST);
+#endif
 }
 
 static uint8_t qcom_dpu_audit_smmu(void)
@@ -389,6 +393,8 @@ int qcom_dpu_present_flip(uint64_t scanout_phys)
         !G_dpu_present.pipe[1] || !G_dpu_present.ctl || !scanout_phys ||
         scanout_phys > UINT32_MAX || (scanout_phys & 0xfffu))
         return -1;
+    if (G_dpu_present.owned && !qcom_dpu_present_flip_complete())
+        return -3;
     *(volatile uint32_t *)(G_dpu_present.pipe[0] + SSPP_SRC0_ADDR) =
         (uint32_t)scanout_phys;
     *(volatile uint32_t *)(G_dpu_present.pipe[1] + SSPP_SRC0_ADDR) =
@@ -413,6 +419,16 @@ int qcom_dpu_present_flip(uint64_t scanout_phys)
     dpu_write_barrier();
     G_dpu_present.owned = 1u;
     return 0;
+}
+
+uint8_t qcom_dpu_present_flip_complete(void)
+{
+    /* Address-register readback only confirms the shadow value. CTL_FLUSH
+     * clears when the video-mode controller consumes the pending update.
+     * Do not recycle the old scanout allocation before this acknowledgement.
+     * See Linux dpu_encoder_phys_vid_wait_for_commit_done(). */
+    return G_dpu_present.owned && G_dpu_present.ctl &&
+        !(dpu_read32(G_dpu_present.ctl, CTL_FLUSH) & 0x3u);
 }
 
 void qcom_dpu_present_restore_gop(void)

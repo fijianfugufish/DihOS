@@ -61,6 +61,7 @@ extern "C"
         uint32_t slice_offset;
         uint32_t slice_count;
 
+        /* With flags bit 0, byte offset and length of the RES1 section. */
         uint32_t reserved0;
         uint32_t reserved1;
     } sacx_fat_header;

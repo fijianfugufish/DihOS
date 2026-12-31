@@ -52,7 +52,7 @@ with src.open("rb") as f:
         previous = None
         for entry in lp.get_entries():
             state = entry.state
-            if not state or state.end_sequence or state.file == 0:
+            if not state or state.end_sequence or (lp.header.version < 5 and state.file == 0):
                 continue
             file_index = state.file if lp.header.version >= 5 else state.file - 1
             file_entry = lp["file_entry"][file_index]

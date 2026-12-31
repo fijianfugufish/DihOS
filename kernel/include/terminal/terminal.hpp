@@ -21,6 +21,8 @@ public:
     void Clear();
     void ClearNoFlush();
     void FlushLog();
+    bool SessionBusy() const;
+    bool FlushSessionHistory(){return !session_open || !history_dirty || SaveHistory();}
 
     void Print(const char *text);
     void PrintInline(const char *text);

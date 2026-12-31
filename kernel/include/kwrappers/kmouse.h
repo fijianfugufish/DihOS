@@ -37,16 +37,20 @@ extern "C"
         int32_t wheel;
         uint8_t buttons;
         uint8_t visible;
+        int32_t scroll_adjust96; // add to wheel * 96 for precise lists
+        int32_t cursor_fraction_y; // signed 1/256 px for thumb drags
     } kmouse_state;
 
     int kmouse_init(void);
     int kmouse_set_cursor(kmouse_cursor cursor);
     int kmouse_switch_cursor(kmouse_cursor cursor);
     kmouse_cursor kmouse_current_cursor(void);
+    void kmouse_set_reverse_scroll(uint8_t reverse);
     void kmouse_set_sensitivity_pct(uint32_t pct);
     uint32_t kmouse_sensitivity_pct(void);
     void kmouse_set_visible(uint8_t visible);
     void kmouse_update(void);
+    void kmouse_consume_frame(void);
     void kmouse_commit_cursor(void);
 
     int32_t kmouse_x(void);

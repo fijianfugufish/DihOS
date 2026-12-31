@@ -4682,9 +4682,19 @@ FRESULT f_read(
 			cc = btr / SS(fs); /* When remaining bytes >= sector size, */
 			if (cc > 0)
 			{ /* Read maximum contiguous sectors directly */
-				if (csect + cc > fs->csize)
-				{ /* Clip at cluster boundary */
+				if (cc > fs->csize - csect)
+				{
+					UINT wanted = cc > 65536u / SS(fs) ? 65536u / SS(fs) : cc;
 					cc = fs->csize - csect;
+					/* Combine only clusters verified adjacent by the FAT. Leave
+					   fp->clust on the cluster containing the last byte read. */
+					while (cc < wanted) {
+						DWORD next = get_fat(&fp->obj, fp->clust);
+						if (next != fp->clust + 1 || next >= fs->n_fatent ||
+						    clst2sect(fs,next) != sect + cc) break;
+						fp->clust = next;
+						cc += wanted - cc < fs->csize ? wanted - cc : fs->csize;
+					}
 				}
 				if (disk_read(fs->pdrv, rbuff, sect, cc) != RES_OK)
 					ABORT(fs, FR_DISK_ERR);

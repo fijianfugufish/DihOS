@@ -717,7 +717,8 @@ int adreno_x1_85_3d_validate_draw(const adreno_x1_85_3d_draw *draw)
         reflection->vertex_app_ubo_count > 1u ||
         reflection->fragment_app_ubo_count > 1u ||
         pipeline->vertex_texture_count || pipeline->fragment_texture_count > 1u ||
-        pipeline->vertex_uniform_vec4s || pipeline->fragment_uniform_vec4s)
+        pipeline->vertex_uniform_vec4s > 4u ||
+        pipeline->fragment_uniform_vec4s > 4u)
         return -2;
     if ((reflection->vertex_app_ubo_count == 0u) !=
             (draw->vertex_default_ubo_gpu_va == 0u) ||
@@ -754,8 +755,11 @@ int adreno_x1_85_3d_validate_draw(const adreno_x1_85_3d_draw *draw)
         !draw->vertex_buffer_gpu_va ||
         (draw->vertex_buffer_gpu_va & 7u) ||
         (draw->rectangle_list > 1u) ||
+        draw->ui_geometry > 1u || draw->alpha_blend > 2u ||
         (draw->rectangle_list ? draw->vertex_count != 2u :
-         (draw->vertex_count != 3u && draw->vertex_count != 6u)) ||
+         (draw->ui_geometry ? (!draw->vertex_count || draw->vertex_count % 3u ||
+             draw->vertex_count > GPU_RENDER_MAX_UI_VERTICES) :
+          (draw->vertex_count != 3u && draw->vertex_count != 6u))) ||
         (reflection->vertex_attribute0_compmask == 0x3u &&
          (draw->vertex_buffer_bytes != draw->vertex_count * 8u ||
           draw->vertex_buffer_stride != 8u)) ||
@@ -799,6 +803,10 @@ int adreno_x1_85_3d_validate_draw(const adreno_x1_85_3d_draw *draw)
         draw->viewport_x + draw->viewport_width > draw->target->width ||
         draw->viewport_y + draw->viewport_height > draw->target->height)
         return -3;
+    if (draw->ui_geometry && (!draw->scissor.width || !draw->scissor.height ||
+        draw->scissor.x >= draw->target->width || draw->scissor.y >= draw->target->height ||
+        draw->scissor.width > draw->target->width - draw->scissor.x ||
+        draw->scissor.height > draw->target->height - draw->scissor.y)) return -3;
     minimum_bytes = (uint64_t)draw->target->stride_bytes * draw->target->height;
     if (minimum_bytes < draw->target->stride_bytes ||
         draw->target->cpu_bytes < minimum_bytes ||
@@ -1037,16 +1045,18 @@ int adreno_x1_85_3d_emit_draw_state(gpu_command_ring *ring,
      * pass.  Screen and viewport scissors do not replace this window clip:
      * leaving it inherited can retain a zero-area firmware scissor, which
      * lets CP/RB finish a draw while rasterizing zero fragments. */
-    REG(A7XX_GRAS_SC_WINDOW_SCISSOR, a7xx_pack_scissor(viewport_x, viewport_y));
+    const uint32_t scissor_x=draw->ui_geometry?draw->scissor.x:viewport_x;
+    const uint32_t scissor_y=draw->ui_geometry?draw->scissor.y:viewport_y;
+    const uint32_t scissor_w=draw->ui_geometry?draw->scissor.width:viewport_width;
+    const uint32_t scissor_h=draw->ui_geometry?draw->scissor.height:viewport_height;
+    REG(A7XX_GRAS_SC_WINDOW_SCISSOR, a7xx_pack_scissor(scissor_x, scissor_y));
     REG(A7XX_GRAS_SC_WINDOW_SCISSOR + 1u,
-        a7xx_pack_scissor(viewport_x + viewport_width - 1u,
-                          viewport_y + viewport_height - 1u));
+        a7xx_pack_scissor(scissor_x + scissor_w - 1u, scissor_y + scissor_h - 1u));
     /* Mesa's paired A7xx set_scissor() write.  It is inert for this 3D draw
      * but prevents inherited 2D/scissor state from disagreeing with GRAS. */
-    REG(A7XX_GRAS_A2D_SCISSOR, a7xx_pack_scissor(viewport_x, viewport_y));
+    REG(A7XX_GRAS_A2D_SCISSOR, a7xx_pack_scissor(scissor_x, scissor_y));
     REG(A7XX_GRAS_A2D_SCISSOR + 1u,
-        a7xx_pack_scissor(viewport_x + viewport_width - 1u,
-                          viewport_y + viewport_height - 1u));
+        a7xx_pack_scissor(scissor_x + scissor_w - 1u, scissor_y + scissor_h - 1u));
     /* Keep the first visible proof independent from the gl_VertexID
      * sideband path: Mesa reflects one vec2 position attribute and the
      * kernel supplies its fixed three-vertex buffer.  0xc6700000 is Mesa's
@@ -1114,12 +1124,19 @@ int adreno_x1_85_3d_emit_draw_state(gpu_command_ring *ring,
     /* A7xx's sysmem render-begin sequence explicitly selects the sysmem
      * clear-target mode, even though this first pipeline issues no clear. */
     REG(A7XX_RB_CLEAR_TARGET, 0u);
-    REG(A7XX_RB_MRT_CONTROL, A7XX_RB_MRT_CONTROL_REPLACE);
+    const uint32_t mrt_control = A7XX_RB_MRT_CONTROL_REPLACE | (draw->alpha_blend ? 3u : 0u);
+    /* Retained windows already accumulated coverage during rasterization.
+     * Sample their RGB with ONE, not SRC_ALPHA, to avoid double attenuation. */
+    const uint32_t mrt_blend_control = draw->alpha_blend == 2u ? 0x07010701u :
+        draw->alpha_blend ? 0x07010706u : 0x00010001u;
+    REG(A7XX_RB_MRT_CONTROL, mrt_control);
     /* fd6_emit_blend programs every attachment's factors even when blending
      * is disabled.  Explicit source-one/destination-zero ADD is the normal
      * replace path and prevents an inherited blend descriptor from discarding
      * RT0's fragment colour. */
-    REG(A7XX_RB_MRT_BLEND_CONTROL, 0x00010001u);
+    /* Mesa a6xx.xml: SRC_ALPHA=6, INV_SRC_ALPHA=7; straight RGB,
+     * source-one alpha. Keep this kernel-only and independent of artifacts. */
+    REG(A7XX_RB_MRT_BLEND_CONTROL, mrt_blend_control);
     REG(A7XX_RB_MRT_BUF_INFO, A7XX_FMT_8_8_8_8_UNORM |
         (A7XX_TILE_LINEAR << 8) | (A7XX_SWAP_WXYZ << 13));
     /* A7xx encodes both linear-MRT pitch fields in 64-byte units (the
@@ -1149,8 +1166,8 @@ int adreno_x1_85_3d_emit_draw_state(gpu_command_ring *ring,
     /* fd6_blend.cc leaves both blend-enable and independent-blend clear for
      * a single replacement MRT.  Keep the full RB sample mask, but do not
      * route the shader through an unbound independent-blend descriptor. */
-    REG(A7XX_SP_BLEND_CNTL, 0u);
-    REG(A7XX_RB_BLEND_CNTL, A7XX_RB_BLEND_CNTL_NO_BLEND);
+    REG(A7XX_SP_BLEND_CNTL, draw->alpha_blend ? 1u : 0u);
+    REG(A7XX_RB_BLEND_CNTL, A7XX_RB_BLEND_CNTL_NO_BLEND | (draw->alpha_blend ? 1u : 0u));
     REG(A7XX_SP_PS_OUTPUT_MASK, 0xfu);
     /* Depth/sample-mask/stencil outputs are absent.  A7xx uses r63.x
      * (0xfc), not zero, as the disabled register sentinel. */
@@ -1186,15 +1203,17 @@ int adreno_x1_85_3d_emit_draw_state(gpu_command_ring *ring,
      * Keeping only RB_BUFFER_CNTL outside the bunch lets an inherited
      * firmware attachment shadow a valid shader draw: RB can execute every
      * fragment yet route no colour store to RT0.  Reassert the whole one-MRT
-     * direct-sysmem contract immediately before the draw. */
+     * direct-sysmem contract immediately before the draw. Preserve the
+     * requested blend mode: forcing replace here makes transparent glyph
+     * texels overwrite the retained background with black. */
     if (a7xx_emit_reg32(ring, A7XX_RB_CNTL, 0u) != 0 ||
         a7xx_emit_reg32(ring, A7XX_RB_BUFFER_CNTL,
                          A7XX_RB_ALL_BUFFERS_SYSMEM) != 0 ||
         a7xx_emit_reg32(ring, A7XX_RB_CLEAR_TARGET, 0u) != 0 ||
         a7xx_emit_reg32(ring, A7XX_RB_MRT_CONTROL,
-                         A7XX_RB_MRT_CONTROL_REPLACE) != 0 ||
+                         mrt_control) != 0 ||
         a7xx_emit_reg32(ring, A7XX_RB_MRT_BLEND_CONTROL,
-                         0x00010001u) != 0 ||
+                         mrt_blend_control) != 0 ||
         a7xx_emit_reg32(ring, A7XX_RB_MRT_BUF_INFO,
                          A7XX_FMT_8_8_8_8_UNORM |
                          (A7XX_TILE_LINEAR << 8) |

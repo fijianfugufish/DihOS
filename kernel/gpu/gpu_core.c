@@ -106,37 +106,24 @@ static uint8_t g_mesart_3d_frame_ready;
 #define GPU_CORE_CP_COMPLETION_IOVA 0x0000000020012000ull
 #define GPU_CORE_SCANOUT_IOVA      0x0000000030000000ull
 #define GPU_CORE_MESART_GPU_VA_BASE 0x0000000040000000ull
-#define GPU_CORE_MESART_GPU_VA_END  0x0000000060000000ull
+#define GPU_CORE_MESART_GPU_VA_END  0x0000000046000000ull
 #define GPU_CORE_MESART_SHADER_POOL_IOVA 0x0000000042000000ull
 /* One slot holds a complete authenticated MIR3 source at offset zero and a
  * separately aligned executable copy at offset 128.  The extra page makes
  * the maximum accepted four-megabyte binary fit in both placements. */
 #define GPU_CORE_MESART_SHADER_SLOT_BYTES \
     (MESART_IR3_BLOB_MAX_CODE_BYTES + GPU_IOMMU_PAGE_SIZE)
-#define GPU_CORE_MESART_SHADER_SLOT_COUNT 4u
+#define GPU_CORE_MESART_SHADER_SLOT_COUNT MESART_RENDERER_MAX_SHADER_ASSETS
 #define GPU_CORE_MESART_SHADER_POOL_BYTES \
     ((uint64_t)GPU_CORE_MESART_SHADER_SLOT_COUNT * \
      GPU_CORE_MESART_SHADER_SLOT_BYTES)
-#define GPU_CORE_MESART_UNIFORM_POOL_IOVA 0x0000000043100000ull
-#define GPU_CORE_MESART_RESOURCE_STRIDE     0x400u
-#define GPU_CORE_MESART_RESOURCE_SLOTS      GPU_RENDER_MAX_BATCH_DRAWS
-#define GPU_CORE_MESART_UNIFORM_POOL_BYTES \
-    ((uint64_t)GPU_CORE_MESART_RESOURCE_STRIDE * GPU_CORE_MESART_RESOURCE_SLOTS)
-#define GPU_CORE_MESART_VERTEX_UBO_OFFSET   0u
-#define GPU_CORE_MESART_FRAGMENT_UBO_OFFSET 64u
-#define GPU_CORE_MESART_DEFAULT_UBO_BYTES   64u
-/* The initial vertex proof is deliberately kernel-owned data rather than a
- * Mesart EL0 resource.  It shares the private uniform pool only because both
- * use the same already-mapped unprivileged GPU read transaction class. */
-#define GPU_CORE_MESART_VERTEX_BUFFER_OFFSET 0x100u
-#define GPU_CORE_MESART_POSITION_BUFFER_BYTES 24u
-#define GPU_CORE_MESART_POSITION_BUFFER_STRIDE 8u
-#define GPU_CORE_MESART_TEXTURED_BUFFER_BYTES 48u
-#define GPU_CORE_MESART_TEXTURED_QUAD_BUFFER_BYTES 96u
-#define GPU_CORE_MESART_TEXTURED_BUFFER_STRIDE 16u
-#define GPU_CORE_MESART_SAMPLER_DESC_OFFSET   0x200u
-#define GPU_CORE_MESART_TEXTURE_DESC_OFFSET   0x240u
-#define GPU_CORE_MESART_TEXTURE_PIXELS_OFFSET 0x400u
+/* Eight maximum-size stages need 32 MiB plus eight alignment pages. */
+#define GPU_CORE_MESART_UNIFORM_POOL_IOVA 0x0000000044100000ull
+_Static_assert(GPU_CORE_MESART_SHADER_POOL_IOVA +
+                   GPU_CORE_MESART_SHADER_POOL_BYTES <=
+               GPU_CORE_MESART_UNIFORM_POOL_IOVA,
+               "Mesart shader and uniform GPU apertures must not overlap");
+#include "gpu_core_resources.h"
 #define GPU_CORE_MESART_TEXTURE_WIDTH         16u
 #define GPU_CORE_MESART_TEXTURE_HEIGHT        16u
 #define GPU_CORE_MESART_TEXTURE_PITCH         64u
@@ -144,14 +131,16 @@ static uint8_t g_mesart_3d_frame_ready;
 /* 0x60000000 belongs to the GMU's fixed dummy/HFI/log aperture.  Mapping
  * render surface slot zero there let the later GMU dummy page silently
  * replace the desktop texture's first leaf with a privileged mapping. */
-#define GPU_CORE_RENDER_SURFACE_VA_BASE 0x0000000070000000ull
-#define GPU_CORE_RENDER_SURFACE_SLOT_BYTES GPU_RENDER_MAX_SURFACE_BYTES
-#define GPU_CORE_RENDER_SURFACE_VA_END \
-    (GPU_CORE_RENDER_SURFACE_VA_BASE + \
-     (uint64_t)GPU_RENDER_MAX_SURFACES * GPU_CORE_RENDER_SURFACE_SLOT_BYTES)
-_Static_assert(GPU_CORE_RENDER_SURFACE_VA_BASE >=
-               GPU_GMU_DEBUG_IOVA + GPU_GMU_DEBUG_BYTES,
-               "render surfaces must not overlap GMU fixed IOVAs");
+#include "gpu_core_surface_aperture.h"
+_Static_assert(GPU_CORE_SURFACE_LOW_BASE >= GPU_CORE_MESART_GPU_VA_END &&
+               GPU_CORE_MESART_UNIFORM_POOL_IOVA+GPU_CORE_MESART_UNIFORM_POOL_BYTES<=GPU_CORE_SURFACE_LOW_BASE &&
+               MESART_RENDERER_COMMAND_BUFFER_GPU_VA>=GPU_CORE_MESART_UNIFORM_POOL_IOVA+GPU_CORE_MESART_UNIFORM_POOL_BYTES &&
+               MESART_RENDERER_COMMAND_BUFFER_GPU_VA+MESART_RENDERER_COMMAND_BUFFER_BYTES<=GPU_CORE_SURFACE_LOW_BASE &&
+               GPU_CORE_SURFACE_LOW_END<=GPU_GMU_DUMMY_IOVA &&
+               GPU_CORE_SURFACE_HIGH_BASE>=GPU_GMU_DEBUG_IOVA+GPU_GMU_DEBUG_BYTES,
+               "surface banks must exclude shader/uniform and GMU apertures");
+_Static_assert(GPU_CORE_SURFACE_MAPPED_SLOTS >= 4u+(GPU_RENDER_MAX_BATCH_DRAWS-1u)+4u,
+               "surface banks must fit frame targets, windows and atlases");
 
 /* A6xx/A7xx texture-descriptor fields from Mesa's vendored
  * a6xx_descriptors.xml.  Keep the packers next to the one kernel-owned
@@ -175,6 +164,7 @@ _Static_assert(GPU_CORE_RENDER_SURFACE_VA_BASE >=
 #define A7XX_TEX_X                    0u
 #define A7XX_TEX_Y                    1u
 #define A7XX_TEX_Z                    2u
+#define A7XX_TEX_W                    3u
 #define A7XX_TEX_ONE                  5u
 #define A7XX_TEX_FMT_8_8_8_8_UNORM  0x30u
 #define A7XX_TEX_SWAP_WXYZ            1u
@@ -694,12 +684,11 @@ static int map_staged_firmware(void)
     {
         gpu_buffer *surface = 0;
         int surface_rc = gpu_render_backend_surface_slot(slot, &surface);
-        uint64_t surface_iova = GPU_CORE_RENDER_SURFACE_VA_BASE +
-            (uint64_t)slot * GPU_CORE_RENDER_SURFACE_SLOT_BYTES;
+        uint64_t surface_iova=0u;
 
         if (surface_rc > 0)
             continue;
-        if (surface_rc < 0 || !surface || surface->iova ||
+        if (surface_rc < 0 || !surface || surface->iova || gpu_core_surface_iova(slot,&surface_iova) ||
             surface->size_bytes > GPU_CORE_RENDER_SURFACE_SLOT_BYTES ||
             gpu_iommu_map_buffer_with_attributes(&g_iommu_domain, surface,
                                                   surface_iova, 0u) != 0)
@@ -1770,85 +1759,7 @@ static int gpu_core_mesart_configure_vertex_buffer(
  * proves Mesa's default-UBO ABI without giving an EL0 process a descriptor or
  * a GPU address.  The eventual driver-neutral resource API will replace
  * these literals with validated kernel-side parameter blocks. */
-static int gpu_core_mesart_configure_default_uniforms(
-    const mesart_renderer_graphics_pipeline *pipeline,
-    adreno_x1_85_3d_draw *draw, uint32_t write_values,
-    uint32_t identity_transform, uint32_t resource_slot)
-{
-    const mesart_pipeline_header *reflection;
-    uint32_t *words;
-    uint64_t resource_offset = (uint64_t)resource_slot *
-                               GPU_CORE_MESART_RESOURCE_STRIDE;
-
-    if (!pipeline || !draw)
-        return -1;
-    reflection = &pipeline->reflection;
-    if (reflection->vertex_app_ubo_count > 1u ||
-        reflection->fragment_app_ubo_count > 1u)
-        return -2;
-    if (!reflection->vertex_app_ubo_count &&
-        !reflection->fragment_app_ubo_count)
-        return 0;
-    if (!g_mesart_uniform_pool.cpu ||
-        g_mesart_uniform_pool.iova != GPU_CORE_MESART_UNIFORM_POOL_IOVA ||
-        g_mesart_uniform_pool.size_bytes != GPU_CORE_MESART_UNIFORM_POOL_BYTES ||
-        resource_slot >= GPU_CORE_MESART_RESOURCE_SLOTS ||
-        resource_offset + GPU_CORE_MESART_FRAGMENT_UBO_OFFSET +
-            GPU_CORE_MESART_DEFAULT_UBO_BYTES >
-                g_mesart_uniform_pool.size_bytes)
-        return -3;
-    if (reflection->vertex_app_ubo_count)
-    {
-        draw->vertex_default_ubo_gpu_va =
-            GPU_CORE_MESART_UNIFORM_POOL_IOVA + resource_offset +
-            GPU_CORE_MESART_VERTEX_UBO_OFFSET;
-        draw->vertex_default_ubo_bytes = GPU_CORE_MESART_DEFAULT_UBO_BYTES;
-        draw->vertex_default_ubo_values =
-            (const uint32_t *)((const uint8_t *)g_mesart_uniform_pool.cpu + resource_offset +
-                               GPU_CORE_MESART_VERTEX_UBO_OFFSET);
-    }
-    if (reflection->fragment_app_ubo_count)
-    {
-        draw->fragment_default_ubo_gpu_va =
-            GPU_CORE_MESART_UNIFORM_POOL_IOVA + resource_offset +
-            GPU_CORE_MESART_FRAGMENT_UBO_OFFSET;
-        draw->fragment_default_ubo_bytes = GPU_CORE_MESART_DEFAULT_UBO_BYTES;
-        draw->fragment_default_ubo_values =
-            (const uint32_t *)((const uint8_t *)g_mesart_uniform_pool.cpu + resource_offset +
-                               GPU_CORE_MESART_FRAGMENT_UBO_OFFSET);
-    }
-    if (!write_values)
-        return 0;
-
-    words = (uint32_t *)((uint8_t *)g_mesart_uniform_pool.cpu + resource_offset);
-    for (uint32_t i = 0u; i < GPU_CORE_MESART_DEFAULT_UBO_BYTES / 4u; ++i)
-        words[i] = 0u;
-    uint32_t *fragment_words =
-        (uint32_t *)((uint8_t *)g_mesart_uniform_pool.cpu + resource_offset +
-                     GPU_CORE_MESART_FRAGMENT_UBO_OFFSET);
-    for (uint32_t i = 0u; i < GPU_CORE_MESART_DEFAULT_UBO_BYTES / 4u; ++i)
-        fragment_words[i] = 0u;
-    /* vec2 u_translation = (0.25, -0.125), leaving a visibly shifted
-     * triangle; vec4 u_colour = unmistakable orange against the teal seed.
-     * Values are exact IEEE
-     * literals so the host compiler is never asked to encode test data. */
-    /* Full-target compositor geometry is already transformed by its
-     * viewport.  Applying the standalone test's translation as well pushes
-     * the right edge outside the render target and enters X1-85's currently
-     * unsupported clipping path. */
-    words[0] = identity_transform ? 0u : 0x3e800000u;
-    words[1] = identity_transform ? 0u : 0xbe000000u;
-    words[2] = 0u;
-    words[3] = 0u;
-    fragment_words[0] = 0x3f800000u;
-    fragment_words[1] = pipeline->fragment_texture_count ? 0x3f800000u : 0x3e19999au;
-    fragment_words[2] = pipeline->fragment_texture_count ? 0x3f800000u : 0x3ca3d70au;
-    fragment_words[3] = 0x3f800000u;
-    asm_dma_clean_range((uint8_t *)g_mesart_uniform_pool.cpu + resource_offset,
-                        GPU_CORE_MESART_FRAGMENT_UBO_OFFSET +
-                            GPU_CORE_MESART_DEFAULT_UBO_BYTES);
-    return 0;
-}
+#include "gpu_core_uniforms.inc"
 
 static int gpu_core_mesart_configure_checker_texture(
     const mesart_renderer_graphics_pipeline *pipeline,
@@ -1922,6 +1833,19 @@ static int gpu_core_mesart_configure_checker_texture(
     return 0;
 }
 
+int gpu_core_release_render_surface(gpu_render_surface_handle surface)
+{
+    gpu_render_target target;gpu_buffer *buffer=0;
+    if(g_mesart_3d_inflight.active||g_scheduler.job_count ||
+        gpu_render_surface_target(surface,&target) ||
+        gpu_render_backend_surface_backing(&target,&buffer) || !buffer)return -1;
+    if(!buffer->iova)return 0;
+    if(gpu_iommu_unmap_buffer(&g_iommu_domain,buffer))return -2;
+    gpu_iommu_domain_prepare_for_device(&g_iommu_domain);
+    if(gpu_smmuv2_invalidate_context(&g_gpu_smmu_window,&g_gpu_smmu_caps,g_gpu_smmu_context_bank))return -3;
+    buffer->iova=0u;return 0;
+}
+
 static int gpu_core_render_texture_iova(const gpu_render_texture *texture,
                                         uint64_t *out_gpu_va)
 {
@@ -1962,7 +1886,8 @@ static int gpu_core_mesart_configure_texture(
 
     if (!pipeline || !source || !draw ||
         pipeline->fragment_texture_count != 1u ||
-        source->format != GPU_RENDER_FORMAT_BGRX8888 ||
+        (source->format != GPU_RENDER_FORMAT_BGRX8888 &&
+         source->format != GPU_RENDER_FORMAT_ARGB8888) ||
         resource_slot >= GPU_CORE_MESART_RESOURCE_SLOTS ||
         resource_offset + GPU_CORE_MESART_TEXTURE_DESC_OFFSET + 64u >
             g_mesart_uniform_pool.size_bytes ||
@@ -2046,13 +1971,15 @@ static int gpu_core_mesart_configure_texture(
     for (uint32_t i = 0u; i < 16u; ++i)
         texture[i] = 0u;
     sampler[0] = (1u << 5) | (1u << 8) | (1u << 11);
+    if (source->sample_mode == GPU_RENDER_SAMPLE_BILINEAR)
+        sampler[0] |= (1u << 1) | (1u << 3); /* A6XX_TEX_LINEAR, XY_MAG and XY_MIN */
     sampler[1] = 1u << 6;
     /* PIPE_FORMAT_B8G8R8X8_UNORM on a linear A7xx image. Mesa selects WXYZ
      * byte swap and forces the absent alpha channel to one. */
     texture[0] = A7XX_TEX_SWIZ_X(A7XX_TEX_X) |
                  A7XX_TEX_SWIZ_Y(A7XX_TEX_Y) |
                  A7XX_TEX_SWIZ_Z(A7XX_TEX_Z) |
-                 A7XX_TEX_SWIZ_W(A7XX_TEX_ONE) |
+                 A7XX_TEX_SWIZ_W((source->format == GPU_RENDER_FORMAT_ARGB8888 || source->window_alpha) ? A7XX_TEX_W : A7XX_TEX_ONE) |
                  A7XX_TEX_FORMAT(A7XX_TEX_FMT_8_8_8_8_UNORM) |
                  A7XX_TEX_SWAP(A7XX_TEX_SWAP_WXYZ);
     texture[1] = A7XX_TEX_WIDTH(descriptor_width) |
@@ -2135,10 +2062,7 @@ int gpu_core_render_target_iova(const gpu_render_target *target,
         !surface_buffer->phys || !surface_buffer->size_bytes ||
         surface_buffer->size_bytes > GPU_CORE_RENDER_SURFACE_SLOT_BYTES)
         return -3;
-    gpu_va = GPU_CORE_RENDER_SURFACE_VA_BASE +
-             (uint64_t)target->surface.slot * GPU_CORE_RENDER_SURFACE_SLOT_BYTES;
-    if (gpu_va < GPU_CORE_RENDER_SURFACE_VA_BASE ||
-        gpu_va >= GPU_CORE_RENDER_SURFACE_VA_END)
+    if (gpu_core_surface_iova(target->surface.slot,&gpu_va)!=0)
         return -4;
     if (surface_buffer->iova)
     {
@@ -2204,7 +2128,8 @@ int gpu_core_mesart_3d_preflight(
     if (gpu_core_mesart_configure_vertex_buffer(pipeline, &draw, 0u, 0u, 0,
                                                  0u, 0u, 0u) != 0)
         return -2;
-    if (gpu_core_mesart_configure_default_uniforms(pipeline, &draw, 0u, 0u, 0u) != 0)
+    if (gpu_core_mesart_configure_default_uniforms(
+            pipeline, &draw, 0u, 0u, 0u, 0, 0u, 0, 0u) != 0)
         return -3;
     if (gpu_core_mesart_configure_checker_texture(pipeline, &draw, 0u) != 0)
         return -4;
@@ -2314,7 +2239,8 @@ int gpu_core_mesart_3d_kick(
     if (gpu_core_mesart_configure_vertex_buffer(pipeline, &draw, 1u, 0u, 0,
                                                  0u, 0u, 0u) != 0)
         return -2;
-    if (gpu_core_mesart_configure_default_uniforms(pipeline, &draw, 1u, 0u, 0u) != 0)
+    if (gpu_core_mesart_configure_default_uniforms(
+            pipeline, &draw, 1u, 0u, 0u, 0, 0u, 0, 0u) != 0)
         return -3;
     if (gpu_core_mesart_configure_checker_texture(pipeline, &draw, 1u) != 0)
         return -3;
@@ -2676,8 +2602,15 @@ static int gpu_core_compositor_present_layers_kick(
     for (uint32_t i = 0u; i < layer_count; ++i)
     {
         const gpu_render_texture *layer_source = layers[i].source;
+        const mesart_renderer_graphics_pipeline *draw_pipeline=layers[i].pipeline?layers[i].pipeline:pipeline;
         const gpu_render_rect *source_rect = &layers[i].source_rect;
         const gpu_render_rect *destination_rect = &layers[i].destination_rect;
+        if (layers[i].vertices) {
+            if (!layers[i].vertex_count || layers[i].vertex_count>GPU_RENDER_MAX_UI_VERTICES ||
+                layers[i].vertex_count%3u || draw_pipeline->fragment_texture_count>1u ||
+                (draw_pipeline->fragment_texture_count && !layer_source)) return -1;
+            continue;
+        }
         if (!layer_source || !source_rect->width || !source_rect->height ||
             !destination_rect->width || !destination_rect->height ||
             source_rect->x >= layer_source->width ||
@@ -2728,8 +2661,9 @@ static int gpu_core_compositor_present_layers_kick(
     for (uint32_t i = 0u; i < layer_count; ++i)
     {
         const gpu_render_texture *layer_source = layers[i].source;
+        const mesart_renderer_graphics_pipeline *draw_pipeline=layers[i].pipeline?layers[i].pipeline:pipeline;
         draws[i] = (adreno_x1_85_3d_draw){
-            .pipeline = pipeline,
+            .pipeline = draw_pipeline,
             .target = target,
             .target_gpu_va = target_iova,
             .vertex_count = 6u,
@@ -2738,17 +2672,41 @@ static int gpu_core_compositor_present_layers_kick(
             .viewport_width = layers[i].destination_rect.width,
             .viewport_height = layers[i].destination_rect.height,
             .expand_safe_viewport = 1u,
+            .ui_geometry = layers[i].vertices != 0,
+            .alpha_blend = layers[i].alpha_blend,
+            .scissor = layers[i].scissor,
         };
+        if (layers[i].vertices) {
+            draws[i].vertex_count=layers[i].vertex_count;
+            draws[i].viewport_x=draws[i].viewport_y=0u;
+            draws[i].viewport_width=target->width;draws[i].viewport_height=target->height;
+        }
         if (gpu_core_mesart_configure_vertex_buffer(
-                pipeline, &draws[i], 1u, 4u, &layers[i].source_rect,
-                layer_source->width, layer_source->height, i) != 0 ||
+                draw_pipeline, &draws[i], layers[i].vertices?0u:1u, 4u, &layers[i].source_rect,
+                layer_source?layer_source->width:0u, layer_source?layer_source->height:0u, i) != 0 ||
             gpu_core_mesart_configure_default_uniforms(
-                pipeline, &draws[i], 1u, 1u, i) != 0 ||
-            gpu_core_mesart_configure_texture(
-                pipeline, layer_source, &draws[i], diagnostic_probe,
-                &layers[i].source_rect, i) != 0 ||
+                draw_pipeline, &draws[i], 1u, 1u, i,
+                layers[i].vertex_uniform_vec4s,
+                layers[i].vertex_uniform_count,
+                layers[i].fragment_uniform_vec4s,
+                layers[i].fragment_uniform_count) != 0 ||
+            (draw_pipeline->fragment_texture_count && gpu_core_mesart_configure_texture(
+                draw_pipeline, layer_source, &draws[i], diagnostic_probe,
+                &layers[i].source_rect, i) != 0) ||
             adreno_x1_85_3d_validate_draw(&draws[i]) != 0)
             return -2;
+        if (layers[i].vertices) {
+            float *output=(float *)((uint8_t *)g_mesart_uniform_pool.cpu+
+                (uint64_t)i*GPU_CORE_MESART_RESOURCE_STRIDE+GPU_CORE_MESART_VERTEX_BUFFER_OFFSET);
+            uint32_t stride=draws[i].vertex_buffer_stride/4u;
+            for(uint32_t v=0u;v<layers[i].vertex_count;++v) {
+                const gpu_render_ui_vertex *input=&layers[i].vertices[v];
+                output[v*stride]=(input->x/(float)target->width*2.0f-1.0f)*0.65f;
+                output[v*stride+1u]=(input->y/(float)target->height*2.0f-1.0f)*0.65f;
+                if(stride==4u){output[v*stride+2u]=input->u;output[v*stride+3u]=input->v;}
+            }
+            asm_dma_clean_range(output,draws[i].vertex_buffer_bytes);
+        }
     }
     {
         uint32_t trust = 0u;
@@ -2931,10 +2889,10 @@ static int gpu_core_compositor_present_layers_kick(
     for (uint32_t i = 0u; i < 9u; ++i)
         g_mesart_3d_inflight.completion_markers[i] = markers[i];
     g_mesart_3d_inflight.source_first_expected =
-        *(const uint32_t *)source->cpu_pixels;
+        source ? *(const uint32_t *)source->cpu_pixels : 0u;
     g_mesart_3d_inflight.source_last_expected =
-        *(const uint32_t *)((const uint8_t *)source->cpu_pixels +
-            (uint64_t)source->stride_bytes * source->height - 4u);
+        source ? *(const uint32_t *)((const uint8_t *)source->cpu_pixels +
+            (uint64_t)source->stride_bytes * source->height - 4u) : 0u;
     {
         const uint32_t *descriptor = (const uint32_t *)
             ((const uint8_t *)g_mesart_uniform_pool.cpu +
@@ -2973,7 +2931,8 @@ int gpu_core_compositor_present_kick(
 
     if (!source || !source_rect || !destination_rect || triangle_half > 3u)
         return -1;
-    layer = (gpu_core_compositor_layer){source, *source_rect, *destination_rect};
+    layer = (gpu_core_compositor_layer){
+        .source=source,.source_rect=*source_rect,.destination_rect=*destination_rect};
     return gpu_core_compositor_present_layers_kick(
         pipeline, &layer, 1u, target, diagnostic_probe, out_fence);
 }
@@ -3152,6 +3111,18 @@ static int gpu_core_mesart_3d_fail(int rc)
                 terminal_print_inline_hex64(leaf);
             else
                 terminal_print("unmapped");
+            for(uint32_t slot=0;slot<GPU_RENDER_MAX_SURFACES;++slot) {
+                gpu_buffer *owner=0;
+                if(gpu_render_backend_surface_slot(slot,&owner)==0 && owner && owner->iova &&
+                    render_fault.fault_address>=owner->iova &&
+                    render_fault.fault_address-owner->iova<owner->size_bytes) {
+                    terminal_print(" fault surface slot/IOVA/PA/bytes=");
+                    terminal_print_inline_hex32(slot);
+                    terminal_print_inline_hex64(owner->iova);
+                    terminal_print_inline_hex64(owner->phys);
+                    terminal_print_inline_hex64(owner->size_bytes);
+                }
+            }
         }
         else
             terminal_print(" (no active context fault; FAR/FSYNR stale)");
@@ -3162,6 +3133,7 @@ static int gpu_core_mesart_3d_fail(int rc)
         terminal_print_inline_hex64(global_fault.gfsr);
     }
     terminal_print("");
+    gpu_smmuv2_log_render_binding();
     g_mesart_3d_inflight = (gpu_core_mesart_3d_inflight){0};
     (void)gpu_gmu_gen7_release_gpu(&g_gpu_gmu_window);
     g_runtime_gx_lease_held = 0u;
@@ -3607,7 +3579,8 @@ int gpu_core_mesart_3d_submit(
 
     if (out_fence)
         *out_fence = 0u;
-    if (!out_fence || (rc = gpu_core_mesart_3d_kick(pipeline, &fence)) != 0)
+    if(!out_fence)return -1;
+    if ((rc = gpu_core_mesart_3d_kick(pipeline, &fence)) != 0)
         return rc;
     for (uint32_t poll = 0u; poll < 100000u; ++poll)
     {

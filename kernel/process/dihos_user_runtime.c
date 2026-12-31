@@ -1,4 +1,5 @@
 #include "process/dihos_user_runtime.h"
+#include "system/ui_theme.h"
 #include "process/dihos_user_elf.h"
 #include "process/dihos_user_sacx.h"
 #include "process/dihos_user_memory.h"
@@ -41,6 +42,7 @@ typedef struct user_thread {
 } user_thread;
 typedef struct user_slot {
     dihos_user_task_info info;
+    uint32_t theme_app;
     aarch64_user_vm vm;
     user_thread threads[USER_THREADS];
     void *code,*stack;
@@ -294,6 +296,11 @@ static int runtime_step(uint32_t quantum_us){
             }else if(reply.action==DIHOS_SACX_THREAD)reply.result=thread_service(s,selected,operation,arguments,dihos_time_monotonic_ms());
             else if(reply.action==DIHOS_SACX_IDENTITY)
                 reply.result=((uint64_t)s->info.handle.generation<<8)|(s->info.handle.slot+1u);
+            else if (reply.action == DIHOS_SACX_THEME) {
+                sacx_theme snapshot;
+                ui_theme_get(s->theme_app, &snapshot);
+                reply.result = aarch64_user_vm_copy_out(&s->vm, arguments[0], &snapshot, sizeof(snapshot));
+            }
             else if(reply.action==DIHOS_SACX_RESOURCES)reply.result=resource_snapshot(s,thread,arguments[0]);
             else if(reply.action==DIHOS_SACX_NETWORK)reply.result=dihos_user_network_call?
                 dihos_user_network_call(&s->vm,((uint64_t)s->info.handle.generation<<8)|(s->info.handle.slot+1u),operation,arguments):-38;
@@ -380,6 +387,24 @@ uint32_t dihos_user_runtime_snapshot(dihos_user_task_info *out,uint32_t capacity
     for(unsigned i=0;i<DIHOS_USER_TASKS && count<capacity;++i)if(slots[i].info.state)out[count++]=slots[i].info;
     return count;
 }
+uint32_t dihos_user_runtime_app_key(uint64_t owner)
+{
+    uint32_t index = (uint32_t)(owner & 255u) - 1u;
+    if (index >= DIHOS_USER_TASKS || !(owner >> 8) ||
+        slots[index].info.handle.generation != (owner >> 8))
+        return 0;
+    return slots[index].theme_app;
+}
+
+void dihos_user_runtime_set_name(dihos_process_handle handle,const char *name){
+    if(!name || handle.slot>=DIHOS_USER_TASKS || !handle.generation)return;
+    dihos_user_task_info *info=&slots[handle.slot].info;
+    if(info->handle.generation!=handle.generation)return;
+    slots[handle.slot].theme_app = ui_theme_key(name);
+    unsigned i=0;
+    for(;i+1<sizeof(info->name) && name[i];++i)info->name[i]=name[i];
+    info->name[i]=0;
+}
 #else
 int dihos_user_spawn_owned_browser_elf(void *data,uint64_t bytes,uint64_t pages,dihos_process_handle *out){(void)data;(void)bytes;(void)pages;(void)out;return -1;}
 int dihos_user_spawn_owned_elf_with_grants(void *data,uint64_t bytes,uint64_t pages,uint64_t grants,dihos_process_handle *out){(void)data;(void)bytes;(void)pages;(void)grants;(void)out;return -1;}
@@ -394,4 +419,6 @@ int dihos_user_runtime_set_interactive(dihos_process_handle h,uint32_t us){(void
 int dihos_user_runtime_stop(dihos_process_handle handle){(void)handle;return -1;}
 void dihos_user_runtime_stop_all(void){}
 uint32_t dihos_user_runtime_snapshot(dihos_user_task_info *out,uint32_t cap){(void)out;(void)cap;return 0;}
+uint32_t dihos_user_runtime_app_key(uint64_t owner){(void)owner;return 0;}
+void dihos_user_runtime_set_name(dihos_process_handle h,const char *name){(void)h;(void)name;}
 #endif

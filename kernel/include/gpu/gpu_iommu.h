@@ -14,9 +14,9 @@
  * L3 tables by itself.  Firmware, rings, scanout, render surfaces and the
  * two private, aligned shader pages need additional leaves in the same
  * domain.  Keep this a finite kernel-owned budget, but leave enough entries
- * for the complete boot-time layout rather than failing shader admission
- * when the 65th table is allocated. */
-#define GPU_IOMMU_MAX_TABLES      128u
+ * for the complete layout, seven window reservations and four boot atlases.
+ * The 512-table bound costs at most 2 MiB of page-table storage. */
+#define GPU_IOMMU_MAX_TABLES      512u
 #define GPU_IOMMU_MIN_VA_BITS     39u
 #define GPU_IOMMU_MAX_VA_BITS     48u
 #define GPU_IOMMU_MAX_ENDPOINTS   4u
@@ -87,6 +87,9 @@ int gpu_iommu_map_buffer_with_attributes(gpu_iommu_domain *domain,
 
 /* Cleans all page-table memory after mapping changes; still no hardware I/O. */
 void gpu_iommu_domain_prepare_for_device(const gpu_iommu_domain *domain);
+/* Removes only leaves owned by this exact buffer. Caller must quiesce DMA,
+ * publish page tables and invalidate the hardware context before freeing it. */
+int gpu_iommu_unmap_buffer(gpu_iommu_domain *domain,gpu_buffer *buffer);
 
 /* Read-only CPU walk of one stage-1 leaf for fault diagnosis.  The returned
  * descriptor is the software copy, not proof of what a GPU TLB cached. */

@@ -3,6 +3,7 @@
 #include "memory/pmem.h"
 #include "kwrappers/kfile.h"
 #include "kwrappers/ktext.h"
+#include "kwrappers/kemoji_font.h"
 #include "kwrappers/kimg.h"
 #include "kwrappers/kgfx.h"
 #include "kwrappers/colors.h"
@@ -19,6 +20,7 @@
 #include "system/cpu_info.h"
 #include "process/dihos_user_runtime.h"
 #include "process/dihos_user_loader.h"
+#include "process/dihos_process_report.h"
 #include "system/smp.h"
 #include "system/kwork.h"
 #include "system/ksystem_font.h"
@@ -45,6 +47,7 @@
 #include "gpu/adreno_x1_85.h"
 #include "gpu/gpu_core.h"
 #include "gpu/gpu_compositor.h"
+#include "kwrappers/krenderbench.h"
 #include "pci/pci_ecam_lookup.h"
 #include "pci/pci_ecam_map_plan.h"
 #include "memory/mmio_map.h"
@@ -62,6 +65,18 @@ extern int usbdisk_bind_and_enumerate_multi(const uint64_t *xhci_mmio_hints,
                                             uint32_t hint_count,
                                             uint64_t acpi_rsdp_hint);
 extern blockdev_t g_usb_bd;
+
+static void boot_ms(const char *label,uint64_t value)
+{
+    char digits[24],*p=digits+sizeof digits;
+    *--p=0;
+    do{*--p='0'+value%10;value/=10;}while(value);
+    terminal_print(label);terminal_print_inline(p);terminal_print_inline(" ms");
+}
+static void boot_elapsed(const char *label,uint64_t start)
+{
+    boot_ms(label,dihos_time_monotonic_ms()-start);
+}
 extern uint32_t usbdisk_get_lba_offset_lo(void);
 
 extern void usbh_dbg_dot(int n, unsigned int rgb);
@@ -244,6 +259,7 @@ void kmain(boot_info *bi)
     }
 
     int usb_ok = -1;
+    uint64_t storage_start=dihos_time_monotonic_ms();
     int mounted = 0;
     blockdev_t hyperv_bd = (blockdev_t){0};
     blockdev_t boot_volume_bd = (blockdev_t){0};
@@ -321,6 +337,7 @@ void kmain(boot_info *bi)
         (void)kgfx_init(bi);
         kgfx_set_coherent_cpu_present(1);
     }
+    uint64_t storage_ms=dihos_time_monotonic_ms()-storage_start;
     // Prepare backbuffer/scene after breadcrumbs (they draw to front buffer)
     if (kgfx_scene_init() != 0)
     {
@@ -335,6 +352,8 @@ void kmain(boot_info *bi)
 #if defined(DIHOS_ARCH_AARCH64) || defined(KERNEL_ARCH_AA64) || defined(__aarch64__) || defined(__arm64__) || defined(_M_ARM64)
     (void)kgfx_gpu_backbuffer_prepare();
     (void)gpu_compositor_prepare_target();
+    if(!hyperv_present && kgfx_gpu_ui_prepare_resources()!=0)
+        terminal_warn("GPU UI boot storage unavailable; CPU window painting retained");
 #endif
     kearly_console_end();
 
@@ -344,12 +363,14 @@ void kmain(boot_info *bi)
     uint32_t font_blob_sz = 0;
     kfont *font = have_fallback_font ? &fallback_font : 0;
     int have_disk_font = 0;
+    uint64_t font_start=dihos_time_monotonic_ms();
     if (mounted &&
         ksystem_font_load_system_file("0:/OS/System/Fonts/Solarize.psf", &disk_font, &font_blob, &font_blob_sz) == 0)
     {
         font = &disk_font;
         have_disk_font = 1;
     }
+    uint64_t font_ms=dihos_time_monotonic_ms()-font_start;
     kui_set_font(font);
 #if defined(DIHOS_ARCH_AARCH64) || defined(KERNEL_ARCH_AA64) || defined(__aarch64__) || defined(__arm64__) || defined(_M_ARM64)
     asm_aa64_panic_renderer_init(font);
@@ -358,6 +379,9 @@ void kmain(boot_info *bi)
     sacx_runtime_init(font);
 
     terminal_initialize(font);
+    boot_ms("boot: storage discovery and mount ",storage_ms);
+    boot_ms("boot: system font ",font_ms);
+    boot_elapsed("boot: storage through terminal ",storage_start);
     terminal_print("terminal online");
     /* Reserve a shared-RAM attribute before SMP/user address spaces start.
      * Failure leaves the GPU's PAS mapper fail-closed, not using Device RAM. */
@@ -365,14 +389,16 @@ void kmain(boot_info *bi)
     /* Bring the device up and retain whether it is usable, but do not enable
      * GPU presentation yet.  KGFX must keep presenting through the CPU until
      * input and the desktop shell have produced a complete visible frame. */
+    uint64_t gpu_start=dihos_time_monotonic_ms();
     int gpu_core_ready = !hyperv_present && (gpu_core_init(bi) == 0);
+    boot_elapsed("boot: GPU core ",gpu_start);
     if (hyperv_present) terminal_print("hyperv: software compositor selected");
     if (kcrash_map_load("0:/OS/aa64/KERNEL.CRASHMAP") == 0)
         terminal_success("crash map: source locations ready");
     else
         terminal_warn("crash map: source locations unavailable");
-    /* Load and cache the panic-title emoji while storage is healthy. */
-    (void)ktext_measure_line_px(font, "\xf0\x9f\xa5\x80", 1u, 0);
+    boot_elapsed("boot: GPU and crash map ",gpu_start);
+    uint64_t drivers_start=dihos_time_monotonic_ms();
 #if defined(DIHOS_ARCH_AARCH64) || defined(KERNEL_ARCH_AA64) || defined(__aarch64__) || defined(__arm64__) || defined(_M_ARM64)
     {
         uint64_t current_el = 0u;
@@ -388,6 +414,7 @@ void kmain(boot_info *bi)
 #elif defined(DIHOS_ARCH_X64) || defined(KERNEL_ARCH_X64) || defined(__x86_64__) || defined(_M_X64)
     terminal_print("exception level: not applicable on x64");
 #endif
+    dihos_report_load_module();
     smp_init(bi ? bi->acpi_rsdp : 0u);
     kwork_init();
     if (!mounted)
@@ -447,6 +474,9 @@ void kmain(boot_info *bi)
     }
 
     kinput_init_multi(xhci_mmio_bases, xhci_mmio_count, bi->acpi_rsdp);
+    boot_elapsed("boot: CPU, network and input ",drivers_start);
+    desktop_profile_init(font,mounted && usb_ok==0 && !hyperv_present);
+    kwindow_load_bounds();
     {
         const uint64_t usb_eth_a0_mmio = 0x000000000A000000ULL;
         uint64_t usb_eth_hints[1] = {0};
@@ -491,6 +521,7 @@ void kmain(boot_info *bi)
     terminal_print("boot-ui: diagnostic scene retired");
     if (!hyperv_present) terminal_flush_log();
 
+    uint64_t apps_start=dihos_time_monotonic_ms();
     if (mounted && font)
     {
         terminal_print("boot-ui: initializing desktop applications");
@@ -518,7 +549,10 @@ void kmain(boot_info *bi)
     terminal_boot_progress("boot-ui: network initialization complete");
 
     terminal_boot_progress("boot-ui: desktop and wallpaper initialization starting");
+    boot_elapsed("boot: built-in apps and network link ",apps_start);
+    uint64_t shell_start=dihos_time_monotonic_ms();
     desktop_shell_init(font);
+    boot_elapsed("boot: shell and wallpaper ",shell_start);
     terminal_boot_progress("boot-ui: desktop and wallpaper initialization complete");
     terminal_success("desktop shell online");
     if (!hyperv_present) terminal_flush_log();
@@ -533,7 +567,10 @@ void kmain(boot_info *bi)
 
     terminal_print("boot-ui: rendering first complete desktop frame");
     if (!hyperv_present) terminal_flush_log();
+    uint64_t draw_start=dihos_time_monotonic_ms();
     kgfx_render_all(black);
+    kemoji_enable_demand_load();
+    boot_elapsed("boot: first desktop render ",draw_start);
     terminal_success("boot-ui: first complete desktop frame visible");
     if (!hyperv_present) terminal_flush_log();
 
@@ -579,16 +616,21 @@ void kmain(boot_info *bi)
 
         task_accounting_add(TASK_ACCOUNT_INPUT_UI, 1u);
         uint64_t ui_stage_started=hyperv_present ? dihos_time_monotonic_ms() : 0;
+        kinput_poll();
+        kmouse_update();
+        if(desktop_session_frame()){
+            ++frame;
+            continue;
+        }
         sacx_runtime_network_poll();
         dihos_user_runtime_service();
         dihos_user_load_poll();
-        kinput_poll();
-        kmouse_update();
         if (hyperv_present) { hyperv_timing_record(0,ui_stage_started); ui_stage_started=dihos_time_monotonic_ms(); }
-        if (!screenshot_service_update())
+        if (!screenshot_service_update() && !desktop_overview_frame())
         {
             task_accounting_add(TASK_ACCOUNT_INPUT_UI, 1u);
             kwindow_update_all();
+            desktop_shell_handle_input();
             dihos_user_window_desktop_poll();
             file_explorer_update();
             text_editor_update();
@@ -597,6 +639,7 @@ void kmain(boot_info *bi)
             desktop_shell_update();
             kbutton_update_all();
             kui_update_all();
+            krenderbench_update();
             ktextbox_update_all();
             task_accounting_add(TASK_ACCOUNT_TERMINAL, 1u);
             if (hyperv_present) { hyperv_timing_record(1,ui_stage_started); ui_stage_started=dihos_time_monotonic_ms(); }

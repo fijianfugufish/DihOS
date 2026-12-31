@@ -1944,12 +1944,91 @@ static int sacx_guard_net_response_headers_read(uint32_t request_id,uint32_t off
     if(owner){--owner->api_depth;owner->last_api="net_response_headers_read";owner->active_api=prior;}
     return result;
 }
-
+static int sacx_guard_window_set_fullscreen(uint32_t window_handle,uint32_t fullscreen) {
+    sacx_task *owner=smp_current_logical_id()==0u ? G_current_task:0;
+    const char *prior=owner ? owner->active_api:0;
+    if(owner){owner->active_api="window_set_fullscreen";++owner->api_depth;}
+    int result=sacx_api_window_set_fullscreen(window_handle,fullscreen);
+    if(owner){--owner->api_depth;owner->last_api="window_set_fullscreen";owner->active_api=prior;}
+    return result;
+}
+static int sacx_guard_window_fullscreen(uint32_t window_handle) {
+    sacx_task *owner=smp_current_logical_id()==0u ? G_current_task:0;
+    const char *prior=owner ? owner->active_api:0;
+    if(owner){owner->active_api="window_fullscreen";++owner->api_depth;}
+    int result=sacx_api_window_fullscreen(window_handle);
+    if(owner){--owner->api_depth;owner->last_api="window_fullscreen";owner->active_api=prior;}
+    return result;
+}
+static int sacx_guard_img_save_cancel(uint32_t save_id) {
+    sacx_task *owner=smp_current_logical_id()==0u ? G_current_task:0;
+    const char *prior=owner ? owner->active_api:0;
+    if(owner){owner->active_api="img_save_cancel";++owner->api_depth;}
+    int result=sacx_api_img_save_cancel(save_id);
+    if(owner){--owner->api_depth;owner->last_api="img_save_cancel";owner->active_api=prior;}
+    return result;
+}
 static int sacx_guard_terminal(uint32_t operation, sacx_terminal_io *io) {
     sacx_task *owner=smp_current_logical_id()==0u ? G_current_task:0;
     const char *prior=owner ? owner->active_api:0;
     if(owner){owner->active_api="terminal";++owner->api_depth;}
     int result=sacx_api_terminal(operation,io);
     if(owner){--owner->api_depth;owner->last_api="terminal";owner->active_api=prior;}
+    return result;
+}
+static int sacx_guard_theme_read(sacx_theme *out, uint32_t bytes) {
+    sacx_task *owner=smp_current_logical_id()==0u ? G_current_task:0;
+    const char *prior=owner ? owner->active_api:0;
+    if(owner){owner->active_api="theme_read";++owner->api_depth;}
+    int result=sacx_api_theme_read(out,bytes);
+    if(owner){--owner->api_depth;owner->last_api="theme_read";owner->active_api=prior;}
+    return result;
+}
+static int sacx_guard_button_set_theme_locks(uint32_t button_handle, uint32_t locks) {
+    sacx_task *owner=smp_current_logical_id()==0u ? G_current_task:0;
+    const char *prior=owner ? owner->active_api:0;
+    if(owner){owner->active_api="button_set_theme_locks";++owner->api_depth;}
+    int result=sacx_api_button_set_theme_locks(button_handle,locks);
+    if(owner){--owner->api_depth;owner->last_api="button_set_theme_locks";owner->active_api=prior;}
+    return result;
+}
+static int sacx_guard_notify(const char *message) {
+    sacx_task *owner=smp_current_logical_id()==0u ? G_current_task:0;
+    const char *prior=owner ? owner->active_api:0;
+    if(owner){owner->active_api="notify";++owner->api_depth;}
+    int result=sacx_api_notify(message);
+    if(owner){--owner->api_depth;owner->last_api="notify";owner->active_api=prior;}
+    return result;
+}
+static uint32_t sacx_guard_resource_size(const char *name) {
+    sacx_task *owner=smp_current_logical_id()==0u ? G_current_task:0;
+    const char *prior=owner ? owner->active_api:0;
+    if(owner){owner->active_api="resource_size";++owner->api_depth;}
+    uint32_t result=sacx_api_resource_size(name);
+    if(owner){--owner->api_depth;owner->last_api="resource_size";owner->active_api=prior;}
+    return result;
+}
+static int sacx_guard_resource_read(const char *name, uint32_t offset, void *out, uint32_t capacity) {
+    sacx_task *owner=smp_current_logical_id()==0u ? G_current_task:0;
+    const char *prior=owner ? owner->active_api:0;
+    if(owner){owner->active_api="resource_read";++owner->api_depth;}
+    int result=sacx_api_resource_read(name,offset,out,capacity);
+    if(owner){--owner->api_depth;owner->last_api="resource_read";owner->active_api=prior;}
+    return result;
+}
+static int sacx_guard_window_drop_configure(uint32_t window, uint32_t flags, const char *extensions) {
+    sacx_task *owner=smp_current_logical_id()==0u ? G_current_task:0;
+    const char *prior=owner ? owner->active_api:0;
+    if(owner){owner->active_api="window_drop_configure";++owner->api_depth;}
+    int result=sacx_api_window_drop_configure(window,flags,extensions);
+    if(owner){--owner->api_depth;owner->last_api="window_drop_configure";owner->active_api=prior;}
+    return result;
+}
+static int sacx_guard_window_drop_poll(uint32_t window, char *raw_path, uint32_t capacity) {
+    sacx_task *owner=smp_current_logical_id()==0u ? G_current_task:0;
+    const char *prior=owner ? owner->active_api:0;
+    if(owner){owner->active_api="window_drop_poll";++owner->api_depth;}
+    int result=sacx_api_window_drop_poll(window,raw_path,capacity);
+    if(owner){--owner->api_depth;owner->last_api="window_drop_poll";owner->active_api=prior;}
     return result;
 }

@@ -85,21 +85,21 @@ static kwork_job *kwork_find_locked(uint32_t job_id)
 static kwork_job *kwork_claim_job(uint32_t logical_id)
 {
     kwork_job *claimed = NULL;
+    if(!logical_id)return NULL;
+    kwork_lock();
     asm_dma_invalidate_range(G_jobs, sizeof(G_jobs));
     for (uint32_t i = 0u; i < KWORK_MAX_JOBS; ++i)
     {
         if (G_jobs[i].status == KWORK_STATUS_QUEUED &&
-            G_jobs[i].owner_core == logical_id)
-        {
-            G_jobs[i].status = KWORK_STATUS_RUNNING;
-            G_claimed_total = G_claimed_total + 1u;
-            G_last_claimed_job = G_jobs[i].id;
-            G_last_claimed_core = logical_id;
-            asm_dma_clean_range(&G_jobs[i], sizeof(G_jobs[i]));
-            claimed = &G_jobs[i];
-            break;
-        }
+            (!claimed || (int32_t)(G_jobs[i].id-claimed->id)<0))claimed=&G_jobs[i];
     }
+    if(claimed) {
+        claimed->owner_core=logical_id;
+        __atomic_store_n(&claimed->status,KWORK_STATUS_RUNNING,__ATOMIC_RELEASE);
+        ++G_claimed_total;G_last_claimed_job=claimed->id;G_last_claimed_core=logical_id;
+        asm_dma_clean_range(claimed,sizeof(*claimed));
+    }
+    kwork_unlock();
     return claimed;
 }
 
@@ -137,16 +137,20 @@ static void kwork_worker_poll(uint32_t logical_id)
         if (job->fn)
         {
             job->fn(job->ctx);
-            job->status = KWORK_STATUS_DONE;
+            kwork_lock();
             G_completed_total = G_completed_total + 1u;
-            smp_mark_job_done(logical_id);
+            __atomic_store_n(&job->status,KWORK_STATUS_DONE,__ATOMIC_RELEASE);
             asm_dma_clean_range(job, sizeof(*job));
+            kwork_unlock();
+            smp_mark_job_done(logical_id);
         }
         else
         {
-            job->status = KWORK_STATUS_FAILED;
+            kwork_lock();
             G_failed_total = G_failed_total + 1u;
+            __atomic_store_n(&job->status,KWORK_STATUS_FAILED,__ATOMIC_RELEASE);
             asm_dma_clean_range(job, sizeof(*job));
+            kwork_unlock();
         }
         smp_mark_busy(logical_id, 0u);
     }
@@ -219,11 +223,9 @@ int kwork_submit(kwork_fn fn, void *ctx, uint32_t flags, uint32_t *out_job_id)
     smp_get_snapshot(&smp);
     if ((flags & KWORK_SUBMIT_REQUIRE_REMOTE) && !smp.worker_count)
         return -3;
-    owner_core = kwork_choose_worker(&smp);
-    if (!owner_core)
-        return -3;
-
     kwork_lock();
+    owner_core = kwork_choose_worker(&smp);
+    if (!owner_core) { kwork_unlock();return -3; }
     for (uint32_t i = 0u; i < KWORK_MAX_JOBS; ++i)
     {
         if (G_jobs[i].status == KWORK_STATUS_EMPTY ||
@@ -260,6 +262,7 @@ int kwork_submit(kwork_fn fn, void *ctx, uint32_t flags, uint32_t *out_job_id)
 uint32_t kwork_status(uint32_t job_id)
 {
     uint32_t status = KWORK_STATUS_EMPTY;
+    kwork_lock();
     asm_dma_invalidate_range(G_jobs, sizeof(G_jobs));
     for (uint32_t i = 0u; i < KWORK_MAX_JOBS; ++i)
     {
@@ -270,17 +273,20 @@ uint32_t kwork_status(uint32_t job_id)
                 break;
         }
     }
-    return status;
+    kwork_unlock();return status;
 }
 
 int kwork_cancel(uint32_t job_id)
 {
     int rc = -1;
+    uint32_t claimed,last_core,quiet=0;
+    kwork_lock();
     asm_dma_invalidate_range(G_jobs, sizeof(G_jobs));
     for (uint32_t i = 0u; i < KWORK_MAX_JOBS; ++i)
     {
         if (G_jobs[i].id != job_id)
             continue;
+        quiet=G_jobs[i].flags&KWORK_SUBMIT_QUIET;
         uint32_t status = __atomic_load_n(&G_jobs[i].status, __ATOMIC_ACQUIRE);
         if (status == KWORK_STATUS_EMPTY)
             continue;
@@ -312,13 +318,15 @@ int kwork_cancel(uint32_t job_id)
         }
         break;
     }
-    if (rc == 0)
+    claimed=G_claimed_total;last_core=G_last_claimed_core;
+    kwork_unlock();
+    if (rc == 0 && !quiet)
     {
         smp_snapshot smp;
         smp_get_snapshot(&smp);
         kwork_log_uint("[K:WORK] cancel job=", job_id);
-        kwork_log_text_uint_uint("[K:WORK] cancel diag claimed=", G_claimed_total,
-                                 " last_core=", G_last_claimed_core);
+        kwork_log_text_uint_uint("[K:WORK] cancel diag claimed=", claimed,
+                                 " last_core=", last_core);
         kwork_log_text_uint_uint("[K:WORK] cancel diag poll1=", smp.core_count > 1u ? smp.cores[1].poll_ticks : 0u,
                                  " poll2=", smp.core_count > 2u ? smp.cores[2].poll_ticks : 0u);
     }
@@ -347,6 +355,7 @@ void kwork_get_stats(kwork_stats *out_stats)
     if (!out_stats)
         return;
     *out_stats = (kwork_stats){0};
+    kwork_lock();
     out_stats->initialized = G_initialized;
     out_stats->queue_capacity = KWORK_MAX_JOBS;
     out_stats->submitted_total = G_submitted_total;
@@ -359,7 +368,6 @@ void kwork_get_stats(kwork_stats *out_stats)
     out_stats->last_claimed_core = G_last_claimed_core;
     out_stats->last_cancelled_job = G_last_cancelled_job;
 
-    kwork_lock();
     for (uint32_t i = 0u; i < KWORK_MAX_JOBS; ++i)
     {
         uint32_t status = G_jobs[i].status;

@@ -5,18 +5,16 @@
 /*
  * Driver-neutral kernel rendering contract.
  *
- * This deliberately sits beside KGFX rather than replacing it.  KGFX remains
- * the always-available CPU scene rasterizer and is the only present path for
- * now.  A caller asks this dispatcher whether an accelerator can consume a
- * small, kernel-owned composition primitive; if not, it receives an explicit
- * fallback result and continues through the existing CPU path.
+ * KGFX supplies retained scene content to the UI and composition interfaces.
+ * A backend consumes bounded, kernel-owned geometry and surfaces; unsupported
+ * work returns an explicit fallback result to the always-available CPU renderer.
  *
  * No type here exposes a CP packet, GPU virtual address, physical address, or
  * vendor register.  A backend (Adreno today, another GPU later) owns those
  * details behind gpu_render_backend_ops.
  */
 
-#define GPU_RENDER_ABI_VERSION 1u
+#define GPU_RENDER_ABI_VERSION 2u
 #define GPU_RENDER_MAX_UNIFORM_VEC4S 64u
 #define GPU_RENDER_MAX_TEXTURES 8u
 #define GPU_RENDER_MAX_SURFACES 32u
@@ -32,7 +30,9 @@
 #define GPU_RENDER_CAP_ALPHA_BLEND        (1u << 4)
 #define GPU_RENDER_CAP_RECTANGLE_LIST     (1u << 5)
 #define GPU_RENDER_CAP_BATCHED_LAYERS     (1u << 6)
+#define GPU_RENDER_CAP_UI_GEOMETRY        (1u << 7)
 #define GPU_RENDER_MAX_BATCH_DRAWS 8u
+#define GPU_RENDER_MAX_UI_VERTICES 1536u
 
 typedef enum gpu_render_pixel_format
 {
@@ -54,6 +54,8 @@ typedef enum gpu_render_pipeline_kind
      * address or name from a caller. */
     GPU_RENDER_PIPELINE_COMPOSITOR_SOLID = 1,
     GPU_RENDER_PIPELINE_COMPOSITOR_TEXTURED = 2,
+    GPU_RENDER_PIPELINE_DESKTOP_RIPPLE = 3,
+    GPU_RENDER_PIPELINE_POPUP_FILTER = 4,
 } gpu_render_pipeline_kind;
 
 typedef enum gpu_render_primitive
@@ -118,6 +120,9 @@ typedef struct gpu_render_texture
      * immutable retained surface with cache-clean instructions every time it
      * is used in a composition batch. */
     uint8_t device_coherent;
+    /* A retained BGRX layer can publish premultiplied alpha in its spare byte.
+     * Keep its storage identity and GPU mapping stable across style changes. */
+    uint8_t window_alpha;
 } gpu_render_texture;
 
 typedef struct gpu_render_rect
@@ -159,6 +164,21 @@ typedef struct gpu_render_backend_info
     uint32_t capabilities;
 } gpu_render_backend_info;
 
+/* Kernel-owned immutable UI geometry. Positions are target pixel coordinates;
+ * UVs are normalized. The backend copies vertices/uniforms before returning. */
+typedef struct gpu_render_ui_vertex { float x, y, u, v; } gpu_render_ui_vertex;
+typedef struct gpu_render_ui_draw {
+    gpu_render_pipeline_kind pipeline;
+    gpu_render_rect scissor;
+    const gpu_render_ui_vertex *vertices;
+    uint32_t vertex_count;
+    float colour[4];
+    gpu_render_texture texture;
+    uint8_t alpha_blend;
+} gpu_render_ui_draw;
+typedef int (*gpu_render_backend_submit_ui_fn)(const gpu_render_target *target,
+    const gpu_render_ui_draw *draws, uint32_t count, uint64_t *out_fence);
+
 typedef int (*gpu_render_backend_submit_fn)(
     const gpu_render_submission *submission, uint64_t *out_fence);
 typedef int (*gpu_render_backend_submit_batch_fn)(
@@ -170,6 +190,8 @@ typedef struct gpu_render_backend_ops
     gpu_render_backend_info info;
     gpu_render_backend_submit_fn submit;
     gpu_render_backend_submit_batch_fn submit_batch;
+    gpu_render_backend_submit_ui_fn submit_ui;
+    int (*release_surface)(gpu_render_surface_handle surface);
 } gpu_render_backend_ops;
 
 typedef enum gpu_render_dispatch_result
@@ -196,6 +218,15 @@ void gpu_render_init(void);
  * caller to have waited for every fence returned for it. */
 int gpu_render_surface_create(const gpu_render_surface_desc *desc,
                               gpu_render_surface_handle *out_surface);
+/* Reserve backing for future dimensions while keeping the current row pitch.
+ * reserve_bytes is bounded by GPU_RENDER_MAX_SURFACE_BYTES. */
+int gpu_render_surface_create_reserved(const gpu_render_surface_desc *desc,
+    uint64_t reserve_bytes, gpu_render_surface_handle *out_surface);
+/* Caller must retire every reader/writer fence first. Changes only the view;
+ * storage, GPU mapping and handle generation stay stable. No pixel preservation
+ * across a changed pitch is promised; repaint before publishing the new view. */
+int gpu_render_surface_reconfigure(gpu_render_surface_handle surface,
+    const gpu_render_surface_desc *desc);
 /* Scanout-capable storage is physically below 4 GiB for display engines
  * whose inherited firmware pipe exposes only a 32-bit source address. */
 int gpu_render_surface_create_scanout(const gpu_render_surface_desc *desc,
@@ -221,3 +252,5 @@ int gpu_render_submit(const gpu_render_submission *submission,
  * never decomposes this into independently visible partial frames. */
 int gpu_render_submit_batch(const gpu_render_submission *submissions,
                             uint32_t count, uint64_t *out_fence);
+int gpu_render_submit_ui(const gpu_render_target *target,
+    const gpu_render_ui_draw *draws, uint32_t count, uint64_t *out_fence);

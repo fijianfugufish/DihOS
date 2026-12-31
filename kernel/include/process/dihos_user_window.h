@@ -9,6 +9,7 @@ typedef struct dihos_user_window_backend {
  int (*create)(uint64_t,const sacx_user_window_desc*,const uint32_t*);
  void (*present)(uint64_t,const uint32_t*);
  void (*destroy)(uint64_t);
+ void (*present_region)(uint64_t,const uint32_t*,const sacx_user_window_region*);
 } dihos_user_window_backend;
 int dihos_user_window_set_backend(const dihos_user_window_backend*);
 int64_t dihos_user_window_call(const aarch64_user_vm*,uint64_t,uint64_t,const uint64_t[3]);

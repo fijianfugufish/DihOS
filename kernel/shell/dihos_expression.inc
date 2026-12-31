@@ -640,6 +640,26 @@ int dihos_compute_cell(dihos_shell_session *session, const char *expression, con
     return -1;
 }
 
+// Search evaluates numeric operators only. Never resolve names or run shell commands.
+int dihos_search_arithmetic(const char *expression,char *output,uint32_t cap)
+{
+    if(!expression || !output || !cap)return -1;
+    int op=0;
+    for(unsigned i=0;expression[i];++i){
+        char c=expression[i];
+        if(i>=39)return -1;
+        if(script_is_digit(c) || c==' ' || c=='.' || c=='(' || c==')')continue;
+        if(!strchr("+-*/%^",c))return -1;
+        op=1;
+    }
+    if(!op)return -1;
+    sac_parser p={.source=expression,.at=expression};
+    sac_value v=sac_expression(&p);
+    if(p.error || (v.kind!=SAC_INT && v.kind!=SAC_FLOAT))return -1;
+    script_double_to_text(v.number,output,cap);
+    return 0;
+}
+
 int dihos_script_calculate(dihos_shell_session *session, const char *expression, char *output, uint32_t cap, uint8_t *text_result)
 {
     sac_parser p = {.runner = session->script_runner, .session = session, .source = expression, .at = expression};

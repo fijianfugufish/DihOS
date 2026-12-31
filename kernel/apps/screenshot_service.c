@@ -1,4 +1,6 @@
 #include "apps/screenshot_service.h"
+#include "apps/desktop_shell_api.h"
+#include "system/dihos_time.h"
 #include "apps/sacx_runtime.h"
 #include "kwrappers/colors.h"
 #include "kwrappers/kgfx.h"
@@ -9,8 +11,17 @@
 #include "memory/pmem.h"
 #include "system/kimage_clipboard.h"
 
-#define SCREENSHOT_APP_RAW "0:/OS/System/Programs/Image Viewer/image_viewer.sacx"
-#define SCREENSHOT_APP_FRIENDLY "/OS/System/Programs/Image Viewer/image_viewer.sacx"
+#define SCREENSHOT_APP_RAW "0:/OS/System/Programs/Dihcasso/dihcasso.sacx"
+#define SCREENSHOT_APP_FRIENDLY "/OS/System/Programs/Dihcasso/dihcasso.sacx"
+
+static int screenshot_launch_dihcasso(const kimg *image)
+{
+    KFile file={0};
+    if(kfile_open(&file,SCREENSHOT_APP_RAW,KFILE_READ)==0)
+    {kfile_close(&file);return sacx_runtime_launch_image(SCREENSHOT_APP_RAW,SCREENSHOT_APP_FRIENDLY,image,0,0);}
+    return sacx_runtime_launch_image("0:/OS/System/Programs/Image Viewer/image_viewer.sacx",
+                                    "/OS/System/Programs/Image Viewer/image_viewer.sacx",image,0,0);
+}
 
 typedef struct screenshot_state
 {
@@ -26,6 +37,8 @@ typedef struct screenshot_state
     int32_t current_x;
     int32_t current_y;
     uint8_t active;
+    uint8_t save;
+    uint8_t wait_release;
     uint8_t dragging;
     uint8_t previous_buttons;
     char size_label[48];
@@ -108,8 +121,27 @@ static void append_uint(char *dst, uint32_t cap, uint32_t value)
     dst[out] = 0;
 }
 
+#include "screenshot_save.inc"
+
+static void deliver_capture(const kimg *image)
+{
+    int copied=kimage_clipboard_set(image)==0;
+    if(G.save){
+        char path[96];
+        if(!capture_save(image,path))
+            desktop_shell_capture_result(copied?"Screenshot saved":"Saved, copy failed",path);
+        else desktop_shell_capture_result(copied?"Copied, save failed":"Capture failed",0);
+    }else if(screenshot_launch_dihcasso(image))
+        desktop_shell_capture_result(copied?"Copied, editor unavailable":"Capture failed",0);
+    else if(!copied)desktop_shell_capture_result("Clipboard unavailable",0);
+}
+
 static void selection_rect(int32_t *x, int32_t *y, uint32_t *w, uint32_t *h)
 {
+    G.start_x=capture_clamp(G.start_x,G.frozen.w);
+    G.start_y=capture_clamp(G.start_y,G.frozen.h);
+    G.current_x=capture_clamp(G.current_x,G.frozen.w);
+    G.current_y=capture_clamp(G.current_y,G.frozen.h);
     int32_t x0 = G.start_x < G.current_x ? G.start_x : G.current_x;
     int32_t y0 = G.start_y < G.current_y ? G.start_y : G.current_y;
     int32_t x1 = G.start_x > G.current_x ? G.start_x : G.current_x;
@@ -224,20 +256,19 @@ static void finish_region(int accepted)
                     for (uint32_t ix = 0u; ix < w; ++ix)
                         dst[ix] = src[ix];
                 }
-                (void)kimage_clipboard_set(&selected);
-                (void)sacx_runtime_launch_image(SCREENSHOT_APP_RAW, SCREENSHOT_APP_FRIENDLY,
-                                                &selected, 0, 0);
             }
         }
     }
 
     destroy_overlay();
     image_free(&G.frozen);
-    image_free(&selected);
     G.active = 0u;
     G.dragging = 0u;
     G.previous_buttons = 0u;
     (void)kmouse_set_cursor(G.old_cursor);
+    if(selected.px)deliver_capture(&selected);
+    else if(accepted && w>=2 && h>=2)desktop_shell_capture_result("Capture failed",0);
+    image_free(&selected);
 }
 
 static int begin_region(void)
@@ -252,7 +283,7 @@ static int begin_region(void)
         image_free(&G.frozen);
         return -1;
     }
-    kgfx_obj_ref(G.background)->z = 900;
+    kgfx_obj_ref(G.background)->z = 1100000;
     /* capture_desktop always emits fully opaque ARGB.  Let KGFX memcpy this
        frozen layer and use it to cull the live desktop below the overlay. */
     kgfx_image_set_opaque_hint(G.background, 1u);
@@ -261,6 +292,11 @@ static int begin_region(void)
     {
         G.dim[i] = kgfx_obj_add_rect(0, 0, fb->width, fb->height, 901, black, 1u);
         G.border[i] = kgfx_obj_add_rect(0, 0, 2u, 2u, 903, cyan, 1u);
+        if(G.dim[i].idx<0 || G.border[i].idx<0){
+            destroy_overlay();
+            image_free(&G.frozen);
+            return -1;
+        }
         kgfx_obj_set_parent(G.dim[i], G.background);
         kgfx_obj_set_parent(G.border[i], G.background);
         if (G.dim[i].idx >= 0)
@@ -299,14 +335,20 @@ void screenshot_service_init(const kfont *font)
 int screenshot_service_update(void)
 {
     uint8_t shift = (kinput_key_down(KEY_LSHIFT) || kinput_key_down(KEY_RSHIFT)) ? 1u : 0u;
+    if(G.wait_release){
+        G.wait_release=!!(kmouse_buttons()&3);
+        return 1;
+    }
 
     if (!G.active)
     {
         if (!kinput_key_pressed(KEY_PRINTSCREEN))
             return 0;
+        kinput_consume_key(KEY_PRINTSCREEN);
+        G.save=kinput_key_down(KEY_LCTRL) || kinput_key_down(KEY_RCTRL);
         if (shift)
         {
-            (void)begin_region();
+            if(begin_region())desktop_shell_capture_result("Capture unavailable",0);
             return G.active ? 1 : 0;
         }
         else
@@ -314,19 +356,20 @@ int screenshot_service_update(void)
             kimg capture = {0};
             if (capture_desktop(&capture) == 0)
             {
-                (void)kimage_clipboard_set(&capture);
-                (void)sacx_runtime_launch_image(SCREENSHOT_APP_RAW, SCREENSHOT_APP_FRIENDLY,
-                                                &capture, 0, 0);
+                deliver_capture(&capture);
             }
+            else desktop_shell_capture_result("Capture unavailable",0);
             image_free(&capture);
             return 0;
         }
     }
 
-    if (kinput_key_pressed(KEY_ESCAPE))
+    if (kinput_key_pressed(KEY_ESCAPE) || (kmouse_buttons()&2))
     {
+        kinput_consume_key(KEY_ESCAPE);
+        G.wait_release=!!(kmouse_buttons()&3);
         finish_region(0);
-        return 0;
+        return 1;
     }
 
     {
@@ -348,8 +391,10 @@ int screenshot_service_update(void)
         }
         if (!left && old_left && G.dragging)
         {
+            G.current_x=kmouse_x();
+            G.current_y=kmouse_y();
             finish_region(1);
-            return 0;
+            return 1;
         }
         G.previous_buttons = buttons;
     }

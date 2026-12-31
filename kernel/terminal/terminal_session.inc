@@ -68,6 +68,7 @@ int Terminal::Preferences(const char *action)
         {
             FILINFO info;
             const char *path = recordPath(historyMagic, slot);
+            if (!*path) { ok=false; continue; }
             FRESULT rc = f_stat(path, &info);
             if (rc == FR_NO_FILE || rc == FR_NO_PATH) continue;
             if (rc != FR_OK || (info.fattrib & AM_DIR) || !dihos_terminal_write_allowed(path + 2) ||
@@ -136,10 +137,13 @@ void Terminal::BeginSession()
     session_open = true;
     if (shell.settings.profile)
     {
-        if (!EnsurePromptScript() ||
-            dihos_script_load_file(&script, &shell, "0:/Documents/Terminal/profile.sac",
-                                   "/Documents/Terminal/profile.sac"))
-            Warn("Cannot load profile. Use terminal profile off and terminal save to disable it.");
+        const char *path=desktop_profile_path("0:/Documents/Terminal/profile.sac");
+        if (!*path || !EnsurePromptScript() ||
+            dihos_script_load_file(&script, &shell, path, path+2))
+        {
+            Warn("Cannot load Terminal startup script");
+            Warn(path);
+        }
         else
         {
             profile_running = true;

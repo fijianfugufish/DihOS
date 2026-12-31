@@ -1,7 +1,11 @@
 #include "apps/sacx_runtime.h"
+#include "apps/desktop_shell_api.h"
 #include "apps/sacx_api.h"
+#include "system/ui_theme.h"
 #include "apps/sacx_format.h"
-#include "apps/file_explorer_api.h"
+#include "apps/sacx_resources.hpp"
+#include "apps/file_picker.h"
+#include "sacx_drop.hpp"
 #include "asm/asm.h"
 
 #include <stddef.h>
@@ -41,18 +45,18 @@ extern const boot_info *k_bootinfo_ptr;
 void dihos_user_window_desktop_init(const kfont*);
 }
 
-#define SACX_MAX_TASKS 16u
+#define SACX_MAX_TASKS SACX_RUNTIME_TASK_CAPACITY
 #define SACX_MAX_TASK_FILES 24u
 #define SACX_MAX_TASK_DIRS 24u
 #define SACX_MAX_TASK_WINDOWS 16u
-#define SACX_MAX_TASK_BUTTONS 64u
+#define SACX_MAX_TASK_BUTTONS 192u
 #define SACX_MAX_TASK_TEXTBOXES 32u
 #define SACX_MAX_TASK_UI_VIEWS 32u
 #define SACX_MAX_TASK_UI_DROPDOWNS 32u
 #define SACX_MAX_TASK_UI_RADIOS 32u
 #define SACX_MAX_TASK_UI_TOGGLES 32u
 #define SACX_MAX_TASK_GFX_OBJECTS 512u
-#define SACX_MAX_TASK_IMAGES 128u
+#define SACX_MAX_TASK_IMAGES 256u
 #define SACX_MAX_TASK_3D_SCENES 8u
 #define SACX_MAX_TASK_3D_PLAYERS 8u
 #define SACX_MAX_TASK_WORKERS 8u
@@ -89,6 +93,7 @@ typedef struct sacx_window_slot
 {
     kwindow_handle handle;
     uint8_t used;
+    SacxDrops drops;
 } sacx_window_slot;
 
 typedef struct sacx_gfx_slot
@@ -236,6 +241,9 @@ typedef struct sacx_task
     uint8_t loaded_from_fat;
     uint8_t launch_pending,launch_cancelled;
     char launch_path[256];
+    sacx_resources::Index resources;
+    uint8_t *resource_data;
+    uint8_t theme_aware;
     uint32_t requested_cursor;
     uint64_t cursor_request_ms;
     uint8_t cursor_request_valid;
@@ -289,6 +297,7 @@ typedef struct sacx_task
 } sacx_task;
 
 static sacx_task G_tasks[SACX_MAX_TASKS];
+static uint64_t G_slow_callback_log_ms;
 static sacx_task *G_launch_active;
 static kfiber G_launch_fiber;
 static void *G_launch_stack;
@@ -1027,6 +1036,9 @@ static const char *G_known_imports[] = {
     "img_save",
     "img_save_async",
     "img_save_status",
+    "img_save_cancel",
+    "window_set_fullscreen",
+    "window_fullscreen",
     "img_save_release",
     "img_draw_text",
     "img_clipboard_set",
@@ -1270,6 +1282,8 @@ static kmouse_cursor sacx_to_mouse_cursor(uint32_t cursor)
 
 static kgfx_image_sample_mode sacx_to_sample_mode(uint32_t mode)
 {
+    if (mode == SACX_GFX_IMAGE_SAMPLE_SHARP)
+        return KGFX_IMAGE_SAMPLE_SHARP;
     if (mode == SACX_GFX_IMAGE_SAMPLE_BILINEAR)
         return KGFX_IMAGE_SAMPLE_BILINEAR;
     return KGFX_IMAGE_SAMPLE_NEAREST;
@@ -2018,6 +2032,10 @@ static void sacx_task_finish(sacx_task *task, int32_t status, const char *messag
     sacx_task_destroy_images(task);
     sacx_task_destroy_net_requests(task);
     sacx_task_destroy_memory(task);
+    if(task->resource_data){
+        pmem_free_pages(task->resource_data,(task->resources.head.bytes+4095u)/4096u);
+        task->resource_data=nullptr;
+    }
     if (!worker_active)
         sacx_task_destroy_async_image_saves(task);
 
@@ -2450,6 +2468,21 @@ static int sacx_load_image(sacx_task *task, const uint8_t *file_data, uint32_t f
         return -1;
     }
 
+    if(selected.from_fat && (((const sacx_fat_header*)file_data)->flags&sacx_resources::flag)){
+        auto &index=task->resources;
+        if(!index.load(file_size,[&](unsigned off,void *out,unsigned n){
+            if(off>file_size || n>file_size-off)return false;
+            memcpy(out,file_data+off,n);return true;
+        })){
+            terminal_warn("sacx: invalid resource index");
+            return -1;
+        }
+        // The outer CRC already covers the entire resource section.
+        task->resource_data=(uint8_t*)pmem_alloc_pages((index.head.bytes+4095u)/4096u);
+        if(!task->resource_data)return -1;
+        sacx_memcpy_cooperative(task->resource_data,file_data+index.start,index.head.bytes);
+        if(sacx_loader_checkpoint())return -1;
+    }
     rc = sacx_load_image_payload(task, selected.data, selected.size, friendly_path);
     if (rc != 0)
         terminal_warn("sacx: payload load failed");
@@ -2524,7 +2557,7 @@ static int sacx_api_set_console_visible(uint32_t visible)
     return 0;
 }
 
-static int sacx_api_dialog_begin(file_explorer_dialog_mode mode,
+static int sacx_api_dialog_begin(picker_mode mode,
                                  uint32_t owner_window_handle,
                                  const char *initial_dir,
                                  const char *suggested_name,
@@ -2537,7 +2570,7 @@ static int sacx_api_dialog_begin(file_explorer_dialog_mode mode,
         return -1;
     if (!sacx_ptr_in_image(G_current_task, (const void *)on_result))
         return -1;
-    if (file_explorer_dialog_active())
+    if (file_picker_active())
         return -1;
     if (owner_window_handle)
     {
@@ -2549,7 +2582,7 @@ static int sacx_api_dialog_begin(file_explorer_dialog_mode mode,
 
     G_current_task->dialog_callback = on_result;
     G_current_task->dialog_user = user;
-    if (file_explorer_begin_dialog_for_window(mode, owner,
+    if (file_picker_begin(mode, owner, PICK_ANY,
                                               (initial_dir && initial_dir[0]) ? initial_dir : "/",
                                               suggested_name,
                                               sacx_file_dialog_trampoline,
@@ -2567,7 +2600,7 @@ static int sacx_api_dialog_open_file(const char *initial_dir,
                                      sacx_file_dialog_fn on_result,
                                      void *user)
 {
-    return sacx_api_dialog_begin(FILE_EXPLORER_DIALOG_OPEN_FILE, 0u, initial_dir, suggested_name, on_result, user);
+    return sacx_api_dialog_begin(PICK_OPEN, 0u, initial_dir, suggested_name, on_result, user);
 }
 
 static int sacx_api_dialog_save_file(const char *initial_dir,
@@ -2575,7 +2608,7 @@ static int sacx_api_dialog_save_file(const char *initial_dir,
                                      sacx_file_dialog_fn on_result,
                                      void *user)
 {
-    return sacx_api_dialog_begin(FILE_EXPLORER_DIALOG_SAVE_FILE, 0u, initial_dir, suggested_name, on_result, user);
+    return sacx_api_dialog_begin(PICK_SAVE, 0u, initial_dir, suggested_name, on_result, user);
 }
 
 static int sacx_api_dialog_open_file_for_window(uint32_t owner_window_handle,
@@ -2584,7 +2617,7 @@ static int sacx_api_dialog_open_file_for_window(uint32_t owner_window_handle,
                                                 sacx_file_dialog_fn on_result,
                                                 void *user)
 {
-    return sacx_api_dialog_begin(FILE_EXPLORER_DIALOG_OPEN_FILE, owner_window_handle,
+    return sacx_api_dialog_begin(PICK_OPEN, owner_window_handle,
                                  initial_dir, suggested_name, on_result, user);
 }
 
@@ -2594,13 +2627,13 @@ static int sacx_api_dialog_save_file_for_window(uint32_t owner_window_handle,
                                                 sacx_file_dialog_fn on_result,
                                                 void *user)
 {
-    return sacx_api_dialog_begin(FILE_EXPLORER_DIALOG_SAVE_FILE, owner_window_handle,
+    return sacx_api_dialog_begin(PICK_SAVE, owner_window_handle,
                                  initial_dir, suggested_name, on_result, user);
 }
 
 static int sacx_api_dialog_active(void)
 {
-    return file_explorer_dialog_active();
+    return file_picker_active();
 }
 
 static int sacx_api_sched_preempt_guard_enter(void)
@@ -3173,6 +3206,12 @@ static int sacx_api_window_create_internal(int32_t x, int32_t y, uint32_t w, uin
         return -1;
 
     sacx_window_style_to_native(style, &native_style);
+    native_style.theme_app = ui_theme_key(G_current_task->launch_path);
+    native_style.inherit_theme = !style || G_current_task->theme_aware;
+    // Secondary windows and dialogs keep their requested geometry.
+    native_style.remember_bounds = 1;
+    for (unsigned i=0;i<SACX_MAX_TASK_WINDOWS;i++)
+        if(G_current_task->windows[i].used){native_style.remember_bounds=0;break;}
     hnd = kwindow_create(sacx_ui_i32(x), sacx_ui_i32(y), sacx_ui_u32(w), sacx_ui_u32(h),
                          z, G_runtime_font, title ? title : "SACX App", &native_style);
     if (hnd.idx < 0)
@@ -3186,6 +3225,7 @@ static int sacx_api_window_create_internal(int32_t x, int32_t y, uint32_t w, uin
             continue;
         G_current_task->windows[i].used = 1u;
         G_current_task->windows[i].handle = hnd;
+        G_current_task->windows[i].drops.configure(0,nullptr);
         *out_handle = i + 1u;
         (void)sacx_gfx_register_existing(G_current_task, kwindow_root(hnd), &ignored);
         return 0;
@@ -3206,12 +3246,43 @@ static int sacx_api_window_create_ex(int32_t x, int32_t y, uint32_t w, uint32_t 
     return sacx_api_window_create_internal(x, y, w, h, z, title, style, out_handle);
 }
 
+static int sacx_api_window_drop_configure(uint32_t window,uint32_t flags,const char *extensions)
+{
+    if(smp_current_logical_id()!=0)return -1;
+    auto slot=sacx_window_from_handle(G_current_task,window);
+    return slot?slot->drops.configure(flags,extensions):-1;
+}
+
+static int sacx_api_window_drop_poll(uint32_t window,char *raw_path,uint32_t capacity)
+{
+    if(smp_current_logical_id()!=0)return -1;
+    auto slot=sacx_window_from_handle(G_current_task,window);
+    return slot?slot->drops.poll(raw_path,capacity):-1;
+}
+
+extern "C" int sacx_runtime_drop(const char *raw,int x,int y,int released,int directory)
+{
+    auto target=kwindow_drop_target(x,y);
+    if(target.idx<0)return 0;
+    for(auto &task:G_tasks){
+        if(task.state!=SACX_TASK_READY && task.state!=SACX_TASK_SLEEPING)continue;
+        for(auto &slot:task.windows){
+            if(!slot.used || slot.handle.idx!=target.idx || slot.handle.generation!=target.generation)continue;
+            int result=slot.drops.offer(raw,directory!=0,released!=0);
+            if(result>0 && released)kwindow_raise(target);
+            return result;
+        }
+    }
+    return 0;
+}
+
 static int sacx_api_window_destroy(uint32_t handle)
 {
     sacx_window_slot *slot = sacx_window_from_handle(G_current_task, handle);
     if (!slot)
         return -1;
     (void)kwindow_destroy(slot->handle);
+    slot->drops.configure(0,nullptr);
     slot->used = 0u;
     slot->handle.idx = -1;
     return 0;
@@ -3235,12 +3306,25 @@ static int sacx_api_window_set_title(uint32_t handle, const char *title)
     return 0;
 }
 
+static int sacx_api_window_set_fullscreen(uint32_t handle,uint32_t fullscreen)
+{
+    sacx_window_slot *slot=sacx_window_from_handle(G_current_task,handle);
+    return slot?kwindow_set_fullscreen(slot->handle,fullscreen):-1;
+}
+static int sacx_api_window_fullscreen(uint32_t handle)
+{
+    sacx_window_slot *slot=sacx_window_from_handle(G_current_task,handle);
+    return slot?kwindow_fullscreen(slot->handle):0;
+}
+
 static int sacx_api_window_visible(uint32_t handle)
 {
     sacx_window_slot *slot = sacx_window_from_handle(G_current_task, handle);
     if (!slot)
         return 0;
-    return kwindow_visible(slot->handle);
+    // Legacy SACX apps use this as their close signal. A minimised window
+    // stays open and loses focus until the desktop restores it.
+    return kwindow_visible(slot->handle) || kwindow_minimized(slot->handle);
 }
 
 static int sacx_api_window_focused(uint32_t handle)
@@ -4238,6 +4322,8 @@ static int sacx_api_button_add_rect(int32_t x, int32_t y, uint32_t w, uint32_t h
         return -1;
 
     sacx_button_style_to_native(style, &native_style);
+    native_style.theme_app = ui_theme_key(G_current_task->launch_path);
+    native_style.theme_role = style ? KBUTTON_APP : KBUTTON_STANDARD;
     button = kbutton_add_rect(sacx_ui_i32(x), sacx_ui_i32(y),
                               sacx_ui_u32(w), sacx_ui_u32(h),
                               z, &native_style, 0, 0);
@@ -4306,6 +4392,15 @@ static int sacx_api_button_set_callback(uint32_t button_handle, sacx_button_on_c
     return 0;
 }
 
+static int sacx_api_button_set_theme_locks(uint32_t button_handle, uint32_t locks)
+{
+    sacx_button_slot *slot = sacx_button_from_handle(G_current_task, button_handle);
+    if (!slot || (locks & ~SACX_LOCK_ALL))
+        return -1;
+    kbutton_set_theme_locks(slot->handle, locks);
+    return 0;
+}
+
 static int sacx_api_button_set_style(uint32_t button_handle, const sacx_button_style *style)
 {
     sacx_button_slot *slot = sacx_button_from_handle(G_current_task, button_handle);
@@ -4313,6 +4408,8 @@ static int sacx_api_button_set_style(uint32_t button_handle, const sacx_button_s
     if (!slot || !style)
         return -1;
     sacx_button_style_to_native(style, &native_style);
+    native_style.theme_app = ui_theme_key(G_current_task->launch_path);
+    native_style.theme_role = style ? KBUTTON_APP : KBUTTON_STANDARD;
     kbutton_set_style(slot->handle, &native_style);
     return 0;
 }
@@ -4361,6 +4458,8 @@ static int sacx_api_textbox_add_rect(int32_t x, int32_t y, uint32_t w, uint32_t 
         return -1;
 
     sacx_textbox_style_to_native(style, &native_style);
+    native_style.theme_app = ui_theme_key(G_current_task->launch_path);
+    native_style.inherit_theme = !style || G_current_task->theme_aware;
     textbox = ktextbox_add_rect(sacx_ui_i32(x), sacx_ui_i32(y),
                                 sacx_ui_u32(w), sacx_ui_u32(h),
                                 z, G_runtime_font, &native_style, 0, 0);
@@ -5131,10 +5230,26 @@ static int sacx_api_img_publish_region(uint32_t image_handle,const uint32_t *sou
     sacx_image_slot *slot=sacx_image_from_handle(G_current_task,image_handle);
     if(!slot||!source||!width||!height||x>slot->image.w||y>slot->image.h||
        width>slot->image.w-x||height>slot->image.h-y||stride<x+width)return -1;
-    for(uint32_t row=0;row<height;++row)
-        memcpy(slot->image.px+(uint64_t)(y+row)*slot->image.w+x,
-               source+(uint64_t)(y+row)*stride+x,(uint64_t)width*4);
-    return sacx_api_img_touch(image_handle);
+    uint8_t region_opaque = 1u;
+    for(uint32_t row=0;row<height;++row) {
+        uint32_t *dst = slot->image.px+(uint64_t)(y+row)*slot->image.w+x;
+        memcpy(dst, source+(uint64_t)(y+row)*stride+x,(uint64_t)width*4);
+        for (uint32_t col = 0u; col < width; ++col)
+            if ((dst[col] >> 24) != 255u) { region_opaque = 0u; break; }
+        asm_dma_clean_range_raw(dst, (uint64_t)width * 4u);
+    }
+    asm_mmio_barrier();
+    for (uint32_t i = 0u; i < SACX_MAX_TASK_GFX_OBJECTS; ++i) {
+        if (!G_current_task->gfx_objects[i].used) continue;
+        kgfx_obj_handle handle = G_current_task->gfx_objects[i].handle;
+        kgfx_obj *obj = kgfx_obj_ref(handle);
+        if (!obj || obj->kind != KGFX_OBJ_IMAGE || obj->u.image.argb != slot->image.px) continue;
+        kgfx_image_touch_region(handle, x, y, width, height);
+        /* A partial opaque write cannot prove that untouched pixels are opaque.
+         * Preserve a proven hint, or conservatively clear it. */
+        if (!region_opaque) kgfx_image_set_opaque_hint(handle, 0u);
+    }
+    return 0;
 }
 
 static int sacx_api_img_save(uint32_t image_handle, const char *path, uint32_t format, uint32_t quality)
@@ -5361,6 +5476,17 @@ static int sacx_api_img_save_release(uint32_t save_id)
         return -2;
     sacx_async_image_save_release_slot(slot);
     return 0;
+}
+
+static int sacx_api_img_save_cancel(uint32_t save_id)
+{
+    if(!G_current_task||!save_id||save_id>SACX_MAX_TASK_ASYNC_IMAGE_SAVES)return -1;
+    sacx_async_image_save_slot *slot=&G_current_task->image_saves[save_id-1];
+    if(!slot->used)return 0;
+    uint32_t status=kwork_status(slot->job_id);
+    if(status==KWORK_STATUS_RUNNING)return -2;
+    if(status==KWORK_STATUS_QUEUED&&kwork_cancel(slot->job_id)!=0)return -2;
+    sacx_async_image_save_release_slot(slot);return 0;
 }
 
 static int sacx_api_img_draw_text(uint32_t image_handle, int32_t x, int32_t y, const char *text,
@@ -5898,6 +6024,35 @@ static int sacx_api_k3d_scene_add_obstacle_cube(uint32_t scene_handle, uint32_t 
     return 0;
 }
 
+static int sacx_api_theme_read(sacx_theme *out, uint32_t bytes)
+{
+    sacx_task *task = G_current_task;
+    if (!out || !task || bytes != sizeof(sacx_theme))
+        return -1;
+    ui_theme_get(ui_theme_key(task->launch_path), out);
+    task->theme_aware = 1;
+    return 0;
+}
+
+static uint32_t sacx_api_resource_size(const char *name)
+{
+    if(smp_current_logical_id()!=0 || !G_current_task)return 0;
+    auto entry=G_current_task->resources.find(name);
+    return entry?entry->length:0;
+}
+
+static int sacx_api_resource_read(const char *name,uint32_t offset,void *out,uint32_t capacity)
+{
+    if(smp_current_logical_id()!=0 || !G_current_task)return -1;
+    return G_current_task->resources.read(G_current_task->resource_data,name,offset,out,capacity);
+}
+
+static int sacx_api_notify(const char *message)
+{
+    if(smp_current_logical_id()!=0 || !G_current_task)return -1;
+    return desktop_shell_notify(G_current_task->launch_path,G_current_task->task_id,message);
+}
+
 #include "sacx_api_guards.inc"
 #include "sacx_browser_session.inc"
 
@@ -6097,6 +6252,9 @@ static void sacx_task_init_api(sacx_task *task)
     task->api.img_save_async = sacx_guard_img_save_async;
     task->api.img_save_status = sacx_guard_img_save_status;
     task->api.img_save_release = sacx_guard_img_save_release;
+    task->api.img_save_cancel = sacx_guard_img_save_cancel;
+    task->api.window_set_fullscreen = sacx_guard_window_set_fullscreen;
+    task->api.window_fullscreen = sacx_guard_window_fullscreen;
     task->api.img_draw_text = sacx_guard_img_draw_text;
     task->api.img_clipboard_set = sacx_guard_img_clipboard_set;
     task->api.img_clipboard_get = sacx_guard_img_clipboard_get;
@@ -6173,6 +6331,13 @@ static void sacx_task_init_api(sacx_task *task)
     task->api.net_request_start_stream=sacx_guard_net_request_start_stream;
     task->api.net_response_headers_read=sacx_guard_net_response_headers_read;
     task->api.browser_session=sacx_api_browser_session;
+    task->api.theme_read = sacx_guard_theme_read;
+    task->api.button_set_theme_locks = sacx_guard_button_set_theme_locks;
+    task->api.notify = sacx_guard_notify;
+    task->api.resource_size = sacx_guard_resource_size;
+    task->api.resource_read = sacx_guard_resource_read;
+    task->api.window_drop_configure = sacx_guard_window_drop_configure;
+    task->api.window_drop_poll = sacx_guard_window_drop_poll;
 }
 
 extern "C" int sacx_runtime_init(const kfont *font)
@@ -6290,6 +6455,7 @@ extern "C" void sacx_runtime_update(void)
             task->pending_exit_status = 0;
         }
 
+        uint64_t slice_started_ms=dihos_time_monotonic_ms();
         if((!task->started&&(!task->entry||!sacx_ptr_in_image(task,(const void*)task->entry)))||
            (task->started&&task->update_fn&&!sacx_ptr_in_image(task,(const void*)task->update_fn))) {
             rc=-1;fault_message="invalid app callback";
@@ -6307,6 +6473,25 @@ extern "C" void sacx_runtime_update(void)
         }
 
         G_current_task = 0;
+
+        uint64_t slice_finished_ms=dihos_time_monotonic_ms();
+        if(!task->io.quiet_lifecycle && slice_finished_ms-slice_started_ms>=32u &&
+           slice_finished_ms-G_slow_callback_log_ms>=5000u)
+        {
+            G_slow_callback_log_ms=slice_finished_ms;
+            char diagnostic[320];
+            ksb line;
+            ksb_init(&line, diagnostic, sizeof(diagnostic));
+            ksb_puts(&line, "Slow SACX callback ");
+            ksb_puts(&line, task->friendly_path);
+            ksb_puts(&line, " ms(hex)=");
+            ksb_put_hex32(&line, (uint32_t)(slice_finished_ms - slice_started_ms));
+            ksb_puts(&line, " finished=");
+            ksb_putc(&line, task->callback_finished ? '1' : '0');
+            ksb_puts(&line, " api=");
+            ksb_puts(&line, task->last_api ? task->last_api : "none");
+            terminal_debug_log(diagnostic);
+        }
 
         if(!task->callback_finished&&!task->exit_requested&&!fault_message) {
             task->state=task->sleep_requested ? SACX_TASK_SLEEPING:SACX_TASK_READY;
@@ -6463,6 +6648,22 @@ extern "C" uint32_t sacx_runtime_task_snapshot(sacx_task_info *out_items, uint32
     }
 
     return written;
+}
+
+extern "C" int sacx_runtime_task_has_window(uint32_t task_id)
+{
+    return sacx_task_busy_window(sacx_find_task_by_id(task_id)).idx >= 0;
+}
+
+extern "C" int sacx_runtime_task_focus(uint32_t task_id)
+{
+    auto task=sacx_find_task_by_id(task_id);
+    kwindow_handle window = sacx_task_busy_window(task);
+    if(task && window.idx<0){
+        for(auto &slot:task->windows)
+            if(slot.used && kwindow_minimized(slot.handle)){window=slot.handle;break;}
+    }
+    return window.idx >= 0 ? kwindow_raise(window) : -1;
 }
 
 extern "C" int sacx_runtime_task_cancel(uint32_t task_id, int32_t status, const char *message)

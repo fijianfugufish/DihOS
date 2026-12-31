@@ -418,6 +418,46 @@ static int map_one_4k_attrs(uint64_t va, uint64_t pa, int start_level, uint64_t 
     return 0;
 }
 
+int aarch64_mmu_seal_kernel_code(void *page)
+{
+    const uint64_t va = (uint64_t)(uintptr_t)page;
+    const uint64_t pxn_table = 1ull << 59;
+    const uint64_t contiguous = 1ull << 52;
+    const uint64_t dirty_bit_modifier = 1ull << 51;
+    const uint64_t ap_mask = 3ull << 6;
+    const uint64_t ap_ro_el1 = 2ull << 6;
+    int start = start_level_from_tcr();
+    if (!page || (va & (PAGE_SIZE_4K - 1)) || !tcr_looks_4k() || start < 0 ||
+        pmem_virt_to_phys(page) != va)
+        return -1;
+    uint64_t *table = (uint64_t *)pmem_phys_to_virt(page_table_base_phys());
+    for (int level = start; table && level < 3; ++level) {
+        uint32_t idx = level_index(va, level);
+        uint64_t desc = table[idx];
+        if (!(desc & DESC_VALID) || (!(desc & DESC_TABLE) && (desc & contiguous))) return -1;
+        if (desc & DESC_TABLE) {
+            if (desc & pxn_table) return -1;
+            table = (uint64_t *)pmem_phys_to_virt(table_phys_from_desc(desc));
+        } else {
+            table = split_existing_block_to_table(table, idx, level);
+        }
+    }
+    if (!table) return -1;
+    uint64_t *entry = &table[level_index(va, 3)];
+    uint64_t desc = *entry;
+    if ((desc & (DESC_VALID | DESC_PAGE)) != (DESC_VALID | DESC_PAGE) ||
+        table_phys_from_desc(desc) != va || (desc & contiguous))
+        return -1;
+    uint64_t memory_type = (read_mair_el1() >> (((desc >> 2) & 7u) * 8u)) & 255u;
+    if (memory_type <= 0x0fu) return -1;
+    asm_sync_executable_range(page, PAGE_SIZE_4K);
+    *entry = 0;
+    tlbi_all();
+    *entry = (desc & ~(ap_mask | DESC_PXN | dirty_bit_modifier)) | ap_ro_el1 | DESC_UXN;
+    tlbi_all();
+    return 0;
+}
+
 /* Shared RAM is not MMIO. Reuse an existing Normal-NC MAIR entry so other
  * mappings/CPUs are not silently changed by assigning a new global slot. */
 int aarch64_mmu_map_normal_nc_identity(uint64_t phys, uint64_t size)

@@ -433,6 +433,11 @@ int main(int argc, char **argv)
      * this host tool until MPIP grows an authenticated prefetch record. */
     struct fd_dev_info mesart_device_info = *device_info;
     mesart_device_info.props.has_fs_tex_prefetch = false;
+    /* DihOS does not yet authenticate the extra execution contract for
+     * A7xx's separate early-preamble phase.  Keep compiler-generated literal
+     * setup in the ordinary shader entry path; this still supports native
+     * trig while using the same draw-state contract as the core compositor. */
+    mesart_device_info.props.has_early_preamble = false;
     ir3_compiler_options compiler_options = {};
     ir3_compiler *compiler = ir3_compiler_create(
         nullptr, &device_id, &mesart_device_info, &compiler_options);
@@ -473,6 +478,21 @@ int main(int argc, char **argv)
          * variables.  The state tracker lowers those before Freedreno sees
          * them; our host bridge must perform that same boundary pass. */
         nir_lower_system_values(nir);
+        uint32_t default_uniform_vec4 = 0u;
+        nir_foreach_variable_with_modes(variable, nir, nir_var_uniform) {
+            if (!glsl_type_is_sampler(variable->type))
+            {
+                uint32_t slots = mesart_uniform_vec4_slots(variable->type,
+                                                            variable);
+                variable->data.driver_location = default_uniform_vec4;
+                std::fprintf(stderr,
+                    "[mesart-glslc] %s uniform %s vec4=%u slots=%u\n",
+                    index == 0u ? "vertex" : "fragment",
+                    variable->name ? variable->name : "<unnamed>",
+                    default_uniform_vec4, slots);
+                default_uniform_vec4 += slots;
+            }
+        }
         /* Default GLSL uniforms are not IR3 variables.  Mesa's normal state
          * tracker rewrites them into a bounded UBO before driver lowering;
          * without this, a `load_deref` uniform reaches Freedreno and trips

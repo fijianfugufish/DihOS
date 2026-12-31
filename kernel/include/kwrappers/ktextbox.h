@@ -48,6 +48,8 @@ extern "C"
         uint16_t padding_x;
         uint16_t padding_y;
         uint32_t text_scale;
+        uint32_t theme_app;
+        uint8_t inherit_theme;
     } ktextbox_style;
 
     static inline ktextbox_style ktextbox_style_default(void)
@@ -65,6 +67,8 @@ extern "C"
         s.padding_x = 6;
         s.padding_y = 2;
         s.text_scale = 1;
+        s.theme_app = 0;
+        s.inherit_theme = 0;
         return s;
     }
 
@@ -84,6 +88,7 @@ extern "C"
     void ktextbox_set_focus(ktextbox_handle h, uint8_t focused);
     void ktextbox_clear_focus(void);
     int ktextbox_focused(ktextbox_handle h);
+    int ktextbox_paste_focused(void);
     void ktextbox_set_bounds(ktextbox_handle h, int32_t x, int32_t y, uint32_t w, uint32_t h_px);
     void ktextbox_set_font(ktextbox_handle h, const kfont *font);
     void ktextbox_set_text(ktextbox_handle h, const char *text);

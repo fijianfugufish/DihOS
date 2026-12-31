@@ -1,4 +1,5 @@
 #include "kwrappers/ktextbox.h"
+#include "system/ui_theme.h"
 #include "kwrappers/kinput.h"
 #include "kwrappers/kmouse.h"
 #include "kwrappers/kwindow.h"
@@ -597,6 +598,20 @@ static void ktextbox_apply_visual(ktextbox_slot *slot)
         fill = slot->style.hover_fill;
     }
 
+    sacx_theme theme;
+    ui_theme_get(slot->style.theme_app, &theme);
+    if (slot->style.inherit_theme || (theme.flags & SACX_THEME_ENFORCE))
+    {
+        fill = ui_rgb(!slot->enabled ? theme.disabled : slot->focused ? theme.field_focus :
+                      slot->hovered ? theme.surface : theme.field);
+        outline = ui_rgb(slot->enabled && slot->focused ? theme.accent : theme.border);
+        text_color = ui_rgb(slot->enabled ? theme.text : theme.muted);
+        kgfx_obj *caret = kgfx_obj_ref(slot->caret_obj);
+        if (caret)
+            caret->fill = ui_rgb(theme.accent);
+    }
+    root->u.rect.radius=(slot->style.inherit_theme || (theme.flags & SACX_THEME_ENFORCE)) ?
+        (uint8_t)ui_visuals.control_radius : 0;
     root->fill = fill;
     root->alpha = slot->style.alpha;
     root->outline = outline;
@@ -677,6 +692,7 @@ static void ktextbox_apply_visual(ktextbox_slot *slot)
             return;
         }
 
+        selection->fill = ui_rgb(theme.selection);
         selection->u.rect.x = (int32_t)slot->style.padding_x + (int32_t)prefix_px;
         selection->u.rect.y = text->u.text.y;
         selection->u.rect.w = selected_px;
@@ -1073,6 +1089,8 @@ ktextbox_handle ktextbox_add_rect(int32_t x, int32_t y, uint32_t w, uint32_t h,
 
     if (style)
         resolved_style = *style;
+    else
+        resolved_style.inherit_theme = 1;
     if (resolved_style.text_scale == 0u)
         resolved_style.text_scale = 1u;
 
@@ -1178,6 +1196,15 @@ int ktextbox_destroy(ktextbox_handle h)
 
 void ktextbox_update_all(void)
 {
+    static uint32_t last_revision;
+    uint32_t revision = ui_theme_revision();
+    if (revision != last_revision)
+    {
+        last_revision = revision;
+        for (uint32_t i = 0; i < KTEXTBOX_MAX; ++i)
+            if (G_boxes[i].used)
+                ktextbox_apply_visual(&G_boxes[i]);
+    }
     kmouse_state mouse = {0};
     uint8_t left_now = 0;
     uint8_t left_pressed = 0;
@@ -1450,6 +1477,23 @@ void ktextbox_set_focus(ktextbox_handle h, uint8_t focused)
 void ktextbox_clear_focus(void)
 {
     ktextbox_focus_slot(-1);
+}
+
+int ktextbox_paste_focused(void)
+{
+    int idx=G_focused_idx;
+    if(idx<0 || idx>=KTEXTBOX_MAX || !G_boxes[idx].used || !G_boxes[idx].enabled)return 0;
+    kwindow_handle front=kwindow_front_window();
+    if(!kwindow_focused(front))return 0;
+    kgfx_obj_handle root=kwindow_root(front),h=G_boxes[idx].root;
+    for(unsigned depth=0;depth<32;++depth){
+        kgfx_obj *o=kgfx_obj_ref(h);
+        if(!o || !o->visible)return 0;
+        if(root.idx==h.idx && root.generation==h.generation)
+            return ktextbox_paste((ktextbox_handle){idx})!=0;
+        h=(kgfx_obj_handle){o->parent_idx,o->parent_generation};
+    }
+    return 0;
 }
 
 int ktextbox_focused(ktextbox_handle h)

@@ -2,6 +2,7 @@
 #include "terminal/terminal_api.h"
 #include "shell/dihos_shell.h"
 #include "apps/sacx_runtime.h"
+#include "apps/desktop_shell_api.h"
 #include "filesystem/dihos_path.h"
 #include "shell/sac_editor_view.hpp"
 
@@ -48,6 +49,11 @@ struct Terminal::SacSession
     uint64_t draft_blink;
     int draft_top, draft_left;
 };
+
+bool Terminal::SessionBusy() const
+{
+    return script_active || (session_open && sac && sac->draft_length);
+}
 
 struct Terminal::TableRecord
 {
@@ -484,6 +490,8 @@ void Terminal::ResetState()
     prev_mouse_buttons = 0;
     font_ptr = 0;
     window_style = kwindow_style_default();
+    window_style.theme_app = ui_theme_key("Terminal");
+    window_style.remember_bounds = 1;
 
     window_style.body_fill = rgb(14, 18, 24);
     window_style.body_outline = rgb(98, 122, 166);
@@ -2571,6 +2579,7 @@ int Terminal::ScriptActive() const
 
 int Terminal::CancelProgramIfClosed()
 {
+    if (kwindow_minimized(window)) return 0;
     if (!script_active && !sacx_active)
     {
         if (!Visible())
@@ -3304,14 +3313,14 @@ void Terminal::UpdateInput()
     if (!slot_index)
     {
         if (!session_open && Visible() && !script_active && !sacx_active) BeginSession();
-        if (session_open && !Visible()) EndSession();
+        if (session_open && !Visible() && !kwindow_minimized(window)) EndSession();
         if (history_dirty && dihos_time_monotonic_ms() >= history_due)
         {
             if (!SaveHistory()) Warn("History could not be saved. Use terminal save to retry.");
             history_dirty = false;
         }
     }
-    if (shell.job_owner && !Visible())
+    if (shell.job_owner && !Visible() && !kwindow_minimized(window))
         dihos_shell_jobs_close(&shell);
     if ((picker || pager || tool_mode.kind != DIHOS_MODE_NONE) && !Visible())
         (void)CancelProgramIfClosed();

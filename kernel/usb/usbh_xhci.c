@@ -101,6 +101,10 @@ extern volatile uint32_t *g_fb32;
 extern const boot_info *k_bootinfo_ptr;
 static inline void dot(int n, uint32_t rgb)
 {
+#ifndef DIHOS_USB_TRACE_DOTS
+    (void)n;(void)rgb;
+    return;
+#else
     if (!g_fb32 || !k_bootinfo_ptr)
         return;
     uint32_t w = k_bootinfo_ptr->fb.width, h = k_bootinfo_ptr->fb.height, gs = k_bootinfo_ptr->fb.pitch / 4;
@@ -112,6 +116,7 @@ static inline void dot(int n, uint32_t rgb)
         g_fb32[(y + 1) * gs + x] = rgb;
         g_fb32[(y + 1) * gs + x + 1] = rgb;
     }
+#endif
 }
 
 // exported debug dot for other modules
@@ -774,8 +779,21 @@ static int wait_event_type(uint32_t expect_type, uint32_t timeout_ms, trb_t *out
         deferred_xfer_take(g_expect_slot, g_expect_epid, g_expect_trbptr, out))
         return 0;
 
-    for (uint32_t t = 0; t < ticks; t++)
+    // Bulk CBW, payload and CSW often complete in less than one millisecond.
+    // Use the architectural counter for the deadline, including unrelated events.
+    uint64_t start=0,freq=0,limit=0;
+    if(expect_type==32u && g_expect_valid){
+        __asm__ volatile("mrs %0,cntfrq_el0":"=r"(freq));
+        __asm__ volatile("mrs %0,cntvct_el0":"=r"(start));
+        limit=(freq*ticks+999u)/1000u;
+    }
+    for (uint32_t t = 0; limit || t < ticks; t++)
     {
+        if(limit){
+            uint64_t now;
+            __asm__ volatile("mrs %0,cntvct_el0":"=r"(now));
+            if(now-start>=limit)break;
+        }
         trb_t *e = &ring[idx];
 
         /* CRITICAL: event ring is DMA-written by xHCI, so invalidate before reading */
@@ -882,7 +900,16 @@ static int wait_event_type(uint32_t expect_type, uint32_t timeout_ms, trb_t *out
             dot(188, 0xFF0000u); /* not expected type */
         }
 
-        udelay(1000);
+        if(!limit)udelay(1000);
+        else if(t>=32){
+            // Back off on longer waits without imposing that delay on fast I/O.
+            uint64_t before,now,delay=t<128?freq/500000u:freq/20000u;
+            __asm__ volatile("mrs %0,cntvct_el0":"=r"(before));
+            do{
+                asm_relax();
+                __asm__ volatile("mrs %0,cntvct_el0":"=r"(now));
+            }while(now-before<delay);
+        }
     }
 
     dot(189, 0xFF0000u); /* timeout */
@@ -4611,8 +4638,9 @@ int usbh_bulk_out_got(usbh_dev_t *d, const void *buf, uint32_t len, uint32_t *go
     usbh_dbg_dot(161, 0xFFFF00u);
 
     trb_t *t = post_normal_trb((uint64_t)G.bulk_out_tr, &G.bout_enq, &G.bout_cycle, (void *)buf, len);
-    dma_flush((void *)(uintptr_t)G.bulk_out_tr,
-              XHCI_TRANSFER_RING_TRBS * sizeof(trb_t));
+    // post_normal_trb cleaned the descriptor. A wrap also updates the link.
+    if(G.bout_enq==1)
+        dma_flush((trb_t *)(uintptr_t)G.bulk_out_tr+XHCI_TRANSFER_RING_TRBS-1,sizeof(*t));
     usbh_dbg_dot(162, 0xFFFF00u);
 
     // Expect exact Transfer Event for this TRB
@@ -4709,8 +4737,8 @@ int usbh_bulk_in_got_timeout(usbh_dev_t *d, void *buf, uint32_t len, uint32_t *g
         usbh_dbg_dot(171, 0xFFFF00u);
 
         t = post_normal_trb((uint64_t)G.bulk_in_tr, &G.bin_enq, &G.bin_cycle, buf, len);
-        dma_flush((void *)(uintptr_t)G.bulk_in_tr,
-                  XHCI_TRANSFER_RING_TRBS * sizeof(trb_t));
+        if(G.bin_enq==1)
+            dma_flush((trb_t *)(uintptr_t)G.bulk_in_tr+XHCI_TRANSFER_RING_TRBS-1,sizeof(*t));
         usbh_dbg_dot(172, 0xFFFF00u);
 
         d->bulk_in_pending_buf = buf;

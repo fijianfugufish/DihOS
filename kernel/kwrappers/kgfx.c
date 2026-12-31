@@ -5,6 +5,7 @@
 #include "asm/asm.h"
 #include "system/kwork.h"
 #include "system/smp.h"
+#include "system/dihos_time.h"
 
 #if defined(DIHOS_ARCH_AARCH64) || defined(KERNEL_ARCH_AA64) || defined(__aarch64__) || defined(__arm64__) || defined(_M_ARM64)
 #include <arm_neon.h>
@@ -32,6 +33,10 @@ uint32_t kgfx_cpu_present_damage(gpu_render_rect *out,uint32_t capacity)
     uint32_t count=g_cpu_damage_count<capacity ? g_cpu_damage_count:capacity;
     if (!out) return 0;
     for (uint32_t i=0;i<count;++i) out[i]=g_cpu_damage[i];
+    /* Damage belongs to the display consumer, not to one renderer invocation.
+     * Input/busy handlers can render more than once before Hyper-V polls. */
+    for (uint32_t i=count;i<g_cpu_damage_count;++i)g_cpu_damage[i-count]=g_cpu_damage[i];
+    g_cpu_damage_count-=count;
     return count;
 }
 static uint8_t g_coherent_cpu_present;
@@ -231,7 +236,10 @@ const kfb *kgfx_info(void) { return &FB; }
 /* =================== scene + backbuffer =================== */
 
 #ifndef KGFX_MAX_OBJS
-#define KGFX_MAX_OBJS 1024
+// Shared by the desktop, native windows, and every SACX application's widgets.
+// A single creative workspace uses several hundred objects, including hidden
+// controls; keep bounded room for it alongside Explorer and browser windows.
+#define KGFX_MAX_OBJS 4096
 #endif
 
 #ifndef KGFX_DIRTY_TILE_SIZE
@@ -247,7 +255,7 @@ const kfb *kgfx_info(void) { return &FB; }
 #endif
 
 #ifndef KGFX_ENABLE_PERF_COUNTERS
-#define KGFX_ENABLE_PERF_COUNTERS 0
+#define KGFX_ENABLE_PERF_COUNTERS 1
 #endif
 
 #ifndef KGFX_PARALLEL_MIN_PIXELS
@@ -283,6 +291,7 @@ typedef struct __attribute__((aligned(64)))
     uint64_t present_bytes;
     uint64_t flush_bytes;
 } kgfx_perf_counters;
+static kgfx_render_metrics g_metrics;
 
 #if KGFX_ENABLE_PERF_COUNTERS
 static volatile kgfx_perf_counters g_perf;
@@ -346,6 +355,16 @@ static uint64_t g_last_render_us;
 static uint32_t BB_stride = 0;
 static uint64_t BB_bytes = 0;
 static kgfx_clip_rect g_bb_clip = {0, 0, 0, 0, 0};
+static uint8_t g_gpu_ui_capture;
+static uint8_t g_layer_alpha; /* Retained premultiplied RGBA */
+static uint8_t g_layer_clear;
+static uint8_t g_gpu_backdrop;
+void kgfx_gpu_backdrop_enable(uint8_t enabled){g_gpu_backdrop=enabled;}
+static uint8_t g_gpu_ui_capture_failed;
+static uint16_t g_gpu_ui_object;
+static void kgfx_gpu_capture_rect(int32_t x,int32_t y,uint32_t w,uint32_t h,kcolor c,uint8_t a);
+static void kgfx_gpu_capture_image(int32_t x,int32_t y,uint32_t w,uint32_t h,
+    const uint32_t *source,uint32_t stride,uint8_t alpha,uint8_t opaque);
 static uint32_t *G_argb_target = 0;
 static uint32_t G_argb_target_w = 0u;
 static uint32_t G_argb_target_h = 0u;
@@ -356,16 +375,24 @@ static uint8_t g_have_prev_frame = 0;
 #ifndef KGFX_COUNTER_OVERRIDE
 static uint64_t kgfx_counter_now(void)
 {
+#if KGFX_USE_AA64_NEON
     uint64_t value;
     __asm__ volatile("isb; mrs %0, cntvct_el0" : "=r"(value));
     return value;
+#else
+    return dihos_time_monotonic_ms();
+#endif
 }
 
 static uint64_t kgfx_counter_frequency(void)
 {
+#if KGFX_USE_AA64_NEON
     uint64_t value;
     __asm__ volatile("mrs %0, cntfrq_el0" : "=r"(value));
     return value;
+#else
+    return 1000u;
+#endif
 }
 #endif
 
@@ -374,10 +401,51 @@ typedef struct
     uint8_t in_use;
     uint8_t renderable;
     uint8_t flat_rect;
+    uint8_t foreground;
     kgfx_clip_rect bounds;
     uint64_t visual_hash;
     uint64_t appearance_hash;
+    uint64_t image_geometry_hash;
+    uint32_t image_version;
+    uint32_t damage_base_version;
+    kgfx_clip_rect image_damage;
 } kgfx_obj_snapshot;
+
+typedef struct {
+    kgfx_clip_rect rect;
+    uint32_t base_version;
+} kgfx_image_damage_state;
+static kgfx_image_damage_state g_image_damage[KGFX_MAX_OBJS];
+
+void kgfx_image_touch(kgfx_obj_handle h)
+{
+    kgfx_obj *o = kgfx_obj_ref(h);
+    if (!o || o->kind != KGFX_OBJ_IMAGE) return;
+    g_image_damage[h.idx] = (kgfx_image_damage_state){0};
+    ++o->u.image.content_version;
+}
+
+void kgfx_image_touch_region(kgfx_obj_handle h, uint32_t x, uint32_t y,
+                            uint32_t width, uint32_t height)
+{
+    kgfx_obj *o = kgfx_obj_ref(h);
+    if (!o || o->kind != KGFX_OBJ_IMAGE || !width || !height ||
+        x >= o->u.image.src_w || y >= o->u.image.src_h ||
+        width > o->u.image.src_w - x || height > o->u.image.src_h - y)
+        return;
+    kgfx_image_damage_state *d = &g_image_damage[h.idx];
+    if (!d->rect.enabled) {
+        d->base_version = o->u.image.content_version;
+        d->rect = (kgfx_clip_rect){(int32_t)x, (int32_t)y,
+            (int32_t)(x + width), (int32_t)(y + height), 1u};
+    } else {
+        if ((int32_t)x < d->rect.x0) d->rect.x0 = (int32_t)x;
+        if ((int32_t)y < d->rect.y0) d->rect.y0 = (int32_t)y;
+        if ((int32_t)(x + width) > d->rect.x1) d->rect.x1 = (int32_t)(x + width);
+        if ((int32_t)(y + height) > d->rect.y1) d->rect.y1 = (int32_t)(y + height);
+    }
+    ++o->u.image.content_version;
+}
 
 static kgfx_obj_snapshot g_prev_snapshot[KGFX_MAX_OBJS];
 static uint16_t g_prev_snapshot_count = 0;
@@ -416,6 +484,7 @@ typedef struct
 
 static kgfx_image_cache g_image_cache[KGFX_MAX_OBJS];
 static kgfx_text_cache g_text_cache[KGFX_MAX_OBJS];
+static uint64_t kgfx_text_cache_key(const kgfx_obj *o);
 static kgfx_resolved_obj g_render_resolved[KGFX_MAX_OBJS];
 static kgfx_render_entry g_render_entries[KGFX_MAX_OBJS];
 static kgfx_render_entry g_render_sort_tmp[KGFX_MAX_OBJS];
@@ -432,16 +501,28 @@ typedef struct
     uint32_t source_x;
     uint32_t source_y;
     uint64_t content_hash;
+    uint64_t source_hash;
     int32_t z;
     uint16_t root_idx;
     uint8_t used;
     uint8_t compositable;
+    uint16_t snapshot_count;
+    uint32_t painted_width;
+    uint32_t painted_height;
+    uint32_t painted_pad;
+    uint8_t painted_radius, painted_blur, revealing;
+    kcolor clear_color;
+    uint32_t gpu_verified_features;
 } kgfx_window_layer_state;
 
 static kgfx_window_layer_state g_window_layers[KGFX_MAX_COMPOSITION_LAYERS];
+/* Local snapshots describe the pixels actually published, never an unpainted
+ * scene observed while the GPU still owns the layer. */
+static kgfx_obj_snapshot g_window_layer_previous[KGFX_MAX_COMPOSITION_LAYERS][KGFX_MAX_OBJS];
 static kgfx_obj_handle g_window_layer_roots[KGFX_MAX_COMPOSITION_LAYERS];
 static uint32_t g_window_layer_root_count;
 static uint8_t g_window_layer_updates_allowed;
+static uint8_t g_window_stack_on_base;
 static uint8_t g_window_layers_enabled;
 static uint8_t g_render_filter_mode; /* 0=all, 1=desktop, 2=one root */
 static uint16_t g_render_filter_root;
@@ -1239,6 +1320,7 @@ static int resolve_obj(uint16_t idx, kgfx_resolved_obj *resolved)
 
     r->origin_x = local_x;
     r->origin_y = local_y;
+    if (o->kind==KGFX_OBJ_RECT) r->origin_y+=o->u.rect.visual_y;
     r->z = o->z;
     r->root_z = o->z;
     r->root_idx = idx;
@@ -1283,6 +1365,10 @@ static int resolve_obj(uint16_t idx, kgfx_resolved_obj *resolved)
         }
     }
 
+    if (o->kind==KGFX_OBJ_RECT && o->u.rect.reveal && o->u.rect.reveal<256) {
+        int32_t bottom=r->origin_y+(int32_t)(((uint64_t)o->u.rect.h*o->u.rect.reveal+255)/256);
+        if (bottom<r->clip.y1) r->clip.y1=bottom;
+    }
     if (r->clip.enabled && (r->clip.x0 >= r->clip.x1 || r->clip.y0 >= r->clip.y1))
     {
         r->visiting = 0;
@@ -1398,6 +1484,7 @@ static int obj_draw_bounds(const kgfx_obj *o, const kgfx_resolved_obj *r, kgfx_c
         }
         else
         {
+            pad+=o->u.rect.shadow;
             raw.x0 = r->origin_x - pad;
             raw.y0 = r->origin_y - pad;
             raw.x1 = r->origin_x + (int32_t)o->u.rect.w + pad;
@@ -1420,6 +1507,15 @@ static int obj_draw_bounds(const kgfx_obj *o, const kgfx_resolved_obj *r, kgfx_c
     case KGFX_OBJ_TEXT:
         if (o->alpha == 0 && !outline_visible)
             return 0;
+        if(!obj_rotation_active(o)) {
+            const kgfx_text_cache *cached=&g_text_cache[o-g_objs];
+            if(cached->valid && cached->key==kgfx_text_cache_key(o)) {
+                raw=(kgfx_clip_rect){r->origin_x+cached->local_x,r->origin_y+cached->local_y,
+                    r->origin_x+cached->local_x+(int32_t)cached->width,
+                    r->origin_y+cached->local_y+(int32_t)cached->height,1u};
+                break;
+            }
+        }
         if (!text_world_bounds(&o->u.text, outline_visible ? o->outline_width : 0, &raw.x0, &raw.y0, &raw.x1, &raw.y1))
             return 0;
         if (obj_rotation_active(o))
@@ -1513,6 +1609,12 @@ static uint64_t obj_visual_hash(const kgfx_obj *o, const kgfx_resolved_obj *r)
         hash_mix_i32(&h, o->u.rect.y);
         hash_mix_u32(&h, o->u.rect.w);
         hash_mix_u32(&h, o->u.rect.h);
+        hash_mix_u8(&h,o->u.rect.radius);
+        hash_mix_u8(&h,o->u.rect.shadow);
+        hash_mix_u8(&h,o->u.rect.top_only);
+        hash_mix_u8(&h,o->u.rect.blur);
+        hash_mix_u16(&h,o->u.rect.reveal);
+        hash_mix_u16(&h,(uint16_t)o->u.rect.visual_y);
         break;
     case KGFX_OBJ_CIRCLE:
         hash_mix_i32(&h, o->u.circle.cx);
@@ -1561,6 +1663,8 @@ static int snapshot_build(const kgfx_obj *o, const kgfx_resolved_obj *r, kgfx_ob
     snap->visual_hash = 0;
     snap->appearance_hash = 0;
     snap->bounds = (kgfx_clip_rect){0, 0, 0, 0, 0};
+    snap->image_damage = (kgfx_clip_rect){0};
+    snap->image_geometry_hash = 0u;
 
     if (!o || !r)
         return 0;
@@ -1570,7 +1674,26 @@ static int snapshot_build(const kgfx_obj *o, const kgfx_resolved_obj *r, kgfx_ob
 
     snap->renderable = 1;
     snap->visual_hash = obj_visual_hash(o, r);
-    if (o->kind == KGFX_OBJ_RECT && !o->outline_width && !obj_rotation_active(o))
+    if (o->kind == KGFX_OBJ_IMAGE) {
+        kgfx_obj geometry = *o;
+        geometry.u.image.content_version = 0u;
+        geometry.u.image.opaque_hint = 0u;
+        snap->image_geometry_hash = obj_visual_hash(&geometry, r);
+        snap->image_version = o->u.image.content_version;
+        uint16_t idx = (uint16_t)(o - g_objs);
+        if (!obj_rotation_active(o) && o->u.image.w == o->u.image.src_w &&
+            o->u.image.h == o->u.image.src_h && g_image_damage[idx].rect.enabled) {
+            snap->damage_base_version = g_image_damage[idx].base_version;
+            snap->image_damage = g_image_damage[idx].rect;
+            snap->image_damage.x0 += r->origin_x;
+            snap->image_damage.x1 += r->origin_x;
+            snap->image_damage.y0 += r->origin_y;
+            snap->image_damage.y1 += r->origin_y;
+            clip_intersect(&snap->image_damage, &snap->bounds);
+        }
+    }
+    if (o->kind == KGFX_OBJ_RECT && !o->outline_width && !obj_rotation_active(o) &&
+        !o->u.rect.radius && !o->u.rect.shadow && !o->u.rect.blur && !o->u.rect.reveal)
     {
         uint64_t h = 1469598103934665603ull;
         snap->flat_rect = 1u;
@@ -1652,6 +1775,14 @@ static int dirty_compare_and_accumulate(const kgfx_obj_snapshot *prev, const kgf
 
     if (prev->visual_hash != curr->visual_hash || !clip_equal(&prev->bounds, &curr->bounds))
     {
+        if (curr->image_geometry_hash &&
+            curr->image_geometry_hash == prev->image_geometry_hash &&
+            prev->image_version == curr->damage_base_version &&
+            curr->image_version != prev->image_version && curr->image_damage.enabled &&
+            clip_equal(&prev->bounds, &curr->bounds)) {
+            dirty_tiles_mark_rect(dirty, &curr->image_damage);
+            return 1;
+        }
         if (prev->flat_rect && curr->flat_rect &&
             prev->appearance_hash == curr->appearance_hash)
         {
@@ -1786,8 +1917,9 @@ static void present_full(void)
     kgfx_flush();
 }
 
-void kgfx_panic_begin(kcolor background)
+void kgfx_session_clear(kcolor background)
 {
+    g_have_prev_frame=0;
     uint32_t pixel = pack_rgb(background.r, background.g, background.b);
     if (!BB_ptr)
     {
@@ -1800,7 +1932,12 @@ void kgfx_panic_begin(kcolor background)
         for (uint32_t x = 0u; x < FB.width; ++x)
             row[x] = pixel;
     }
-    present_full();
+}
+
+void kgfx_panic_begin(kcolor background)
+{
+    kgfx_session_clear(background);
+    if(BB_ptr)present_full();
 }
 
 void kgfx_panic_present(void)
@@ -1860,16 +1997,17 @@ static void present_region(const kgfx_clip_rect *clip)
 static inline uint32_t blend_over(uint32_t dst, uint8_t sr, uint8_t sg, uint8_t sb, uint8_t sa)
 {
     if (sa == 255)
-        return pack_rgb(sr, sg, sb);
+        return pack_rgb(sr, sg, sb) | (g_layer_alpha ? 0xff000000u : 0u);
     if (sa == 0)
         return dst;
     uint8_t dr, dg, db;
     unpack_rgb(dst, &dr, &dg, &db);
     uint32_t inv = (uint32_t)(255 - sa);
+    uint32_t coverage = g_layer_alpha ? sa + ((dst >> 24) * inv + 127u) / 255u : 0u;
     uint8_t or = (uint8_t)((sr * sa + dr * inv + 127) / 255);
     uint8_t og = (uint8_t)((sg * sa + dg * inv + 127) / 255);
     uint8_t ob = (uint8_t)((sb * sa + db * inv + 127) / 255);
-    return pack_rgb(or, og, ob);
+    return pack_rgb(or, og, ob) | (coverage << 24);
 }
 
 void kgfx_put_px_blend(int x, int y, kcolor c, uint8_t a)
@@ -1924,6 +2062,10 @@ void kgfx_put_px_blend(int x, int y, kcolor c, uint8_t a)
     uint8_t *base = BB_ptr ? BB_ptr : (uint8_t *)((uintptr_t)FB.base);
     uint8_t *p = base + (uint32_t)y * (BB_ptr ? BB_stride : FB.pitch) + (uint32_t)x * 4u;
     uint32_t *pix = (uint32_t *)p;
+    if (g_layer_alpha) {
+        *pix = blend_over(*pix, c.r, c.g, c.b, a);
+        return;
+    }
 
     if (a == 255)
     {
@@ -1992,6 +2134,10 @@ int kgfx_capture_argb(uint32_t *dst, uint32_t dst_stride_px,
 // fast span blender for a constant src color+alpha
 static inline void bb_hspan_blend(int32_t y, int32_t x0, int32_t x1, uint8_t sr, uint8_t sg, uint8_t sb, uint8_t sa)
 {
+    if(g_gpu_ui_capture) {
+        if(x0>x1){int32_t t=x0;x0=x1;x1=t;}
+        kgfx_gpu_capture_rect(x0,y,(uint32_t)(x1-x0+1),1u,(kcolor){sr,sg,sb},sa);return;
+    }
     if (!BB_ptr)
         return;
     if (y < 0 || y >= (int32_t)FB.height)
@@ -2025,7 +2171,7 @@ static inline void bb_hspan_blend(int32_t y, int32_t x0, int32_t x1, uint8_t sr,
 
     if (sa == 255)
     {
-        uint32_t px = pack_rgb(sr, sg, sb);
+        uint32_t px = pack_rgb(sr, sg, sb) | (g_layer_alpha ? (uint32_t)sa << 24 : 0u);
         kgfx_store_u32_repeat(row, px, count);
         return;
     }
@@ -2052,6 +2198,7 @@ static void bb_clear(kcolor c)
 
 static void bb_rect_clip(int32_t x, int32_t y, uint32_t w, uint32_t h, kcolor c, uint8_t a)
 {
+    if(g_gpu_ui_capture){kgfx_gpu_capture_rect(x,y,w,h,c,a);return;}
     kgfx_clip_rect rect_clip = {0, 0, 0, 0, 1};
 
     if (!BB_ptr || !FB.width || !FB.height)
@@ -2083,6 +2230,7 @@ static void bb_rect_clip(int32_t x, int32_t y, uint32_t w, uint32_t h, kcolor c,
         bb_hspan_blend(yy, x0, x1 - 1, c.r, c.g, c.b, a);
     }
 }
+
 
 // draw a horizontal span [x0, x1] at row y, fully clipped
 static inline void bb_hspan_clip(int32_t y, int32_t x0, int32_t x1, uint32_t px)
@@ -2211,7 +2359,10 @@ static void kgfx_blit_rows(kgfx_blit_job_ctx *ctx)
 
         if (ctx->opaque_source)
         {
-            kmemcpy64(dst8, src8, ctx->copy_w * 4u);
+            if (g_layer_alpha) {
+                for (uint32_t x=0; x<ctx->copy_w; ++x)
+                    ((uint32_t *)dst8)[x] = ((const uint32_t *)src8)[x] | 0xff000000u;
+            } else kmemcpy64(dst8, src8, ctx->copy_w * 4u);
             continue;
         }
 
@@ -2227,6 +2378,8 @@ static void kgfx_blit_rows(kgfx_blit_job_ctx *ctx)
                 bb_blit_argb32_pixel(drow + ix, srow[ix], ctx->global_alpha);
         }
     }
+    // Retained layers publish each dirty run once after all objects are drawn.
+    if (g_render_filter_mode == 2u) return;
     asm_dma_clean_range(ctx->dst + (uint64_t)ctx->y0 * ctx->dst_stride_bytes,
                         (uint64_t)(ctx->y1 - ctx->y0 - 1u) *
                             ctx->dst_stride_bytes +
@@ -2340,6 +2493,7 @@ static void bb_blit_argb32_clip(int32_t x, int32_t y,
                                 const uint32_t *src_argb, uint32_t src_stride_px,
                                 uint8_t global_alpha)
 {
+    if(g_gpu_ui_capture){kgfx_gpu_capture_image(x,y,w,h,src_argb,src_stride_px,global_alpha,0u);return;}
     if (!BB_ptr || !src_argb || w == 0 || h == 0 || global_alpha == 0)
         return;
 
@@ -2395,6 +2549,7 @@ static void bb_blit_argb32_opaque_source_clip(int32_t x, int32_t y,
                                               const uint32_t *src_argb,
                                               uint32_t src_stride_px)
 {
+    if(g_gpu_ui_capture){kgfx_gpu_capture_image(x,y,w,h,src_argb,src_stride_px,255u,1u);return;}
     if (!BB_ptr || !src_argb || w == 0 || h == 0)
         return;
 
@@ -2451,6 +2606,7 @@ static inline uint8_t lerp_u8(uint8_t a, uint8_t b, uint32_t t256)
     return (uint8_t)(((uint32_t)a * (256u - t256) + (uint32_t)b * t256 + 128u) >> 8);
 }
 
+#include "image_step.h"
 static inline uint32_t sample_argb32_nearest(const uint32_t *src_argb,
                                              uint32_t src_w, uint32_t src_h,
                                              uint32_t src_stride_px,
@@ -2549,7 +2705,10 @@ static void kgfx_scale_rows(kgfx_scale_job_ctx *ctx)
         for (uint32_t ix = 0; ix < ctx->dst_w; ++ix)
         {
             uint32_t fx16 = ix * ctx->step_x;
-            uint32_t sp = (ctx->sample_mode == KGFX_IMAGE_SAMPLE_BILINEAR)
+            uint32_t sp = ctx->sample_mode==KGFX_IMAGE_SAMPLE_SHARP ?
+                image_sharp_argb(ctx->src_argb,ctx->src_w,ctx->src_h,ctx->src_stride_px,
+                                 ctx->dst_w,ctx->dst_h,ix,iy) :
+                          (ctx->sample_mode == KGFX_IMAGE_SAMPLE_BILINEAR)
                               ? sample_argb32_bilinear(ctx->src_argb, ctx->src_w, ctx->src_h,
                                                        ctx->src_stride_px, fx16, fy16)
                               : sample_argb32_nearest(ctx->src_argb, ctx->src_w, ctx->src_h,
@@ -2767,8 +2926,8 @@ static kgfx_image_cache *kgfx_image_cache_ensure_scaled(uint16_t obj_idx,
     }
 
     cache->pages = pages;
-    step_x = ((uint64_t)src_w << 16) / dst_w;
-    step_y = ((uint64_t)src_h << 16) / dst_h;
+    step_x = image_step16(src_w,dst_w,sample_mode!=KGFX_IMAGE_SAMPLE_BILINEAR);
+    step_y = image_step16(src_h,dst_h,sample_mode!=KGFX_IMAGE_SAMPLE_BILINEAR);
 
     opaque = kgfx_scale_rows_parallel(src_argb, src_w, src_h, src_stride_px,
                                       cache->pixels, dst_w, dst_h,
@@ -2838,8 +2997,8 @@ static void bb_blit_argb32_scaled_clip(int32_t x, int32_t y,
 
     copy_w = (uint32_t)(x1 - (int32_t)cx0);
     copy_h = (uint32_t)(y1 - (int32_t)cy0);
-    step_x = ((uint64_t)src_w << 16) / dst_w;
-    step_y = ((uint64_t)src_h << 16) / dst_h;
+    step_x = image_step16(src_w,dst_w,sample_mode!=KGFX_IMAGE_SAMPLE_BILINEAR);
+    step_y = image_step16(src_h,dst_h,sample_mode!=KGFX_IMAGE_SAMPLE_BILINEAR);
 
     for (uint32_t iy = 0; iy < copy_h; ++iy)
     {
@@ -2850,7 +3009,10 @@ static void bb_blit_argb32_scaled_clip(int32_t x, int32_t y,
         for (uint32_t ix = 0; ix < copy_w; ++ix)
         {
             uint32_t fx16 = ((uint32_t)(((int32_t)cx0 + (int32_t)ix - x) < 0 ? 0 : ((int32_t)cx0 + (int32_t)ix - x)) * step_x);
-            uint32_t sp = (sample_mode == KGFX_IMAGE_SAMPLE_BILINEAR)
+            uint32_t sp = sample_mode==KGFX_IMAGE_SAMPLE_SHARP ?
+                image_sharp_argb(src_argb,src_w,src_h,src_stride_px,dst_w,dst_h,
+                                 cx0+ix-x,cy0+iy-y) :
+                          (sample_mode == KGFX_IMAGE_SAMPLE_BILINEAR)
                               ? sample_argb32_bilinear(src_argb, src_w, src_h, src_stride_px, fx16, fy16)
                               : sample_argb32_nearest(src_argb, src_w, src_h, src_stride_px, fx16, fy16);
             bb_blit_argb32_pixel(drow + ix, sp, global_alpha);
@@ -2870,7 +3032,7 @@ static void bb_blit_argb32_scaled_cached_clip(uint16_t obj_idx,
 {
     kgfx_image_cache *cache = 0;
 
-    if (sample_mode != KGFX_IMAGE_SAMPLE_BILINEAR)
+    if (!g_gpu_ui_capture && sample_mode == KGFX_IMAGE_SAMPLE_NEAREST)
     {
         bb_blit_argb32_scaled_clip(x, y, dst_w, dst_h,
                                    src_argb, src_w, src_h,
@@ -2888,6 +3050,7 @@ static void bb_blit_argb32_scaled_cached_clip(uint16_t obj_idx,
                                                              global_alpha);
     if (!cache || !cache->valid || !cache->pixels)
     {
+        if(g_gpu_ui_capture){g_gpu_ui_capture_failed=1u;return;}
         bb_blit_argb32_scaled_clip(x, y, dst_w, dst_h,
                                    src_argb, src_w, src_h,
                                    src_stride_px, global_alpha, sample_mode);
@@ -2981,8 +3144,8 @@ static void bb_rotated_image_clip(int32_t x, int32_t y,
     if (!bounds || !bounds->enabled || !src_argb || !dst_w || !dst_h || !src_w || !src_h || src_stride_px < src_w)
         return;
 
-    step_x = ((uint64_t)src_w << 16) / dst_w;
-    step_y = ((uint64_t)src_h << 16) / dst_h;
+    step_x = image_step16(src_w,dst_w,sample_mode!=KGFX_IMAGE_SAMPLE_BILINEAR);
+    step_y = image_step16(src_h,dst_h,sample_mode!=KGFX_IMAGE_SAMPLE_BILINEAR);
 
     for (int32_t py = bounds->y0; py < bounds->y1; ++py)
     {
@@ -2994,7 +3157,9 @@ static void bb_rotated_image_clip(int32_t x, int32_t y,
             {
                 uint32_t fx16 = (uint32_t)lx * step_x;
                 uint32_t fy16 = (uint32_t)ly * step_y;
-                uint32_t sp = (sample_mode == KGFX_IMAGE_SAMPLE_BILINEAR)
+                uint32_t sp = sample_mode==KGFX_IMAGE_SAMPLE_SHARP ?
+                    image_sharp_argb(src_argb,src_w,src_h,src_stride_px,dst_w,dst_h,lx,ly) :
+                              (sample_mode == KGFX_IMAGE_SAMPLE_BILINEAR)
                                   ? sample_argb32_bilinear(src_argb, src_w, src_h, src_stride_px, fx16, fy16)
                                   : sample_argb32_nearest(src_argb, src_w, src_h, src_stride_px, fx16, fy16);
                 bb_blend_argb_at(px, py, sp, global_alpha);
@@ -3158,7 +3323,8 @@ static void bb_rotated_text_clip(const kgfx_obj *o, const kgfx_resolved_obj *r)
                 }
             }
 
-            pen_x += (int32_t)ktext_scale_mul_px(adv, t->scale) + t->char_spacing;
+            pen_x += (int32_t)ktext_scale_mul_px(font->fixed_advance ? font->w : adv, t->scale) +
+                     t->char_spacing;
         }
 
         if (*p == '\n')
@@ -3505,6 +3671,7 @@ int kgfx_obj_destroy(kgfx_obj_handle h)
     uint16_t idx = (uint16_t)h.idx;
     kgfx_image_cache_invalidate(idx);
     kgfx_text_cache_invalidate(idx);
+    g_image_damage[idx] = (kgfx_image_damage_state){0};
     g_obj_used[idx] = 0u;
 
     for (uint16_t i = 0; i < g_obj_count; ++i)
@@ -3528,12 +3695,24 @@ int kgfx_obj_destroy(kgfx_obj_handle h)
     return 0;
 }
 
+#include "kgfx_effects.inc"
+
+static uint8_t image_filter(const kgfx_image_data *im)
+{
+    if(im->sample_mode!=KGFX_IMAGE_SAMPLE_SHARP)return im->sample_mode;
+    if(!im->src_w || !im->src_h || im->w<im->src_w || im->h<im->src_h)
+        return KGFX_IMAGE_SAMPLE_BILINEAR;
+    if(im->w%im->src_w==0 && im->h%im->src_h==0)return KGFX_IMAGE_SAMPLE_NEAREST;
+    return KGFX_IMAGE_SAMPLE_SHARP;
+}
+
 static void kgfx_draw_entry_obj(uint16_t obj_idx, const kgfx_obj *o, const kgfx_resolved_obj *r, const kgfx_obj_snapshot *snap)
 {
     if (!o || !r || !snap)
         return;
 
     KGFX_PERF_INC(objects_drawn, 1);
+    g_gpu_ui_object = obj_idx;
 
     switch (o->kind)
     {
@@ -3548,6 +3727,8 @@ static void kgfx_draw_entry_obj(uint16_t obj_idx, const kgfx_obj *o, const kgfx_
                                  o->outline_width, o->outline, o->outline_alpha,
                                  &snap->bounds);
         }
+        else if ((o->u.rect.radius || o->u.rect.shadow || o->u.rect.blur) && o->outline_width<=32)
+            fx_draw_rect(o,r->origin_x,r->origin_y);
         else
         {
             bb_rect_clip(r->origin_x, r->origin_y, o->u.rect.w, o->u.rect.h, o->fill, o->alpha);
@@ -3581,6 +3762,7 @@ static void kgfx_draw_entry_obj(uint16_t obj_idx, const kgfx_obj *o, const kgfx_
             }
             else
             {
+                if(g_gpu_ui_capture){g_gpu_ui_capture_failed=1u;break;}
                 ktext_draw_str_align_outline(
                     t->font,
                     r->origin_x, r->origin_y,
@@ -3607,7 +3789,7 @@ static void kgfx_draw_entry_obj(uint16_t obj_idx, const kgfx_obj *o, const kgfx_
                                   im->src_w, im->src_h,
                                   im->stride_px,
                                   o->alpha,
-                                  im->sample_mode,
+                                  image_filter(im),
                                   px, py, o->rotation_deg,
                                   o->outline_width, o->outline, o->outline_alpha,
                                   &snap->bounds);
@@ -3635,7 +3817,7 @@ static void kgfx_draw_entry_obj(uint16_t obj_idx, const kgfx_obj *o, const kgfx_
                                                   im->stride_px,
                                                   im->content_version,
                                                   o->alpha,
-                                                  im->sample_mode);
+                                                  image_filter(im));
             }
 
             if (o->outline_width)
@@ -3648,6 +3830,36 @@ static void kgfx_draw_entry_obj(uint16_t obj_idx, const kgfx_obj *o, const kgfx_
     default:
         break;
     }
+}
+
+void kgfx_session_rect(int x,int y,unsigned w,unsigned h,kcolor fill,kcolor edge,
+                       unsigned border,unsigned radius,unsigned shadow)
+{
+    kgfx_obj o={0};
+    o.kind=KGFX_OBJ_RECT;
+    o.fill=fill; o.outline=edge; o.outline_width=border;
+    o.alpha=o.outline_alpha=255;
+    o.u.rect.w=w; o.u.rect.h=h;
+    o.u.rect.radius=radius; o.u.rect.shadow=shadow;
+    fx_draw_rect(&o,x,y);
+}
+
+void kgfx_session_icon(int x,int y,unsigned side,const uint32_t *pixels16)
+{
+    bb_blit_argb32_scaled_clip(x,y,side,side,pixels16,16,16,16,255,
+        side%16 ? KGFX_IMAGE_SAMPLE_SHARP : KGFX_IMAGE_SAMPLE_NEAREST);
+}
+
+void kgfx_session_cursor(kgfx_obj_handle cursor)
+{
+    const kgfx_obj *o=kgfx_obj_ref(cursor);
+    if (!o || o->kind!=KGFX_OBJ_IMAGE || !o->u.image.argb) return;
+    kgfx_resolved_obj r={0};
+    kgfx_obj_snapshot snap={0};
+    r.origin_x=o->u.image.x;
+    r.origin_y=o->u.image.y;
+    snap.bounds=fb_clip_rect();
+    kgfx_draw_entry_obj(cursor.idx,o,&r,&snap);
 }
 
 static int clip_valid(const kgfx_clip_rect *clip)
@@ -3728,7 +3940,7 @@ static int kgfx_image_cache_is_opaque_for_obj(uint16_t idx, const kgfx_obj *o)
                                         im->stride_px,
                                         im->w, im->h,
                                         im->content_version,
-                                        im->sample_mode,
+                                        image_filter(im),
                                         o->alpha);
 }
 
@@ -3767,6 +3979,12 @@ static int kgfx_opaque_occluder_bounds(uint16_t idx,
 
     if (!obj_world_bounds_clip(o, r->origin_x, r->origin_y, out))
         return 0;
+    // Only the solid centre can hide content behind a rounded rectangle.
+    if (o->kind == KGFX_OBJ_RECT && o->u.rect.radius) {
+        out->y0 += o->u.rect.radius;
+        out->y1 -= o->u.rect.radius;
+        if (out->y0 >= out->y1) return 0;
+    }
     if (!clip_intersect(out, &r->clip))
         return 0;
     if (!clip_intersect(out, &screen))
@@ -3776,7 +3994,7 @@ static int kgfx_opaque_occluder_bounds(uint16_t idx,
 
 static int kgfx_root_has_compositable_layer(uint16_t root_idx)
 {
-    if (!g_window_layers_enabled)
+    if (!g_window_layers_enabled || g_window_stack_on_base)
         return 0;
     for (uint32_t i = 0u; i < KGFX_MAX_COMPOSITION_LAYERS; ++i)
         if (g_window_layers[i].used && g_window_layers[i].compositable &&
@@ -3808,6 +4026,10 @@ static int kgfx_entry_selected(uint16_t root_idx)
     return 1;
 }
 
+static kgfx_clip_rect g_region_covers[KGFX_OCCLUSION_MAX_RECTS];
+static uint16_t g_region_cover_count;
+static uint8_t g_region_occluded[KGFX_MAX_OBJS];
+
 static int render_entry_region_fully_occluded(const kgfx_render_entry *entries,
                                               uint16_t n,
                                               uint16_t entry_pos,
@@ -3824,18 +4046,10 @@ static int render_entry_region_fully_occluded(const kgfx_render_entry *entries,
 
     uncovered[0] = *target;
 
-    for (uint16_t upper_pos = n; upper_pos > (uint16_t)(entry_pos + 1u); --upper_pos)
+    for (uint16_t upper_pos = 0u; upper_pos < g_region_cover_count; ++upper_pos)
     {
-        uint16_t upper_idx = entries[upper_pos - 1u].idx;
-        kgfx_clip_rect cover = {0, 0, 0, 0, 0};
+        kgfx_clip_rect cover = g_region_covers[upper_pos];
         uint16_t next_count = 0u;
-
-        if (upper_idx >= KGFX_MAX_OBJS || !current[upper_idx].renderable)
-            continue;
-        if (!kgfx_entry_selected(resolved[upper_idx].root_idx))
-            continue;
-        if (!kgfx_opaque_occluder_bounds(upper_idx, resolved, &cover))
-            continue;
 
         for (uint16_t i = 0; i < uncovered_count; ++i)
         {
@@ -3867,7 +4081,39 @@ static void render_entries_in_region(const kgfx_render_entry *entries,
         return;
 
     g_bb_clip = *region;
-    bb_clear_region(region, clear_color);
+    if (g_layer_alpha && g_gpu_ui_capture) {
+        g_layer_clear = 1u;
+        kgfx_gpu_capture_rect(region->x0, region->y0, region->x1-region->x0,
+                              region->y1-region->y0, (kcolor){0,0,0}, 0);
+        g_layer_clear = 0u;
+    } else if (g_layer_alpha) {
+        for (int y=region->y0; y<region->y1; ++y)
+            kgfx_store_u32_repeat((uint32_t *)(BB_ptr+y*BB_stride)+region->x0,0,region->x1-region->x0);
+    } else bb_clear_region(region, clear_color);
+
+    /* One reverse pass builds a bounded coverage set. Dense layouts never
+     * rescan the entire upper scene for every object. Dropping excess covers
+     * merely draws more pixels; it cannot hide visible content. */
+    g_region_cover_count = 0u;
+    for (uint16_t p = n; p > 0u; --p) {
+        uint16_t i = p - 1u, idx = entries[i].idx;
+        g_region_occluded[i] = 0u;
+        if (!current[idx].renderable || !kgfx_entry_selected(resolved[idx].root_idx)) continue;
+        kgfx_clip_rect draw = current[idx].bounds, cover;
+        if (!clip_intersect(&draw, region)) continue;
+        if (render_entry_region_fully_occluded(entries,n,i,resolved,current,&draw)) {
+            g_region_occluded[i]=1u;continue;
+        }
+        if (!kgfx_opaque_occluder_bounds(idx,resolved,&cover) || !clip_intersect(&cover,region)) continue;
+        for (uint16_t c=0u;c<g_region_cover_count;) {
+            kgfx_clip_rect old=g_region_covers[c];
+            if (cover.x0<=old.x0 && cover.y0<=old.y0 && cover.x1>=old.x1 && cover.y1>=old.y1)
+                g_region_covers[c]=g_region_covers[--g_region_cover_count];
+            else ++c;
+        }
+        if (g_region_cover_count<KGFX_OCCLUSION_MAX_RECTS)
+            g_region_covers[g_region_cover_count++]=cover;
+    }
 
     for (uint16_t i = 0; i < n; ++i)
     {
@@ -3883,7 +4129,7 @@ static void render_entries_in_region(const kgfx_render_entry *entries,
         draw_region = current[idx].bounds;
         if (!clip_intersect(&draw_region, region))
             continue;
-        if (render_entry_region_fully_occluded(entries, n, i, resolved, current, &draw_region))
+        if (g_region_occluded[i])
         {
             KGFX_PERF_INC(objects_occluded, 1);
             continue;
@@ -3910,6 +4156,14 @@ void kgfx_window_layers_prepare(const kgfx_obj_handle *roots,
     if (count > KGFX_MAX_COMPOSITION_LAYERS)
         count = KGFX_MAX_COMPOSITION_LAYERS;
     g_window_layer_root_count = 0u;
+    // Only backdrop sampling needs the lower windows in the same framebuffer.
+    for (uint32_t i=0;roots && i<count;++i) {
+        const kgfx_obj *root=kgfx_obj_ref(roots[i]);
+        if (!g_gpu_backdrop && root && root->kind==KGFX_OBJ_RECT && root->u.rect.blur && root->alpha!=255) {
+            count=0;
+            break;
+        }
+    }
     if (roots)
         for (uint32_t i = 0u; i < count; ++i)
             if (roots[i].idx >= 0 && kgfx_obj_ref(roots[i]))
@@ -3985,6 +4239,8 @@ void kgfx_gpu_overlay_present_cpu(const gpu_render_target *target,
         (int32_t)(damage_rect->y + damage_rect->height), 1u};
     if (!clip_intersect(&damage_clip, &saved_clip))
         goto restore;
+    // Empty foreground damage needs no readback of the finished GPU frame.
+    uint8_t needs_readback = !g_gpu_ui_capture && target->surface.generation;
     g_bb_clip = damage_clip;
 
     /* Windows are already in scanout. Draw non-window desktop foreground in
@@ -4016,6 +4272,13 @@ void kgfx_gpu_overlay_present_cpu(const gpu_render_target *target,
                 continue;
             if (!clip_intersect(&object_bounds, &damage_clip))
                 continue;
+            if (needs_readback) {
+                const uint64_t start=(uint64_t)damage_clip.y0*target->stride_bytes+(uint64_t)damage_clip.x0*4u;
+                const uint64_t length=(uint64_t)(damage_clip.y1-damage_clip.y0-1)*target->stride_bytes+
+                    (uint64_t)(damage_clip.x1-damage_clip.x0)*4u;
+                asm_dma_invalidate_range((uint8_t *)target->cpu_pixels+start,length);
+                needs_readback=0u;
+            }
             kgfx_draw_entry_obj(idx, &g_objs[idx], &g_render_resolved[idx],
                                 &g_render_current[idx]);
             if (!damage.enabled)
@@ -4028,7 +4291,7 @@ void kgfx_gpu_overlay_present_cpu(const gpu_render_target *target,
                 if (object_bounds.y1 > damage.y1) damage.y1 = object_bounds.y1;
             }
         }
-        if (damage.enabled)
+        if (damage.enabled && !g_gpu_ui_capture)
             for (int32_t y = damage.y0; y < damage.y1; ++y)
                 kgfx_flush_range_raw((uintptr_t)target->cpu_pixels +
                                          (uint64_t)y * target->stride_bytes +
@@ -4045,13 +4308,14 @@ restore:
     g_bb_clip = saved_clip;
 }
 
-static void kgfx_window_layer_release(kgfx_window_layer_state *layer)
+static int kgfx_window_layer_release(kgfx_window_layer_state *layer)
 {
     if (!layer)
-        return;
+        return -1;
     if (layer->surface.generation)
-        (void)gpu_render_surface_release(layer->surface);
+        if(gpu_render_surface_release(layer->surface))return -1;
     *layer = (kgfx_window_layer_state){0};
+    return 0;
 }
 
 static void kgfx_window_layer_forget(kgfx_window_layer_state *layer)
@@ -4089,6 +4353,37 @@ static uint64_t kgfx_window_layer_hash(uint16_t root_idx,
     return h;
 }
 
+/* Detect compatibility writes through kgfx_obj_ref without rebuilding the
+ * local scene, measuring every label and sorting every window on idle polls.
+ * Root motion and stacking affect composition, not retained content. */
+static uint64_t kgfx_window_source_hash(uint16_t root_idx,
+                                       const kgfx_resolved_obj *resolved,
+                                       uint32_t pad)
+{
+    uint64_t hash = 1469598103934665603ull;
+    const kgfx_resolved_obj local = {0};
+    for (uint16_t i = 0u; i < g_obj_count; ++i) {
+        if (!g_obj_used[i] || !resolved[i].ready || resolved[i].root_idx != root_idx)
+            continue;
+        kgfx_obj object = g_objs[i];
+        if (i == root_idx) {
+            object.u.rect.x = (int32_t)pad;
+            object.u.rect.y = (int32_t)pad;
+            object.u.rect.visual_y = 0;
+            object.u.rect.reveal = 0;
+            object.z = 0;
+        }
+        hash_mix_u16(&hash, i);
+        hash_mix_u16(&hash, g_obj_generation[i]);
+        hash_mix_u16(&hash, (uint16_t)object.parent_idx);
+        hash_mix_u16(&hash, object.parent_generation);
+        hash_mix_u64(&hash, obj_visual_hash(&object, &local));
+    }
+    return hash;
+}
+
+#include "kgfx_gpu_ui.inc"
+
 static int kgfx_window_layer_build(kgfx_window_layer_state *layer,
                                    kgfx_obj_handle root_handle,
                                    const kgfx_resolved_obj *desktop_resolved,
@@ -4108,10 +4403,14 @@ static int kgfx_window_layer_build(kgfx_window_layer_state *layer,
     uint32_t pad, actual_width, actual_height, surface_width, surface_height;
     int32_t global_x, global_y;
     uint64_t hash;
+    uint64_t source_hash;
     uint16_t n = 0u;
     gpu_render_rect old_destination;
+    int32_t old_z;
     uint8_t old_visible;
     uint8_t surface_changed = 0u;
+    gpu_render_rect painted = {0};
+    uint8_t painted_any = 0u;
 
     if (!layer || root_handle.idx < 0 ||
         (uint16_t)root_handle.idx >= g_obj_count ||
@@ -4121,28 +4420,75 @@ static int kgfx_window_layer_build(kgfx_window_layer_state *layer,
     if (!root || root->kind != KGFX_OBJ_RECT || !root->u.rect.w || !root->u.rect.h)
         return -1;
     pad = root->outline_width && root->outline_alpha ? root->outline_width : 0u;
+    const uint8_t alpha_layer = root->u.rect.radius || root->u.rect.shadow ||
+        root->alpha != 255 || (pad && root->outline_alpha != 255);
+    pad += root->u.rect.shadow;
+    const int16_t visual_y = root->u.rect.visual_y;
+    const uint16_t reveal = root->u.rect.reveal;
     actual_width = root->u.rect.w + pad * 2u;
     actual_height = root->u.rect.h + pad * 2u;
     /* The A7xx linear descriptor advertises Mesa's 256-byte pitch
      * alignment. Four-byte BGRX pixels therefore require 64-pixel rows. */
-    surface_width = (saved_width + 63u) & ~63u;
-    surface_height = saved_height;
+    surface_width = (actual_width + 63u) & ~63u;
+    surface_height = (actual_height + 63u) & ~63u;
     if (!surface_width || !surface_height || actual_width > surface_width ||
         actual_height > surface_height)
         return -1;
     global_x = desktop_resolved[root_handle.idx].origin_x - (int32_t)pad;
     global_y = desktop_resolved[root_handle.idx].origin_y - (int32_t)pad;
     old_destination = layer->destination;
+    old_z = layer->z;
     old_visible = layer->used && layer->compositable &&
                   old_destination.width && old_destination.height;
 
     if (!layer->surface.generation && !g_window_layer_updates_allowed)
         return 1;
+    if (layer->surface.generation &&
+        (layer->target.width < surface_width || layer->target.height < surface_height))
+    {
+        if (!g_window_layer_updates_allowed)
+            return 1;
+        if (old_visible)
+            gpu_composition_damage_add(old_destination);
+        desc=(gpu_render_surface_desc){surface_width,surface_height,GPU_RENDER_FORMAT_BGRX8888};
+        if (gpu_render_surface_reconfigure(layer->surface,&desc)==0) {
+            if (gpu_render_surface_target(layer->surface,&layer->target) ||
+                gpu_render_surface_texture(layer->surface,GPU_RENDER_SAMPLE_NEAREST,&layer->texture))
+                return -3;
+            layer->gpu_verified_features=0u;
+        } else {
+            gpu_render_status backend;gpu_render_query_status(&backend);
+            if(backend.capabilities&GPU_RENDER_CAP_UI_GEOMETRY) {
+                /* Oversized windows retain the allocation and paint through
+                 * the CPU base layer. Do not reintroduce live IOVA reuse. */
+                if(layer->compositable)g_have_prev_frame=0u;
+                layer->compositable=0u;return 1;
+            }
+            if(kgfx_window_layer_release(layer)) {
+                layer->compositable=0u;g_have_prev_frame=0u;return -3;
+            }
+        }
+    }
     if (!layer->surface.generation)
     {
+        if(U.resources_sealed)return -2;
         desc = (gpu_render_surface_desc){surface_width, surface_height,
                                          GPU_RENDER_FORMAT_BGRX8888};
-        if (gpu_render_surface_create(&desc, &layer->surface) != 0 ||
+        gpu_render_status backend;gpu_render_query_status(&backend);
+        uint64_t reserve=0u;
+        if(backend.capabilities&GPU_RENDER_CAP_UI_GEOMETRY) {
+            /* Keep backing and its IOVA stable through ordinary resize.
+             * Logical dimensions/pitch remain window-sized. */
+            uint64_t rw=((uint64_t)saved_width+2u*pad+63u)&~63ull;
+            uint64_t rh=((uint64_t)saved_height+2u*pad+63u)&~63ull;
+            reserve=rw*rh*4u;
+            uint64_t initial=(uint64_t)surface_width*surface_height*4u;
+            if(reserve<initial)reserve=initial;
+            if(reserve>GPU_RENDER_MAX_SURFACE_BYTES)reserve=GPU_RENDER_MAX_SURFACE_BYTES;
+        }
+        int create_rc=reserve?gpu_render_surface_create_reserved(&desc,reserve,&layer->surface):
+            gpu_render_surface_create(&desc,&layer->surface);
+        if (create_rc != 0 ||
             gpu_render_surface_target(layer->surface, &layer->target) != 0 ||
             gpu_render_surface_texture(layer->surface, GPU_RENDER_SAMPLE_NEAREST,
                                        &layer->texture) != 0)
@@ -4151,13 +4497,26 @@ static int kgfx_window_layer_build(kgfx_window_layer_state *layer,
             return -2;
         }
         layer->content_hash = 0u;
+        /* The allocator zeroes through the CPU mapping. Publish those dirty
+         * lines once before the GPU can become this target's writer. */
+        asm_dma_clean_range(layer->target.cpu_pixels,layer->target.cpu_bytes);
     }
+
+    source_hash = kgfx_window_source_hash((uint16_t)root_handle.idx, desktop_resolved, pad);
+    if (layer->compositable &&
+        ((!g_window_layer_updates_allowed) ||
+         (layer->source_hash == source_hash && layer->painted_width == actual_width &&
+          layer->painted_height == actual_height && color_equal(layer->clear_color, clear_color))))
+        goto position_layer;
+    ++g_metrics.layer_builds;
 
     saved_x = root->u.rect.x;
     saved_y = root->u.rect.y;
     saved_z = root->z;
     root->u.rect.x = (int32_t)pad;
     root->u.rect.y = (int32_t)pad;
+    root->u.rect.visual_y = 0;
+    root->u.rect.reveal = 0;
     root->z = 0;
     BB_ptr = (uint8_t *)layer->target.cpu_pixels;
     BB_stride = layer->target.stride_bytes;
@@ -4174,6 +4533,8 @@ static int kgfx_window_layer_build(kgfx_window_layer_state *layer,
     for (uint16_t i = 0u; i < g_obj_count; ++i)
     {
         if (!g_obj_used[i] || !g_objs[i].visible ||
+            !desktop_resolved[i].ready ||
+            desktop_resolved[i].root_idx != (uint16_t)root_handle.idx ||
             !resolve_obj(i, g_layer_resolved) ||
             g_layer_resolved[i].root_idx != (uint16_t)root_handle.idx)
             continue;
@@ -4187,30 +4548,103 @@ static int kgfx_window_layer_build(kgfx_window_layer_state *layer,
     sort_render_entries(g_layer_entries, n, g_layer_resolved);
     hash = kgfx_window_layer_hash((uint16_t)root_handle.idx,
                                   g_layer_resolved, g_layer_current);
-    if (!layer->compositable || layer->content_hash != hash)
+    if (!layer->compositable || layer->content_hash != hash ||
+        layer->painted_width != actual_width || layer->painted_height != actual_height ||
+        !color_equal(layer->clear_color, clear_color))
     {
         if (g_window_layer_updates_allowed)
         {
             uint8_t became_compositable = !layer->compositable;
+            kgfx_dirty_tiles tiles;
+            kgfx_obj_snapshot *previous = g_window_layer_previous[layer - g_window_layers];
+            uint16_t max_count = g_obj_count > layer->snapshot_count ?
+                g_obj_count : layer->snapshot_count;
+            dirty_tiles_init(&tiles);
+            if (became_compositable || layer->texture.window_alpha != alpha_layer ||
+                layer->painted_pad != pad || layer->painted_width != actual_width ||
+                layer->painted_height != actual_height ||
+                !color_equal(layer->clear_color, clear_color))
+                tiles.force_full = 1u;
+            else
+                for (uint16_t i = 0u; i < max_count; ++i)
+                    dirty_compare_and_accumulate(i < layer->snapshot_count ? &previous[i] : 0,
+                        i < g_obj_count ? &g_layer_current[i] : 0, &tiles);
             full = fb_clip_rect();
             g_render_filter_mode = 2u;
             g_render_filter_root = (uint16_t)root_handle.idx;
-            render_entries_in_region(g_layer_entries, n, g_layer_resolved,
-                                     g_layer_current, &full, clear_color);
+            // Draw changed regions into retained textures. The compositor can
+            // move or reveal a window without submitting its geometry again.
+            g_layer_alpha = alpha_layer;
+            uint8_t gpu_job=kgfx_gpu_ui_begin(layer,n);
+            if (tiles.force_full || !tiles.valid)
+            {
+                painted = (gpu_render_rect){0u, 0u, actual_width, actual_height};
+                painted_any = 1u;
+                g_metrics.layer_paint_pixels += (uint64_t)actual_width * actual_height;
+                if(!gpu_job)g_metrics.layer_clean_bytes += (uint64_t)actual_width * actual_height * 4u;
+                render_entries_in_region(g_layer_entries, n, g_layer_resolved,
+                                         g_layer_current, &full, clear_color);
+                for (uint32_t y = 0u; !gpu_job && y < actual_height; ++y)
+                    asm_dma_clean_range_raw((uint8_t *)layer->target.cpu_pixels +
+                        (uint64_t)y * layer->target.stride_bytes, (uint64_t)actual_width * 4u);
+            }
+            else
+            {
+                for (uint32_t ty = 0u; ty < tiles.rows; ++ty)
+                    for (uint32_t tx = 0u; tx < tiles.cols;)
+                    {
+                        if (!dirty_tiles_bit(&tiles, tx, ty)) { ++tx; continue; }
+                        uint32_t start = tx++;
+                        while (tx < tiles.cols && dirty_tiles_bit(&tiles, tx, ty)) ++tx;
+                        kgfx_clip_rect clip = dirty_tile_run_clip(&tiles, ty, start, tx);
+                        uint64_t pixels = (uint64_t)(clip.x1 - clip.x0) * (clip.y1 - clip.y0);
+                        g_metrics.layer_paint_pixels += pixels;
+                        if(!gpu_job)g_metrics.layer_clean_bytes += pixels * 4u;
+                        gpu_damage_add(&painted, &painted_any, (gpu_render_rect){
+                            (uint32_t)clip.x0, (uint32_t)clip.y0,
+                            (uint32_t)(clip.x1 - clip.x0), (uint32_t)(clip.y1 - clip.y0)});
+                        render_entries_in_region(g_layer_entries, n, g_layer_resolved,
+                                                 g_layer_current, &clip, clear_color);
+                        for (int32_t y = clip.y0; !gpu_job && y < clip.y1; ++y)
+                            asm_dma_clean_range_raw((uint8_t *)layer->target.cpu_pixels +
+                                (uint64_t)y * layer->target.stride_bytes + (uint64_t)clip.x0 * 4u,
+                                (uint64_t)(clip.x1 - clip.x0) * 4u);
+                    }
+            }
+            if(gpu_job && !kgfx_gpu_ui_finish(n,clear_color)) {
+                render_entries_in_region(g_layer_entries,n,g_layer_resolved,g_layer_current,&full,clear_color);
+                for(uint32_t y=0u;y<actual_height;++y)
+                    asm_dma_clean_range_raw((uint8_t *)layer->target.cpu_pixels+
+                        (uint64_t)y*layer->target.stride_bytes,(uint64_t)actual_width*4u);
+                painted=(gpu_render_rect){0u,0u,actual_width,actual_height};painted_any=1u;
+            }
+            kgfx_flush_commit();
+            g_layer_alpha = 0;
+            layer->texture.window_alpha = alpha_layer;
             g_render_filter_mode = 0u;
-            asm_dma_clean_range(layer->target.cpu_pixels,
-                                (uint64_t)layer->target.stride_bytes *
-                                    actual_height);
+            for (uint16_t i = 0u; i < g_obj_count; ++i)
+                previous[i] = g_layer_current[i];
+            layer->snapshot_count = g_obj_count;
+            layer->painted_width = actual_width;
+            layer->painted_height = actual_height;
+            layer->painted_pad = pad;
+            // A queued frame can still own this texture after the UI changes.
+            layer->painted_radius = root->u.rect.radius;
+            layer->painted_blur = root->u.rect.blur && root->alpha<255;
+            layer->clear_color = clear_color;
             layer->texture.device_coherent = 1u;
             layer->content_hash = hash;
+            layer->source_hash = source_hash;
             layer->compositable = 1u;
-            surface_changed = 1u;
-            if (became_compositable)
-                g_have_prev_frame = 0u;
+            surface_changed = painted_any;
+            // Desktop snapshot comparison removes the old software bounds.
+            // Promoting a window does not invalidate the entire wallpaper.
         }
     }
     root->u.rect.x = saved_x;
     root->u.rect.y = saved_y;
+    root->u.rect.visual_y = visual_y;
+    root->u.rect.reveal = reveal;
     root->z = saved_z;
     BB_ptr = saved_bb;
     BB_stride = saved_stride;
@@ -4220,9 +4654,23 @@ static int kgfx_window_layer_build(kgfx_window_layer_state *layer,
     FB.pitch = saved_pitch;
     g_bb_clip = saved_clip;
 
+position_layer:
+    /* A resize can arrive while a retained paint is awaiting its fence or
+     * presentation. Never sample newly exposed, still-unpainted capacity. */
+    if(layer->compositable) {
+        actual_width=layer->painted_width;actual_height=layer->painted_height;
+        global_x=desktop_resolved[root_handle.idx].origin_x-(int32_t)layer->painted_pad;
+        global_y=desktop_resolved[root_handle.idx].origin_y-(int32_t)layer->painted_pad;
+    }
+    layer->revealing=reveal && reveal<256;
+    if (layer->revealing && actual_height > 2u*layer->painted_pad) {
+        uint32_t body = actual_height - 2u*layer->painted_pad;
+        actual_height = layer->painted_pad + (uint32_t)(((uint64_t)body*reveal+255)/256);
+    }
     layer->root = root_handle;
     layer->root_idx = (uint16_t)root_handle.idx;
     layer->z = desktop_resolved[root_handle.idx].root_z;
+    if(old_visible&&old_z!=layer->z)gpu_composition_damage_add(old_destination);
     layer->used = 1u;
     layer->destination = (gpu_render_rect){
         global_x < 0 ? 0u : (uint32_t)global_x,
@@ -4256,22 +4704,40 @@ static int kgfx_window_layer_build(kgfx_window_layer_state *layer,
          old_destination.width != layer->destination.width ||
          old_destination.height != layer->destination.height))
         gpu_composition_damage_add(old_destination);
-    if (surface_changed || !old_visible ||
+    if (!old_visible ||
         old_destination.x != layer->destination.x ||
         old_destination.y != layer->destination.y ||
         old_destination.width != layer->destination.width ||
         old_destination.height != layer->destination.height)
         gpu_composition_damage_add(layer->destination);
+    else if (surface_changed)
+    {
+        kgfx_clip_rect screen_damage = {
+            global_x + (int32_t)painted.x, global_y + (int32_t)painted.y,
+            global_x + (int32_t)(painted.x + painted.width),
+            global_y + (int32_t)(painted.y + painted.height), 1u};
+        kgfx_clip_rect screen = fb_clip_rect();
+        if (clip_intersect(&screen_damage, &screen))
+            gpu_composition_damage_add((gpu_render_rect){
+                (uint32_t)screen_damage.x0, (uint32_t)screen_damage.y0,
+                (uint32_t)(screen_damage.x1 - screen_damage.x0),
+                (uint32_t)(screen_damage.y1 - screen_damage.y0)});
+    }
     return 0;
 }
 
 static void kgfx_window_layers_sync(const kgfx_resolved_obj *resolved,
                                     kcolor clear_color)
 {
+    static uint32_t next_layer;
     if (!g_window_layers_enabled)
         return;
-    for (uint32_t i = 0u; i < KGFX_MAX_COMPOSITION_LAYERS; ++i)
+    uint32_t start=next_layer;
+    g_window_stack_on_base=0;
+    for (uint32_t step = 0u; step < KGFX_MAX_COMPOSITION_LAYERS; ++step)
     {
+        uint32_t i=(start+step)%KGFX_MAX_COMPOSITION_LAYERS;
+        if(kgfx_gpu_ui_busy())g_window_layer_updates_allowed=0u;
         kgfx_window_layer_state *layer = &g_window_layers[i];
         if (i >= g_window_layer_root_count)
         {
@@ -4293,8 +4759,26 @@ static void kgfx_window_layers_sync(const kgfx_resolved_obj *resolved,
                 continue;
             kgfx_window_layer_forget(layer);
         }
+        uint8_t was_busy=kgfx_gpu_ui_busy();
         (void)kgfx_window_layer_build(layer, g_window_layer_roots[i],
                                       resolved, clear_color);
+        if(!was_busy && kgfx_gpu_ui_busy())next_layer=(i+1u)%KGFX_MAX_COMPOSITION_LAYERS;
+    }
+    // The base is always below every retained texture. If an upper window
+    // is waiting for a surface, paint this frame in normal desktop order.
+    // Keep the cached surfaces intact for the following frame.
+    for (uint32_t i=0;i<g_window_layer_root_count;++i) {
+        kgfx_obj_handle handle=g_window_layer_roots[i];
+        const kgfx_obj *root=kgfx_obj_ref(handle);
+        if (!root || !root->visible || kgfx_root_has_compositable_layer(handle.idx)) continue;
+        for (uint32_t j=0;j<g_window_layer_root_count;++j) {
+            const kgfx_window_layer_state *layer=&g_window_layers[j];
+            if (layer->used && layer->compositable &&
+                (layer->z<root->z || (layer->z==root->z && layer->root_idx<handle.idx))) {
+                g_window_stack_on_base=1;
+                return;
+            }
+        }
     }
 }
 
@@ -4342,9 +4826,14 @@ static void kgfx_window_layers_filter_desktop_snapshots(
     }
     for (uint16_t i = 0u; i < g_obj_count; ++i)
     {
-        if (!current[i].in_use || !resolved[i].ready ||
-            !kgfx_root_has_compositable_layer(resolved[i].root_idx))
+        if (!current[i].in_use || !resolved[i].ready) continue;
+        uint16_t root = resolved[i].root_idx;
+        if (kgfx_root_is_gpu_foreground(root) ||
+            (g_gpu_overlay_object.idx >= 0 && root == (uint16_t)g_gpu_overlay_object.idx)) {
+            current[i].foreground = 1u;
             continue;
+        }
+        if (!kgfx_root_has_compositable_layer(root)) continue;
         /* This subtree lives in a retained GPU layer. Its position/content
          * affects composition damage, never the immutable desktop base. */
         current[i].renderable = 0u;
@@ -4355,12 +4844,47 @@ static void kgfx_window_layers_filter_desktop_snapshots(
     }
 }
 
+// Read only completed retained content. A compositor sampling the same
+// texture is read-only. Never read a layer during a GPU paint.
+int kgfx_window_thumbnail(kgfx_obj_handle root,uint32_t *pixels,
+                          uint32_t width,uint32_t height,uint64_t *version)
+{
+    if(!g_window_layers_enabled || !pixels || !version || !width || !height ||
+       width>512 || height>320 || !kgfx_obj_ref(root))return -1;
+    if(kgfx_gpu_ui_busy())return 0;
+    for(unsigned i=0;i<KGFX_MAX_COMPOSITION_LAYERS;i++){
+        const kgfx_window_layer_state *layer=&g_window_layers[i];
+        if(!layer->used || !layer->compositable || layer->root.idx!=root.idx ||
+           layer->root.generation!=root.generation)continue;
+        const gpu_render_texture *t=&layer->texture;
+        unsigned pad=layer->painted_pad;
+        if(!t->cpu_pixels || layer->painted_width>t->width || layer->painted_height>t->height ||
+           layer->painted_width<=2*pad || layer->painted_height<=2*pad)return -1;
+        if(*version && *version==layer->content_hash)return 0;
+        unsigned w=layer->painted_width-2*pad,h=layer->painted_height-2*pad;
+        unsigned dw=width,dh=height;
+        if(w*height>h*width)dh=h*width/w;else dw=w*height/h;
+        if(!dw || !dh)return -1;
+        kgfx_store_u32_repeat(pixels,0xff191b20u,width*height);
+        for(unsigned y=0;y<dh;++y){
+            unsigned sy=pad+(2*y+1)*h/(2*dh);
+            const uint32_t *row=(const uint32_t *)((const uint8_t *)t->cpu_pixels+sy*t->stride_bytes)+pad;
+            asm_dma_invalidate_range(row,w*4u);
+            uint32_t *dst=pixels+(y+(height-dh)/2)*width+(width-dw)/2;
+            for(unsigned x=0;x<dw;++x)dst[x]=row[(2*x+1)*w/(2*dw)]|0xff000000u;
+        }
+        *version=layer->content_hash;
+        return 1;
+    }
+    return -1;
+}
+
 uint32_t kgfx_window_layers_snapshot(kgfx_composition_layer *out_layers,
                                      uint32_t capacity)
 {
     uint32_t count = 0u;
 
-    if (!out_layers || !capacity || !g_window_layers_enabled)
+    if (!out_layers || !capacity || !g_window_layers_enabled || g_window_stack_on_base)
         return 0u;
     for (uint32_t i = 0u; i < KGFX_MAX_COMPOSITION_LAYERS && count < capacity; ++i)
     {
@@ -4369,6 +4893,10 @@ uint32_t kgfx_window_layers_snapshot(kgfx_composition_layer *out_layers,
             !layer->destination.width || !layer->destination.height)
             continue;
         out_layers[count++] = (kgfx_composition_layer){
+            .blur = g_gpu_backdrop && layer->painted_blur,
+            .radius = layer->painted_radius,
+            .revealing = layer->revealing,
+            .pad = layer->painted_pad,
             .texture = layer->texture,
             .source_rect = {layer->source_x, layer->source_y,
                             layer->destination.width,
@@ -4496,6 +5024,7 @@ static void render_dirty_tile_runs(const kgfx_dirty_tiles *tiles,
 
 int kgfx_scene_init(void)
 {
+    g_cpu_damage_count=0;
     if (!FB.base || !FB.pitch || !FB.width || !FB.height)
         return -1;
     uint64_t need = (uint64_t)FB.pitch * FB.height;
@@ -4629,6 +5158,14 @@ int kgfx_gpu_frame_damage(gpu_render_rect *out_damage)
     return 0;
 }
 
+void kgfx_gpu_force_composition_frame(void)
+{
+    if (!g_gpu_present_enabled)
+        return;
+    gpu_composition_damage_add(
+        (gpu_render_rect){0u, 0u, FB.width, FB.height});
+}
+
 void kgfx_gpu_frame_submitted(void)
 {
     uint8_t next;
@@ -4636,6 +5173,7 @@ void kgfx_gpu_frame_submitted(void)
 
     if (!g_gpu_present_enabled)
         return;
+    kgfx_gpu_ui_frame_submitted();
     damage = g_gpu_base_damage;
     next = (uint8_t)(g_gpu_backbuffer_index ^ 1u);
     /* Keep both retained frames coherent by copying only the pixels changed
@@ -4680,7 +5218,10 @@ void kgfx_present_backbuffer_cpu(void)
 static void store_prev_snapshots(const kgfx_obj_snapshot *current, uint16_t count, kcolor clear_color)
 {
     for (uint16_t i = 0; i < count; ++i)
+    {
         g_prev_snapshot[i] = current[i];
+        g_image_damage[i] = (kgfx_image_damage_state){0};
+    }
     for (uint16_t i = count; i < g_prev_snapshot_count; ++i)
         g_prev_snapshot[i] = (kgfx_obj_snapshot){0};
     g_prev_snapshot_count = count;
@@ -4690,7 +5231,6 @@ static void store_prev_snapshots(const kgfx_obj_snapshot *current, uint16_t coun
 
 void kgfx_render_all(kcolor clear_color)
 {
-    g_cpu_damage_count=0;
     kgfx_resolved_obj *resolved = g_render_resolved;
     kgfx_render_entry *entries = g_render_entries;
     kgfx_obj_snapshot *current = g_render_current;
@@ -4703,6 +5243,7 @@ void kgfx_render_all(kcolor clear_color)
         return;
 
     render_started = kgfx_counter_now();
+    ++g_metrics.calls;
 
     for (uint16_t i = 0; i < g_obj_count; ++i)
     {
@@ -4752,6 +5293,22 @@ void kgfx_render_all(kcolor clear_color)
         {
             kgfx_obj_snapshot *prev = (i < g_prev_snapshot_count) ? &g_prev_snapshot[i] : 0;
             kgfx_obj_snapshot *curr = (i < g_obj_count) ? &current[i] : 0;
+            // Overlays are painted after the window stack. Preserve their
+            // snapshots for GPU submission while leaving the base untouched.
+            if ((prev && prev->foreground) || (curr && curr->foreground)) {
+                if (prev && curr && prev->foreground && curr->foreground &&
+                    prev->renderable == curr->renderable && prev->visual_hash == curr->visual_hash &&
+                    clip_equal(&prev->bounds, &curr->bounds)) continue;
+                const kgfx_obj_snapshot *pair[2] = {prev,curr};
+                for (unsigned j=0; j<2; ++j) {
+                    const kgfx_obj_snapshot *s=pair[j];
+                    if (!s || !s->renderable) continue;
+                    if (!s->foreground) dirty_tiles_mark_rect(&dirty_tiles,&s->bounds);
+                    else gpu_composition_damage_add((gpu_render_rect){
+                        s->bounds.x0,s->bounds.y0,s->bounds.x1-s->bounds.x0,s->bounds.y1-s->bounds.y0});
+                }
+                continue;
+            }
             dirty_compare_and_accumulate(prev, curr, &dirty_tiles);
         }
 
@@ -4761,9 +5318,18 @@ void kgfx_render_all(kcolor clear_color)
 
     if (!full_redraw && !dirty_tiles_any(&dirty_tiles))
     {
+        ++g_metrics.idle_calls;
         store_prev_snapshots(current, g_obj_count, clear_color);
+        uint64_t frequency = kgfx_counter_frequency();
+        if (frequency)
+            g_last_render_us = ((kgfx_counter_now() - render_started) * 1000000u) / frequency;
+        g_metrics.last_prepare_us = g_last_render_us;
+        g_metrics.last_paint_us = 0u;
+        g_metrics.last_total_us = g_last_render_us;
         return;
     }
+
+    uint64_t paint_started = kgfx_counter_now();
 
     // 4) refresh dirty backbuffer regions and present them
     if (full_redraw)
@@ -4788,7 +5354,12 @@ void kgfx_render_all(kcolor clear_color)
         uint64_t frequency = kgfx_counter_frequency();
         uint64_t elapsed = kgfx_counter_now() - render_started;
         if (frequency)
+        {
             g_last_render_us = (elapsed * 1000000u) / frequency;
+            g_metrics.last_prepare_us = ((paint_started - render_started) * 1000000u) / frequency;
+            g_metrics.last_paint_us = ((kgfx_counter_now() - paint_started) * 1000000u) / frequency;
+            g_metrics.last_total_us = g_last_render_us;
+        }
     }
 }
 
@@ -4800,4 +5371,25 @@ uint64_t kgfx_rendered_frame_count(void)
 uint64_t kgfx_last_render_us(void)
 {
     return g_last_render_us;
+}
+
+void kgfx_render_metrics_read(kgfx_render_metrics *out)
+{
+    if (!out) return;
+    *out = g_metrics;
+#if KGFX_ENABLE_PERF_COUNTERS
+    out->objects_visited = g_perf.objects_visited;
+    out->objects_drawn = g_perf.objects_drawn;
+    out->objects_occluded = g_perf.objects_occluded;
+    out->present_bytes = g_perf.present_bytes;
+    out->flush_bytes = g_perf.flush_bytes;
+#endif
+}
+
+void kgfx_render_metrics_reset(void)
+{
+    g_metrics = (kgfx_render_metrics){0};
+#if KGFX_ENABLE_PERF_COUNTERS
+    g_perf = (kgfx_perf_counters){0};
+#endif
 }

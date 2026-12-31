@@ -70,6 +70,18 @@ extern "C" void terminal_flush_log(void)
     g_terminals[0]->FlushLog();
 }
 
+extern "C" int terminal_session_busy(void)
+{
+    for(auto *term:g_terminals)if(term && term->SessionBusy())return 1;
+    return 0;
+}
+
+extern "C" int terminal_flush_session_history(void)
+{
+    for(auto *term:g_terminals)if(term && !term->FlushSessionHistory())return -1;
+    return 0;
+}
+
 extern "C" void terminal_print(const char *s)
 {
     terminal_capture_feed("", s, 1u);

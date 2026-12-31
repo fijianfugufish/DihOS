@@ -12,8 +12,8 @@ constexpr uint32_t historyMax = DIHOS_MODE_HISTORY_CAP * (16384u + (DIHOS_HISTOR
 static const char *recordPath(uint32_t magic, unsigned slot)
 {
     if (magic == historyMagic)
-        return slot ? "0:/Documents/Terminal/history.1" : "0:/Documents/Terminal/history.0";
-    return slot ? "0:/Documents/Terminal/settings.1" : "0:/Documents/Terminal/settings.0";
+        return desktop_profile_path(slot ? "0:/Documents/Terminal/history.1" : "0:/Documents/Terminal/history.0");
+    return desktop_profile_path(slot ? "0:/Documents/Terminal/settings.1" : "0:/Documents/Terminal/settings.0");
 }
 
 static uint32_t recordChecksum(const TerminalRecord *record)
@@ -117,7 +117,7 @@ static bool storeRecord(TerminalRecord *r, uint64_t &generation)
 {
     if (!kfile_storage_writable() || generation == UINT64_MAX) return false;
     const char *path = recordPath(r->magic, (generation + 1u) & 1u);
-    if (!dihos_terminal_write_allowed(path + 2)) return false;
+    if (!*path || !dihos_terminal_write_allowed(path + 2)) return false;
     FILINFO info;
     const char *folder = "0:/Documents/Terminal";
     FRESULT found = f_stat(folder, &info);

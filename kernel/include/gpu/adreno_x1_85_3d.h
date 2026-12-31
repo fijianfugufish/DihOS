@@ -19,8 +19,8 @@ typedef struct adreno_x1_85_3d_draw
     const mesart_renderer_graphics_pipeline *pipeline;
     const gpu_render_target *target;
     uint64_t target_gpu_va;
-    /* The first profile's geometry is a kernel-owned three-vertex vec2
-     * buffer.  This address is never supplied by Mesart EL0 or MPIP. */
+    /* Kernel-owned position or position/UV geometry. UI triangle lists are
+     * bounded by GPU_RENDER_MAX_UI_VERTICES. EL0 and MPIP supply no address. */
     uint64_t vertex_buffer_gpu_va;
     uint32_t vertex_buffer_bytes;
     uint32_t vertex_buffer_stride;
@@ -38,6 +38,9 @@ typedef struct adreno_x1_85_3d_draw
     /* Kernel-only compositor mode: expand safe +/-0.65 clip geometry to the
      * full viewport without exposing viewport state through the render ABI. */
     uint8_t expand_safe_viewport;
+    uint8_t ui_geometry;
+    uint8_t alpha_blend;
+    gpu_render_rect scissor;
     /* Default GLSL uniforms are lowered by Mesa to application UBO 0.  These
      * addresses always come from the fixed kernel-owned uniform pool, never
      * from Mesart EL0 or a signed artifact. */

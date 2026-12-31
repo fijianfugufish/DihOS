@@ -87,7 +87,9 @@ int64_t dihos_user_window_call(const aarch64_user_vm *vm,uint64_t owner,uint64_t
    if(s->written!=s->region.width*s->region.height)return -11;
    for(uint32_t y=0;y<s->region.height;++y){uint32_t at=(s->region.y+y)*s->width+s->region.x;
     for(uint32_t x=0;x<s->region.width;++x)s->front[at+x]=s->back[at+x];}
-   backend.present(a[0],s->front);s->region_active=0;s->written=0;return 0;
+   if(backend.present_region)backend.present_region(a[0],s->front,&s->region);
+   else backend.present(a[0],s->front);
+   s->region_active=0;s->written=0;return 0;
   }
   if(s->written!=s->width*s->height)return -11;
   backend.present(a[0],s->back);uint32_t *old=s->front;s->front=s->back;s->back=old;s->written=0;return 0;

@@ -110,6 +110,31 @@ static int map_page(gpu_iommu_domain *domain, uint64_t iova, uint64_t phys,
     return 0;
 }
 
+int gpu_iommu_unmap_buffer(gpu_iommu_domain *domain,gpu_buffer *buffer)
+{
+    if(!domain||!buffer||!buffer->iova||!buffer->size_bytes || !buffer->phys ||
+        (buffer->iova&(GPU_IOMMU_PAGE_SIZE-1u)) ||
+        buffer->size_bytes>UINT64_MAX-(GPU_IOMMU_PAGE_SIZE-1u))return -1;
+    uint64_t bytes=align_up(buffer->size_bytes,GPU_IOMMU_PAGE_SIZE);
+    if(buffer->iova+bytes<buffer->iova || domain->va_bits>GPU_IOMMU_MAX_VA_BITS ||
+        domain->va_bits<GPU_IOMMU_MIN_VA_BITS || buffer->iova+bytes>(1ull<<domain->va_bits))return -1;
+    /* Validate every page before removing any ownership. */
+    for(uint64_t offset=0u;offset<bytes;offset+=GPU_IOMMU_PAGE_SIZE) {
+        uint64_t leaf=0u;
+        if(gpu_iommu_query_page(domain,buffer->iova+offset,&leaf) ||
+            (leaf&3u)!=3u || (leaf&GPU_IOMMU_ADDR_MASK)!=(buffer->phys+offset))return -2;
+    }
+    for(uint64_t offset=0u;offset<bytes;offset+=GPU_IOMMU_PAGE_SIZE) {
+        uint64_t address=buffer->iova+offset;
+        gpu_buffer *table=find_table(domain,domain->root_phys);
+        for(uint32_t level=domain->root_level;level<3u;++level)
+            table=find_table(domain,((uint64_t *)table->cpu)[table_index(address,level)]);
+        ((uint64_t *)table->cpu)[table_index(address,3u)]=0u;
+    }
+    if(domain->mapping_count)--domain->mapping_count;
+    return 0;
+}
+
 int gpu_iommu_domain_init(gpu_iommu_domain *domain, uint32_t va_bits)
 {
     gpu_buffer *root;

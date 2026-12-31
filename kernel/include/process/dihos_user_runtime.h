@@ -25,6 +25,7 @@ typedef struct dihos_user_task_info {
     uint32_t threads_held;
     uint64_t inspection_owner,thread_detaches;
     char last_log[257];
+    char name[128];
 } dihos_user_task_info;
 
 /* Initial native-task exercise, not an engine loader or a new SACX ABI.
@@ -42,6 +43,8 @@ int dihos_user_runtime_set_interactive(dihos_process_handle,uint32_t quantum_us)
 int dihos_user_runtime_stop(dihos_process_handle handle);
 void dihos_user_runtime_stop_all(void);
 uint32_t dihos_user_runtime_snapshot(dihos_user_task_info *out,uint32_t capacity);
+uint32_t dihos_user_runtime_app_key(uint64_t owner);
+void dihos_user_runtime_set_name(dihos_process_handle handle,const char *name);
 int dihos_user_spawn_elf(const void *data,uint64_t bytes,dihos_process_handle *out);
 /* On success, consumes pmem-owned page-aligned source. Caller retains it on error. */
 int dihos_user_spawn_owned_elf(void *data,uint64_t bytes,uint64_t pages,dihos_process_handle *out);

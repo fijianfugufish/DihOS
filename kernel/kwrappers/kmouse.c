@@ -1,4 +1,5 @@
 #include "kwrappers/kmouse.h"
+#include "kwrappers/kinput_scroll.h"
 #include "kwrappers/kgfx.h"
 #include "kwrappers/kimg.h"
 #include "kwrappers/kinput.h"
@@ -866,12 +867,18 @@ kmouse_cursor kmouse_current_cursor(void)
     return G.active_cursor;
 }
 
+static uint8_t reverse_scroll;
+void kmouse_set_reverse_scroll(uint8_t reverse)
+{
+    reverse_scroll = !!reverse;
+}
+
 void kmouse_set_sensitivity_pct(uint32_t pct)
 {
     if (pct < 10u)
         pct = 10u;
-    if (pct > 400u)
-        pct = 400u;
+    if (pct > 500u)
+        pct = 500u;
     G.sensitivity_pct = pct;
 }
 
@@ -888,6 +895,12 @@ void kmouse_set_visible(uint8_t visible)
         cursor_obj->visible = G.state.visible;
 }
 
+void kmouse_consume_frame(void)
+{
+    G.state.buttons=0;
+    G.state.wheel=G.state.scroll_adjust96=G.state.dx=G.state.dy=0;
+}
+
 void kmouse_update(void)
 {
     kinput_mouse_state raw = {0};
@@ -899,7 +912,11 @@ void kmouse_update(void)
 
     G.state.dx = kmouse_scale_delta(raw.dx, G.sensitivity_pct);
     G.state.dy = kmouse_scale_delta(raw.dy, G.sensitivity_pct);
-    G.state.wheel = raw.wheel;
+    G.state.wheel = reverse_scroll && raw.wheel != INT32_MIN ? -raw.wheel : raw.wheel;
+    G.state.scroll_adjust96=reverse_scroll?-raw.scroll_adjust96:raw.scroll_adjust96;
+    // The cursor curve emits whole units before sensitivity is applied.
+    // Recover the residual for drag tracking, especially at 500% speed.
+    G.state.cursor_fraction_y=raw.absolute?0:kinput_drag_fraction(raw.cursor_remainder_y,G.sensitivity_pct);
     G.state.buttons = raw.buttons;
 
     if (raw.absolute)

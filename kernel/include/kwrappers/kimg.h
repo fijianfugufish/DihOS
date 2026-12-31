@@ -48,6 +48,8 @@ enum
 
 // Save ARGB pixels to PNG, baseline JPEG, or 32-bit BMP.
 int kimg_save(const kimg *img, const char *path, uint32_t format, uint32_t quality);
+// Create a new PNG only. 0 saved, 1 name in use, -1 failure.
+int kimg_create_png(const kimg *img,const char *path);
 int kimg_save_ex(const kimg *img, const char *path, uint32_t format, uint32_t quality, uint32_t flags);
 int kimg_encode_alloc(const kimg *img, uint32_t format, uint32_t quality,
                       uint8_t **out_data, uint32_t *out_size, uint64_t *out_pages);

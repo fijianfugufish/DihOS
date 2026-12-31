@@ -21,6 +21,8 @@ extern "C"
     void terminal_clear(void);
     void terminal_clear_no_flush(void);
     void terminal_flush_log(void);
+    int terminal_session_busy(void);
+    int terminal_flush_session_history(void);
     /* Screen-only checkpoints: do not issue filesystem I/O while diagnosing it. */
     void terminal_boot_progress_enable(uint8_t enabled);
     void terminal_boot_progress(const char *stage);

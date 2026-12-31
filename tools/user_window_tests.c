@@ -12,6 +12,8 @@ int aarch64_user_vm_copy_out(const aarch64_user_vm *v,uint64_t p,const void *src
 static int open_window(uint64_t h,const sacx_user_window_desc *d,const uint32_t *p){assert(h && ((d->width==64 && d->height==32)||(d->width==256 && d->height==128)) && p[0]==0xffffffff);visible=p;++created;return 0;}
 static void show(uint64_t h,const uint32_t *p){assert(h && p);visible=p;++presented;}
 static void close_window(uint64_t h){assert(h);++destroyed;visible=0;}
+static unsigned region_presented;
+static void show_region(uint64_t h,const uint32_t *p,const sacx_user_window_region *r){assert(r->x==2&&r->y==3&&r->width==1&&r->height==1);++region_presented;show(h,p);}
 static int64_t call(uint64_t owner,uint64_t op,uint64_t a,uint64_t b,uint64_t c){uint64_t args[]={a,b,c};return dihos_user_window_call(0,owner,op,args);}
 static int64_t create(uint64_t owner){sacx_user_window_desc d={64,32,"Owned surface"};memcpy(user,&d,sizeof(d));return call(owner,SACX_USER_WINDOW_CREATE,0x1000,sizeof(d),0);}
 int main(void){
@@ -73,6 +75,11 @@ int main(void){
  assert(!call(1,SACX_USER_WINDOW_WRITE,h,0x1000,2048));assert(!call(1,SACX_USER_WINDOW_PRESENT,h,0,0));
  assert(visible[0]==0xff556677 && visible[2047]==0xff556677);
  assert(!call(1,SACX_USER_WINDOW_CLOSE,h,0,0) && !allocations);
+ backend.present_region=show_region;assert(!dihos_user_window_set_backend(&backend));
+ h=create(1);assert(h>0);r=(sacx_user_window_region){2,3,1,1};memcpy(user,&r,sizeof(r));
+ assert(!call(1,SACX_USER_WINDOW_REGION,h,0x1000,sizeof(r)));((uint32_t *)user)[0]=0xff102030;
+ assert(!call(1,SACX_USER_WINDOW_WRITE,h,0x1000,1)&&!call(1,SACX_USER_WINDOW_PRESENT,h,0,0));
+ assert(region_presented==1&&visible[3*64+2]==0xff102030);assert(!call(1,SACX_USER_WINDOW_CLOSE,h,0,0));
  puts("PASS: owned windows, capability-independent owner checks, generation reuse, bounded atomic frames, protected buffers, ordered clicks, overflow reset and OOM/exit cleanup");
  puts("PASS: 64 KiB uploads use 16 bounded page copies, reject a protected later page before mutation and keep presentation atomic");
  puts("PASS: packed damage preserves surrounding pixels, rejects invalid owners/bounds/protected pages and interoperates with full frames");

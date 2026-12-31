@@ -5,6 +5,8 @@
 #include "kwrappers/kgfx.h"
 #include "memory/pmem.h"
 #include "terminal/terminal_api.h"
+#include "asm/asm.h"
+#include "system/dihos_time.h"
 
 #define KEMOJI_PATH_MAX 192u
 #define KEMOJI_CACHE_MAX 96u
@@ -14,12 +16,14 @@ typedef struct {
     uint8_t *data;
     uint32_t size, cmap, sbix, glyph_count, sbix_length;
     uint32_t cblc, cbdt, cblc_length, cbdt_length;
-    uint8_t loaded;
+    uint8_t loaded,stream;
 } kemoji_font_state;
 
 static char G_path[KEMOJI_PATH_MAX] = "0:/OS/System/Fonts/Emoji.ttf";
 static uint32_t G_face_index = 0u;
 static kemoji_font_state G_font;
+static int emoji_ready;
+void kemoji_enable_demand_load(void){emoji_ready=1;}
 static kemoji_cache_entry G_cache[KEMOJI_CACHE_MAX];
 static uint8_t G_reported_load;
 static uint8_t G_reported_glyph;
@@ -71,10 +75,16 @@ static int find_table(uint32_t face, const char tag[4], uint32_t *out_off, uint3
     return -1;
 }
 
+#include "kemoji_index.inc"
+
 static int load_font(void)
 {
     uint32_t face = 0u, cmap_len = 0u, maxp = 0u, maxp_len = 0u;
     if (G_font.loaded) return 0;
+    uint64_t start=dihos_time_monotonic_ms();
+    int indexed=load_bitmap_index();
+    if(indexed<0)return -1;
+    if(indexed>0)goto ready;
     if (read_all(G_path, &G_font.data, &G_font.size) != 0) {
         if (!G_reported_load) { terminal_warn("emoji font: could not read configured font file"); G_reported_load = 1u; }
         return -1;
@@ -93,7 +103,10 @@ static int load_font(void)
     G_font.glyph_count = be16(G_font.data + maxp + 4u);
     if (!G_font.glyph_count || cmap_len < 4u ||
         (G_font.sbix_length < 12u && (G_font.cblc_length < 8u || G_font.cbdt_length < 4u))) return -1;
+ready:
     G_font.loaded = 1u;
+    terminal_print("emoji font: load ms (hex) ");
+    terminal_print_inline_hex64(dihos_time_monotonic_ms()-start);
     if (!G_reported_load) { terminal_success(G_font.cblc_length ? "emoji font: cbdt/cblc ready" : "emoji font: sbix ready"); G_reported_load = 1u; }
     return 0;
 }
@@ -106,10 +119,12 @@ static uint32_t glyph_for(uint32_t cp)
     if (!range_ok(G_font.cmap + 4u, (uint32_t)count * 8u, G_font.size)) return 0u;
     for (uint32_t i = 0u; i < count; ++i) {
         const uint8_t *rec = G_font.data + G_font.cmap + 4u + i * 8u;
-        uint32_t sub = G_font.cmap + be32(rec + 4u);
+        uint32_t offset=be32(rec+4u);
+        if(offset>G_font.size-G_font.cmap)continue;
+        uint32_t sub = G_font.cmap + offset;
         if (!range_ok(sub, 16u, G_font.size) || be16(G_font.data + sub) != 12u) continue;
         uint32_t groups = be32(G_font.data + sub + 12u);
-        if (!range_ok(sub + 16u, groups * 12u, G_font.size)) continue;
+        if (groups>(G_font.size-sub-16u)/12u) continue;
         for (uint32_t g = 0u; g < groups; ++g) {
             const uint8_t *group = G_font.data + sub + 16u + g * 12u;
             uint32_t first = be32(group), last = be32(group + 4u);
@@ -122,6 +137,13 @@ static uint32_t glyph_for(uint32_t cp)
 static kemoji_cache_entry *cache_for(uint32_t cp)
 {
     kemoji_cache_entry *free_slot = 0;
+    if(!emoji_ready || cp<128)return 0;
+    // Panic rendering must never call into USB or the image decoder.
+    if(asm_aa64_panic_active()){
+        for(unsigned i=0;i<KEMOJI_CACHE_MAX;++i)
+            if(G_cache[i].state && G_cache[i].cp==cp && G_cache[i].image.px)return &G_cache[i];
+        return 0;
+    }
     /* The filesystem may not be mounted during early console output.  Do not
        cache that transient failure: a later text draw can then load the font. */
     if (load_font() != 0) return 0;
@@ -152,19 +174,22 @@ static kemoji_cache_entry *cache_for(uint32_t cp)
         const uint8_t *cblc = G_font.data + G_font.cblc;
         uint32_t strikes = be32(cblc + 4u);
         uint32_t strike, array_off, sub_count;
-        if (!strikes || !range_ok(G_font.cblc + 8u, strikes * 48u, G_font.size)) return free_slot;
+        if (!strikes || strikes>(G_font.cblc_length-8u)/48u) return free_slot;
         strike = G_font.cblc + 8u + (strikes - 1u) * 48u; /* highest ppem strike */
         array_off = be32(G_font.data + strike);
         sub_count = be32(G_font.data + strike + 8u);
-        if (!range_ok(G_font.cblc + array_off, sub_count * 8u, G_font.size)) return free_slot;
+        if (array_off>G_font.cblc_length || sub_count>(G_font.cblc_length-array_off)/8u) return free_slot;
         for (uint32_t i = 0u; i < sub_count; ++i) {
             const uint8_t *entry = G_font.data + G_font.cblc + array_off + i * 8u;
             uint32_t first = be16(entry), last = be16(entry + 2u);
-            uint32_t sub = G_font.cblc + array_off + be32(entry + 4u);
+            uint32_t delta=be32(entry+4u);
+            if(delta>G_font.cblc_length-array_off)continue;
+            uint32_t sub = G_font.cblc + array_off + delta;
             uint32_t a, b, image_off, image_format;
             const uint8_t *image;
             uint32_t png_len;
-            if (free_slot->glyph < first || free_slot->glyph > last || !range_ok(sub, 12u, G_font.size)) continue;
+            if (free_slot->glyph < first || free_slot->glyph > last ||
+                !range_ok(sub,16u+(free_slot->glyph-first)*4u,G_font.size)) continue;
             if (be16(G_font.data + sub) != 1u) continue; /* index subtable format 1 */
             image_format = be16(G_font.data + sub + 2u);
             image_off = be32(G_font.data + sub + 4u);
@@ -173,8 +198,12 @@ static kemoji_cache_entry *cache_for(uint32_t cp)
             /* CBLC imageDataOffset and its glyph offsets are CBDT-table-relative. */
             if (b <= a || image_off > G_font.cbdt_length || a > G_font.cbdt_length - image_off ||
                 b - a > G_font.cbdt_length - image_off - a) break;
-            image = G_font.data + G_font.cbdt + image_off + a;
             if (image_format != 17u || b - a < 9u) break; /* small metrics + PNG */
+            if(G_font.stream){
+                read_bitmap(&free_slot->image,G_font.cbdt+image_off+a,b-a);
+                break;
+            }
+            image = G_font.data + G_font.cbdt + image_off + a;
             png_len = be32(image + 5u);
             if (png_len > b - a - 9u || !range_ok((uint32_t)(image + 9u - G_font.data), png_len, G_font.size)) break;
             (void)kimg_load_memory(&free_slot->image, image + 9u, png_len);

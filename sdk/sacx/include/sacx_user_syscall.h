@@ -1,5 +1,6 @@
 #pragma once
 #include <stdint.h>
+#include "sacx_theme.h"
 #define SACX_USER_ABI_VERSION 1u
 #define SACX_USER_SYSCALL 0x53414358u
 #define SACX_USER_BUFFER_MAX 256u
@@ -19,7 +20,7 @@ enum { SACX_USER_QUERY=0, SACX_USER_YIELD=1, SACX_USER_SLEEP_MS=2,
        SACX_USER_MEMORY_DECOMMIT=16,SACX_USER_RANDOM=17,
        SACX_USER_THREAD_PAUSE=18,SACX_USER_THREAD_RESUME=19,SACX_USER_THREAD_STACK=20,
        SACX_USER_THREAD_DETACH=21,SACX_USER_UTC_MS=22,SACX_USER_PROCESS_SELF=23,
-       SACX_USER_RESOURCES=24,SACX_USER_SPARSE_RESERVE=25,SACX_USER_SPARSE_RELEASE=26 };
+       SACX_USER_RESOURCES=24,SACX_USER_SPARSE_RESERVE=25,SACX_USER_SPARSE_RELEASE=26, SACX_USER_THEME_READ=42 };
 typedef struct sacx_user_info {
     uint32_t version,bytes;
     uint64_t operations,capabilities;
@@ -32,5 +33,9 @@ static inline int64_t sacx_user_call(uint64_t operation,uint64_t a,uint64_t b,ui
     register uint64_t x0 __asm__("x0")=operation,x1 __asm__("x1")=a,x2 __asm__("x2")=b,x3 __asm__("x3")=c;
     register uint64_t x7 __asm__("x7")=SACX_USER_ABI_VERSION,x8 __asm__("x8")=SACX_USER_SYSCALL;
     __asm__ volatile("svc #0":"+r"(x0):"r"(x1),"r"(x2),"r"(x3),"r"(x7),"r"(x8):"memory");return (int64_t)x0;
+}
+static inline int64_t sacx_user_theme_read(sacx_theme *out)
+{
+    return sacx_user_call(SACX_USER_THEME_READ, (uintptr_t)out, sizeof(*out), SACX_THEME_VERSION);
 }
 #endif

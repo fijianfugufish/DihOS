@@ -12,10 +12,16 @@ void dihos_user_sacx_service(const aarch64_user_vm *vm,uint64_t grants,uint64_t 
     if(version!=SACX_USER_ABI_VERSION){out->result=-93;return;}
     switch(operation){
     case SACX_USER_QUERY:{
-        sacx_user_info info={SACX_USER_ABI_VERSION,sizeof(info),0x3ffffffffffull,grants,SACX_USER_BUFFER_MAX,0};
+        sacx_user_info info={SACX_USER_ABI_VERSION,sizeof(info),0x7ffffffffffull,grants,SACX_USER_BUFFER_MAX,0};
         if(a[1]!=sizeof(info)){out->result=-22;break;}
         out->result=aarch64_user_vm_copy_out(vm,a[0],&info,sizeof(info));break;
     }
+    case SACX_USER_THEME_READ:
+        if (a[1] != sizeof(sacx_theme) || a[2] != SACX_THEME_VERSION)
+            out->result = -22;
+        else
+            out->action = DIHOS_SACX_THEME;
+        break;
     case SACX_USER_YIELD:break;
     case SACX_USER_PROCESS_SELF:
         if(a[0] || a[1] || a[2])out->result=-22;

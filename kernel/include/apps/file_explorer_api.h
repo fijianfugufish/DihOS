@@ -23,6 +23,9 @@ extern "C"
     void file_explorer_init(const kfont *font);
     void file_explorer_update(void);
     void file_explorer_activate(void);
+    int file_explorer_open_desktop(const char *raw_path, int directory);
+    int file_explorer_rename_desktop(const char *name);
+    void file_explorer_bin_changed(void);
     void file_explorer_hide(void);
     int file_explorer_visible(void);
     int file_explorer_begin_dialog(file_explorer_dialog_mode mode,

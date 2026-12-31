@@ -27,8 +27,9 @@ typedef struct aarch64_user_vm
     uint32_t owned_table_count;
 } aarch64_user_vm;
 
-/* Rejects inherited EL0-accessible mappings, then clones the active EL1 root
- * without installing or activating the clone. */
+/* Clones the active lower root with inherited mappings restricted to EL1.
+ * Live firmware tables are never changed. Shared upper mappings must already
+ * deny EL0; unsupported hierarchical-permission layouts fail closed. */
 int aarch64_user_vm_create(aarch64_user_vm *vm);
 /* Maps contiguous physical pages into an otherwise-unmapped EL0 range. */
 int aarch64_user_vm_map(aarch64_user_vm *vm, uint64_t user_va,

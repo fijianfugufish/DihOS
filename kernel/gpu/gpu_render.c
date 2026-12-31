@@ -59,7 +59,8 @@ static int texture_valid(const gpu_render_texture *texture)
 
     if (!texture || !texture->cpu_pixels || !texture->width || !texture->height ||
         !format_valid(texture->format) ||
-        texture->device_coherent > 1u ||
+        texture->device_coherent > 1u || texture->window_alpha > 1u ||
+        (texture->window_alpha && texture->format != GPU_RENDER_FORMAT_BGRX8888) ||
         (texture->sample_mode != GPU_RENDER_SAMPLE_NEAREST &&
          texture->sample_mode != GPU_RENDER_SAMPLE_BILINEAR))
         return 0;
@@ -93,7 +94,8 @@ static int submission_valid(const gpu_render_submission *submission)
 {
     if (!submission || !target_valid(&submission->target) ||
         (submission->pipeline != GPU_RENDER_PIPELINE_COMPOSITOR_SOLID &&
-         submission->pipeline != GPU_RENDER_PIPELINE_COMPOSITOR_TEXTURED) ||
+         submission->pipeline != GPU_RENDER_PIPELINE_COMPOSITOR_TEXTURED &&
+         submission->pipeline != GPU_RENDER_PIPELINE_DESKTOP_RIPPLE) ||
         ((submission->primitive == GPU_RENDER_PRIMITIVE_TRIANGLE_LIST &&
           submission->vertex_count != 3u && submission->vertex_count != 6u) ||
          (submission->primitive == GPU_RENDER_PRIMITIVE_RECTANGLE_LIST &&
@@ -109,14 +111,16 @@ static int submission_valid(const gpu_render_submission *submission)
     if (submission->pipeline == GPU_RENDER_PIPELINE_COMPOSITOR_SOLID &&
         submission->texture_count)
         return 0;
-    if (submission->pipeline == GPU_RENDER_PIPELINE_COMPOSITOR_TEXTURED &&
+    if ((submission->pipeline == GPU_RENDER_PIPELINE_COMPOSITOR_TEXTURED ||
+         submission->pipeline == GPU_RENDER_PIPELINE_DESKTOP_RIPPLE) &&
         submission->texture_count != 1u)
         return 0;
     if ((submission->source_rect.width || submission->source_rect.height ||
          submission->destination_rect.width || submission->destination_rect.height) &&
         (!submission->source_rect.width || !submission->source_rect.height ||
          !submission->destination_rect.width || !submission->destination_rect.height ||
-         submission->pipeline != GPU_RENDER_PIPELINE_COMPOSITOR_TEXTURED ||
+         (submission->pipeline != GPU_RENDER_PIPELINE_COMPOSITOR_TEXTURED &&
+          submission->pipeline != GPU_RENDER_PIPELINE_DESKTOP_RIPPLE) ||
          submission->source_rect.x >= submission->textures[0].width ||
          submission->source_rect.y >= submission->textures[0].height ||
          submission->source_rect.width >
@@ -150,7 +154,7 @@ void gpu_render_init(void)
 
 static int surface_create(const gpu_render_surface_desc *desc,
                           gpu_render_surface_handle *out_surface,
-                          uint32_t storage_flags)
+                          uint32_t storage_flags, uint64_t reserve_bytes)
 {
     uint64_t stride;
     uint64_t bytes;
@@ -163,6 +167,11 @@ static int surface_create(const gpu_render_surface_desc *desc,
     if (stride > UINT32_MAX || !bytes || bytes < stride ||
         bytes > GPU_RENDER_MAX_SURFACE_BYTES)
         return -2;
+    if (reserve_bytes) {
+        if (reserve_bytes < bytes || reserve_bytes > GPU_RENDER_MAX_SURFACE_BYTES)
+            return -2;
+        bytes = reserve_bytes;
+    }
     for (uint32_t i = 0u; i < GPU_RENDER_MAX_SURFACES; ++i)
     {
         gpu_render_surface_slot *slot = &g_surfaces[i];
@@ -188,13 +197,33 @@ static int surface_create(const gpu_render_surface_desc *desc,
 int gpu_render_surface_create(const gpu_render_surface_desc *desc,
                               gpu_render_surface_handle *out_surface)
 {
-    return surface_create(desc, out_surface, 0u);
+    return surface_create(desc, out_surface, 0u, 0u);
+}
+
+int gpu_render_surface_create_reserved(const gpu_render_surface_desc *desc,
+    uint64_t reserve_bytes, gpu_render_surface_handle *out_surface)
+{
+    return surface_create(desc, out_surface, 0u, reserve_bytes);
+}
+
+int gpu_render_surface_reconfigure(gpu_render_surface_handle surface,
+    const gpu_render_surface_desc *desc)
+{
+    uint32_t index;
+    if (!desc || !desc->width || !desc->height ||
+        surface_index(surface, &index) != 0) return -1;
+    gpu_render_surface_slot *slot = &g_surfaces[index];
+    uint64_t stride = (uint64_t)desc->width * 4u;
+    if (desc->format != slot->desc.format || stride > UINT32_MAX ||
+        stride * desc->height > slot->storage.size_bytes) return -2;
+    slot->desc = *desc;
+    return 0;
 }
 
 int gpu_render_surface_create_scanout(const gpu_render_surface_desc *desc,
                                       gpu_render_surface_handle *out_surface)
 {
-    return surface_create(desc, out_surface, GPU_BUFFER_LOWDMA);
+    return surface_create(desc, out_surface, GPU_BUFFER_LOWDMA, 0u);
 }
 
 int gpu_render_surface_target(gpu_render_surface_handle surface,
@@ -250,6 +279,8 @@ int gpu_render_surface_release(gpu_render_surface_handle surface)
 
     if (surface_index(surface, &index) != 0)
         return -1;
+    if(g_surfaces[index].storage.iova && (!g_backend_registered || !g_backend.release_surface ||
+        g_backend.release_surface(surface)!=0))return -2;
     gpu_buffer_release(&g_surfaces[index].storage);
     g_surfaces[index].desc = (gpu_render_surface_desc){0};
     g_surfaces[index].active = 0u;
@@ -327,6 +358,46 @@ void gpu_render_unregister_backend(void)
     g_backend_registered = 0u;
 }
 
+int gpu_render_submit_ui(const gpu_render_target *target,
+    const gpu_render_ui_draw *draws, uint32_t count, uint64_t *out_fence)
+{
+    uint32_t required=GPU_RENDER_CAP_UI_GEOMETRY|GPU_RENDER_CAP_COLOR_TARGET|
+        GPU_RENDER_CAP_AUTO_TRIANGLES|GPU_RENDER_CAP_UNIFORM_VEC4;
+    if (out_fence) *out_fence = 0u;
+    if (!out_fence || !target_valid(target) || !draws || !count ||
+        count > GPU_RENDER_MAX_BATCH_DRAWS) return -1;
+    for (uint32_t i=0u;i<count;++i) {
+        const gpu_render_ui_draw *d=&draws[i];
+        int filter=d->pipeline==GPU_RENDER_PIPELINE_POPUP_FILTER;
+        int textured=filter || d->pipeline==GPU_RENDER_PIPELINE_COMPOSITOR_TEXTURED;
+        if(textured)required|=GPU_RENDER_CAP_TEXTURE_2D;
+        if(d->alpha_blend)required|=GPU_RENDER_CAP_ALPHA_BLEND;
+        if ((d->pipeline!=GPU_RENDER_PIPELINE_COMPOSITOR_SOLID && !textured) ||
+            (filter && (count!=1 || d->alpha_blend || d->texture.window_alpha ||
+                        d->texture.sample_mode!=GPU_RENDER_SAMPLE_BILINEAR)) ||
+            !d->vertices || !d->vertex_count || d->vertex_count%3u ||
+            d->vertex_count>GPU_RENDER_MAX_UI_VERTICES || d->alpha_blend>1u ||
+            !d->scissor.width || !d->scissor.height ||
+            d->scissor.x>=target->width || d->scissor.y>=target->height ||
+            d->scissor.width>target->width-d->scissor.x ||
+            d->scissor.height>target->height-d->scissor.y ||
+            (textured && !texture_valid(&d->texture)))
+            return -1;
+        for (uint32_t c=0u;c<4u;++c)
+            if (!(d->colour[c]>=0.0f && d->colour[c]<=1.0f)) return -1;
+        for (uint32_t v=0u;v<d->vertex_count;++v) {
+            const gpu_render_ui_vertex *p=&d->vertices[v];
+            if (!(p->x>=-65536.0f && p->x<=65536.0f &&
+                  p->y>=-65536.0f && p->y<=65536.0f &&
+                  p->u>=0.0f && p->u<=1.0f && p->v>=0.0f && p->v<=1.0f)) return -1;
+        }
+    }
+    if (!g_backend_registered || !g_backend.submit_ui ||
+        (g_backend.info.capabilities & required)!=required)
+        return GPU_RENDER_DISPATCH_CPU_FALLBACK;
+    return g_backend.submit_ui(target,draws,count,out_fence);
+}
+
 const gpu_render_backend_info *gpu_render_backend(void)
 {
     return g_backend_registered ? &g_backend.info : 0;
@@ -354,7 +425,8 @@ int gpu_render_submit(const gpu_render_submission *submission,
         *out_fence = 0u;
     if (!submission_valid(submission))
         return -1;
-    if (submission->pipeline == GPU_RENDER_PIPELINE_COMPOSITOR_TEXTURED)
+    if (submission->pipeline == GPU_RENDER_PIPELINE_COMPOSITOR_TEXTURED ||
+        submission->pipeline == GPU_RENDER_PIPELINE_DESKTOP_RIPPLE)
         required |= GPU_RENDER_CAP_TEXTURE_2D;
     if (!g_backend_registered ||
         (g_backend.info.capabilities & required) != required)
@@ -380,8 +452,11 @@ int gpu_render_submit_batch(const gpu_render_submission *submissions,
     {
         if (!submission_valid(&submissions[i]))
             return -1;
-        if (submissions[i].pipeline == GPU_RENDER_PIPELINE_COMPOSITOR_TEXTURED)
+        if (submissions[i].pipeline == GPU_RENDER_PIPELINE_COMPOSITOR_TEXTURED ||
+            submissions[i].pipeline == GPU_RENDER_PIPELINE_DESKTOP_RIPPLE)
             required |= GPU_RENDER_CAP_TEXTURE_2D;
+        if (submissions[i].texture_count && submissions[i].textures[0].window_alpha)
+            required |= GPU_RENDER_CAP_ALPHA_BLEND;
         if (i && (submissions[i].target.cpu_pixels != submissions[0].target.cpu_pixels ||
                   submissions[i].target.width != submissions[0].target.width ||
                   submissions[i].target.height != submissions[0].target.height ||

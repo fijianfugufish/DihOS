@@ -45,6 +45,9 @@ typedef struct kwork_stats
 } kwork_stats;
 
 void kwork_init(void);
+/* Shared compute queue: any online remote worker may claim the oldest queued
+ * job. No CPU affinity is promised. Callback/context lifetime must extend until
+ * completion; cancellation returns 1 for a callback that is already running. */
 int kwork_submit(kwork_fn fn, void *ctx, uint32_t flags, uint32_t *out_job_id);
 uint32_t kwork_status(uint32_t job_id);
 int kwork_cancel(uint32_t job_id);

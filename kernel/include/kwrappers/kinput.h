@@ -178,6 +178,8 @@ extern "C"
         int32_t y;
         uint8_t absolute;
         uint8_t buttons;
+        int32_t scroll_adjust96;
+        int32_t cursor_remainder_y;
     } kinput_mouse_state;
 
     typedef struct kinput_device_status
@@ -196,6 +198,10 @@ extern "C"
     int kinput_key_down(uint8_t usage);
     int kinput_key_pressed(uint8_t usage);
     int kinput_key_released(uint8_t usage);
+    /* Reserve a pressed key for shell handling until physical release. */
+    void kinput_consume_key(uint8_t usage);
+    enum { KSWIPE_NONE, KSWIPE_UP, KSWIPE_DOWN, KSWIPE_LEFT, KSWIPE_RIGHT };
+    unsigned kinput_take_swipe(void);
     char kinput_key_ascii(uint8_t usage, uint8_t shift);
 
     int32_t kinput_mouse_dx(void);

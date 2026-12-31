@@ -223,6 +223,7 @@
   "ui_toggle_set_checked": "sacx_api_ui_toggle_set_checked",
   "ui_toggle_set_enabled": "sacx_api_ui_toggle_set_enabled",
   "work_submit": "sacx_api_work_submit",
+  "terminal": "sacx_api_terminal",
   "work_status": "sacx_api_work_status",
   "work_wait": "sacx_api_work_wait",
   "work_cancel": "sacx_api_work_cancel",
@@ -242,5 +243,15 @@
   "img_publish_region": "sacx_api_img_publish_region",
   "time_utc": "dihos_time_utc",
   "net_request_start_stream": "sacx_api_net_request_start_stream",
-  "net_response_headers_read": "sacx_api_net_response_headers_read"
+  "net_response_headers_read": "sacx_api_net_response_headers_read",
+  "window_set_fullscreen": "sacx_api_window_set_fullscreen",
+  "window_fullscreen": "sacx_api_window_fullscreen",
+  "img_save_cancel": "sacx_api_img_save_cancel",
+  "theme_read": "sacx_api_theme_read",
+  "button_set_theme_locks": "sacx_api_button_set_theme_locks",
+  "notify": "sacx_api_notify",
+  "resource_size": "sacx_api_resource_size",
+  "resource_read": "sacx_api_resource_read",
+  "window_drop_configure": "sacx_api_window_drop_configure",
+  "window_drop_poll": "sacx_api_window_drop_poll"
 }

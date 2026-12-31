@@ -3,6 +3,7 @@
 #include <stdint.h>
 #include <stddef.h>
 #include "apps/sacx_keys.h"
+#include "../../../sdk/sacx/include/sacx_theme.h"
 
 #ifndef SACX_API_HAS
 #define SACX_API_HAS(api, member) \
@@ -15,6 +16,8 @@ extern "C"
 #endif
 
 #define SACX_API_ABI_VERSION 1u
+
+    enum { SACX_DROP_FILE=1u, SACX_DROP_FOLDER=2u, SACX_DROP_PATH_CAP=256u };
 
     enum
     {
@@ -36,6 +39,7 @@ extern "C"
     {
         SACX_GFX_IMAGE_SAMPLE_NEAREST = 0,
         SACX_GFX_IMAGE_SAMPLE_BILINEAR = 1,
+        SACX_GFX_IMAGE_SAMPLE_SHARP = 2,
     };
 
     enum
@@ -827,6 +831,19 @@ extern "C"
 
         /* Returns 1 for a queued event, 0 for success or an empty queue, and -1 on error. */
         int (*terminal)(uint32_t operation, sacx_terminal_io *io);
+        /* Optional, append-only. Query before creating UI and refresh on revision changes. */
+        int (*theme_read)(sacx_theme *out, uint32_t bytes);
+        int (*button_set_theme_locks)(uint32_t button_handle, uint32_t locks);
+        /* Optional. Copies up to 79 bytes. Selecting the alert focuses the caller. */
+        int (*notify)(const char *message);
+        /* Optional read-only package data. Missing size is zero. Read returns bytes or -1. */
+        uint32_t (*resource_size)(const char *name);
+        int (*resource_read)(const char *name, uint32_t offset, void *out, uint32_t capacity);
+        /* Optional per-window drops. Flags 0 disables and clears the queue.
+           Extensions are comma-separated without dots. Null accepts all. */
+        int (*window_drop_configure)(uint32_t window, uint32_t flags, const char *extensions);
+        /* Returns kind, 0 if empty, -1 on error, -2 for a short buffer (retry). */
+        int (*window_drop_poll)(uint32_t window, char *raw_path, uint32_t capacity);
     };
 
     static inline int sacx_app_set_console_visible(const sacx_api *api, uint32_t visible)

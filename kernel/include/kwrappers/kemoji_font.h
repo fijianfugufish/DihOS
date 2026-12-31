@@ -13,6 +13,7 @@ extern "C" {
 
 int kemoji_font_set_path(const char *path, uint32_t face_index);
 int kemoji_font_has_glyph(uint32_t codepoint);
+void kemoji_enable_demand_load(void);
 uint32_t kemoji_font_advance(uint32_t codepoint, uint32_t height_px);
 void kemoji_font_draw(uint32_t codepoint, int x, int y, uint32_t height_px, uint8_t alpha);
 

@@ -23,10 +23,13 @@ param(
   [switch]$BuildX64,
 
   [switch]$Preemptible,
-  [switch]$RebuildPacker
+  [switch]$RebuildPacker,
+  [string]$ResourceDir = "",
+  [string]$ResourcePython = "py"
 )
 
 $ErrorActionPreference = "Stop"
+if ($ResourceDir -and $BuildX64) { throw "Embedded resources currently require ARM64 only." }
 
 $ProjectRoot = (Resolve-Path -LiteralPath $ProjectRoot).Path
 $SourcePaths = @(
@@ -219,9 +222,8 @@ if ($BuildX64)
   $packerArgs += @("--x64", $elfOutX64)
 }
 
-$packerArgs += @(
-  "-o", $sacxOut
-)
+$baseOut = if ($ResourceDir) { "$sacxOut.base" } else { $sacxOut }
+$packerArgs += @("-o", $baseOut)
 
 if ($Imports -and $Imports.Trim().Length -gt 0)
 {
@@ -235,6 +237,11 @@ if ($Imports -and $Imports.Trim().Length -gt 0)
 
 & $packerExe @packerArgs
 if ($LASTEXITCODE) { throw "sacx packer failed" }
+if ($ResourceDir) {
+  if (![IO.Path]::IsPathRooted($ResourceDir)) { $ResourceDir = Join-Path $ProjectRoot $ResourceDir }
+  & $ResourcePython (Join-Path $toolsDir 'sacx_resources.py') $baseOut $ResourceDir $sacxOut
+  if ($LASTEXITCODE) { throw "SACX resource packaging failed" }
+}
 
 Write-Host "Built SACX app:" -ForegroundColor Green
 Write-Host "  AA64 ELF : $elfOutAA64"

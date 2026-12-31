@@ -1,4 +1,6 @@
 #include "kwrappers/kinput.h"
+#include "kwrappers/kinput_scroll.h"
+#include "kwrappers/kinput_swipe.h"
 #include "hyperv/hyperv_input.h"
 #include "hyperv/hyperv.h"
 #include "i2c/i2c1_hidi2c.h"
@@ -10,6 +12,7 @@ static uint8_t g_hyperv_only;
 static uint8_t g_caps_lock;
 static uint8_t g_keys_now[256];
 static uint8_t g_keys_prev[256];
+static uint8_t g_keys_consumed[256];
 static uint8_t g_i2c_kbd_keys[256];
 static uint8_t g_usb_kbd_keys[256];
 static kinput_mouse_state g_mouse;
@@ -383,8 +386,18 @@ static uint32_t hid_usage_for_index(const uint32_t *usages, uint8_t usage_count,
     return 0;
 }
 
+static kinput_swipe swipe;
+static unsigned pending_swipe;
+unsigned kinput_take_swipe(void)
+{
+    unsigned v=pending_swipe;
+    pending_swipe=0;
+    return v;
+}
+
 static void tpd_reset_tracking(void)
 {
+    swipe=(kinput_swipe){0};
     g_tpd_last_x = 0;
     g_tpd_last_y = 0;
     g_tpd_have_last = 0;
@@ -414,26 +427,12 @@ static void tpd_add_cursor_motion(int32_t dx, int32_t dy)
 
     g_mouse.dx += tpd_scale_axis_with_accum(dx, &g_tpd_motion_accum_x, pct);
     g_mouse.dy += tpd_scale_axis_with_accum(dy, &g_tpd_motion_accum_y, pct);
+    g_mouse.cursor_remainder_y=g_tpd_motion_accum_y;
 }
 
 static void tpd_add_scroll_delta(int32_t dy, int32_t step)
 {
-    if (step <= 0)
-        return;
-
-    g_tpd_scroll_accum_y += dy;
-
-    while (g_tpd_scroll_accum_y >= step)
-    {
-        g_mouse.wheel += 1;
-        g_tpd_scroll_accum_y -= step;
-    }
-
-    while (g_tpd_scroll_accum_y <= -step)
-    {
-        g_mouse.wheel -= 1;
-        g_tpd_scroll_accum_y += step;
-    }
+    kinput_scroll_add(dy,step,&g_tpd_scroll_accum_y,&g_mouse.wheel,&g_mouse.scroll_adjust96);
 }
 
 static uint8_t tpd_rel_scroll_candidate(int32_t dx, int32_t dy)
@@ -1513,6 +1512,14 @@ static uint8_t parse_touchpad_mt_report(const hidi2c_raw_report *r)
         int32_t cy = sum_y / (int32_t)active_count;
 
         tpd_note_tap_touch(active_count, effective_buttons, cx, cy);
+        unsigned direction=kinput_swipe_step(&swipe,active_count,cx,cy,effective_buttons);
+        if(direction)pending_swipe=direction;
+        if(!effective_buttons && (swipe.tracking || active_count>=3)){
+            g_tpd_have_last=0;
+            g_tpd_mode=KINPUT_TPD_MODE_NONE;
+            g_tpd_scroll_accum_y=0;
+            return 1;
+        }
 
         if (effective_buttons != 0u)
         {
@@ -1707,12 +1714,14 @@ void kinput_init_multi(const uint64_t *xhci_mmio_bases, uint32_t xhci_mmio_count
 {
     keys_clear(g_keys_now);
     keys_clear(g_keys_prev);
+    keys_clear(g_keys_consumed);
     keys_clear(g_i2c_kbd_keys);
     keys_clear(g_usb_kbd_keys);
 
     g_mouse.dx = 0;
     g_mouse.dy = 0;
     g_mouse.wheel = 0;
+    g_mouse.scroll_adjust96=g_mouse.cursor_remainder_y=0;
     g_mouse.x = 0;
     g_mouse.y = 0;
     g_mouse.absolute = 0;
@@ -1757,6 +1766,7 @@ void kinput_init_multi(const uint64_t *xhci_mmio_bases, uint32_t xhci_mmio_count
 
 void kinput_poll(void)
 {
+    pending_swipe=0;
     const hidi2c_device *kbd;
     const hidi2c_device *tpd;
     uint8_t kbd_report[8];
@@ -1765,12 +1775,16 @@ void kinput_poll(void)
     uint8_t i2c_keyboard_active = 0u;
 
     /* Snapshot last frame once, then rebuild current frame from all devices */
+    for (uint32_t i = 0; i < 256u; ++i)
+        if (!g_keys_now[i])
+            g_keys_consumed[i] = 0u;
     keys_copy(g_keys_prev, g_keys_now);
     keys_clear(g_keys_now);
 
     g_mouse.dx = 0;
     g_mouse.dy = 0;
     g_mouse.wheel = 0;
+    g_mouse.scroll_adjust96=0;
     g_mouse.absolute = 0;
 
     /* Poll ACPI/I2C HID devices */
@@ -1926,17 +1940,23 @@ char kinput_key_ascii(uint8_t usage, uint8_t shift)
 
 int kinput_key_down(uint8_t usage)
 {
-    return g_keys_now[usage] != 0;
+    return !g_keys_consumed[usage] && g_keys_now[usage] != 0;
 }
 
 int kinput_key_pressed(uint8_t usage)
 {
-    return g_keys_now[usage] != 0 && g_keys_prev[usage] == 0;
+    return !g_keys_consumed[usage] && g_keys_now[usage] != 0 && g_keys_prev[usage] == 0;
 }
 
 int kinput_key_released(uint8_t usage)
 {
-    return g_keys_now[usage] == 0 && g_keys_prev[usage] != 0;
+    return !g_keys_consumed[usage] && g_keys_now[usage] == 0 && g_keys_prev[usage] != 0;
+}
+
+void kinput_consume_key(uint8_t usage)
+{
+    if (g_keys_now[usage])
+        g_keys_consumed[usage] = 1u;
 }
 
 int32_t kinput_mouse_dx(void)
@@ -1967,6 +1987,7 @@ void kinput_mouse_consume(kinput_mouse_state *out)
     g_mouse.dx = 0;
     g_mouse.dy = 0;
     g_mouse.wheel = 0;
+    g_mouse.scroll_adjust96=0;
 }
 
 void kinput_get_device_status(kinput_device_status *out_status)

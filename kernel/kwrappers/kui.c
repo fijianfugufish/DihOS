@@ -1,4 +1,5 @@
 #include "kwrappers/kui.h"
+#include "system/ui_theme.h"
 #include "kwrappers/kbutton.h"
 #include "kwrappers/ktext.h"
 #include "kwrappers/kmouse.h"
@@ -437,6 +438,8 @@ static void kui_fit_label_to_parent(kgfx_obj_handle label_obj, kgfx_obj_handle p
     fit.min_scale = ktext_scale_from_fp(560u);
     fit.flags = KUI_TEXT_FIT_ELLIPSIZE | KUI_TEXT_FIT_ALLOW_FRACTIONAL;
     (void)kui_label_fit(label_obj, buffer, cap, buffer, &fit);
+    uint32_t line_h=ktext_line_height(label->u.text.font,label->u.text.scale,0);
+    label->u.text.y=root->u.rect.h>line_h?(int32_t)(root->u.rect.h-line_h)/2:0;
 }
 
 static int32_t kui_label_y(uint32_t h)
@@ -452,10 +455,7 @@ static int32_t kui_label_y(uint32_t h)
 static kbutton_style kui_button_style(void)
 {
     kbutton_style s = kbutton_style_default();
-    s.fill = dim_gray;
-    s.hover_fill = slate_gray;
-    s.pressed_fill = steel_blue;
-    s.outline = light_gray;
+    s.theme_role = KBUTTON_STANDARD;
     s.outline_width = 1;
     s.alpha = 245;
     return s;
@@ -464,9 +464,7 @@ static kbutton_style kui_button_style(void)
 static kbutton_style kui_selected_button_style(void)
 {
     kbutton_style s = kui_button_style();
-    s.fill = steel_blue;
-    s.hover_fill = dodger_blue;
-    s.pressed_fill = royal_blue;
+    s.theme_role = KBUTTON_SELECTED;
     return s;
 }
 
@@ -1070,12 +1068,42 @@ static void kui_dropdown_make_label(kui_dropdown_slot *slot)
     kui_fit_label_to_parent(slot->label, slot->root, slot->button_label, sizeof(slot->button_label));
 }
 
+static void kui_dropdown_sync_layout(kui_dropdown_slot *slot)
+{
+    kgfx_obj *root=kgfx_obj_ref(slot->root),*panel=kgfx_obj_ref(slot->panel);
+    if(!root||!panel||root->kind!=KGFX_OBJ_RECT)return;
+    uint32_t height=root->u.rect.h,width=root->u.rect.w;
+    int32_t y=root->u.rect.y+(int32_t)height;
+    kgfx_obj_handle parent={root->parent_idx,root->parent_generation};
+    kgfx_obj *parent_obj=kgfx_obj_ref(parent);
+    if(parent_obj&&parent_obj->kind==KGFX_OBJ_RECT&&y+(int32_t)(height*slot->item_count)>(int32_t)parent_obj->u.rect.h-8)
+        y=root->u.rect.y-(int32_t)(height*slot->item_count);
+    if(y<0)y=0;
+    if(panel->u.rect.x!=root->u.rect.x||panel->u.rect.y!=y||panel->u.rect.w!=width||slot->item_h!=height)
+    {
+        kui_obj_set_bounds(slot->panel,root->u.rect.x,y,width,height*slot->item_count);
+        panel->z=root->z+16;kgfx_obj_set_parent(slot->panel,parent);slot->item_h=height;
+        for(uint32_t j=0;j<slot->item_count;++j)
+        {
+            kui_obj_set_bounds(kbutton_root(slot->item_buttons[j]),0,j*height,width,height);
+            // Fit from the original label; a previous narrow layout may have
+            // shortened the label's display buffer.
+            kgfx_text_set(slot->item_labels[j],slot->items[j]);
+            kgfx_obj *label=kgfx_obj_ref(slot->item_labels[j]);
+            if(label){label->u.text.scale=1;uint32_t lh=ktext_line_height(G_font,1,0);label->u.text.y=height>lh?(height-lh)/2:0;}
+        }
+        kui_dropdown_make_label(slot);
+    }
+    if(!root->visible){slot->open=0;kui_obj_set_visible(slot->panel,0);}
+}
 static void kui_dropdown_set_open(kui_dropdown_slot *slot, uint8_t open)
 {
     if (!slot || !slot->used)
         return;
     if (!slot->enabled)
         open = 0u;
+    kui_dropdown_sync_layout(slot);
+    kgfx_obj *root=kgfx_obj_ref(slot->root);if(!root||!root->visible)open=0;
     slot->open = open ? 1u : 0u;
     kui_obj_set_visible(slot->panel, slot->open);
     kui_dropdown_make_label(slot);
@@ -1552,6 +1580,29 @@ void kui_update_all(void)
     kmouse_state mouse = {0};
     uint8_t left_now = 0u;
     uint8_t left_pressed = 0u;
+
+    sacx_theme theme;
+    ui_theme_get(0, &theme);
+    for (uint32_t i = 0; i < KUI_MAX_DROPDOWNS; ++i)
+    {
+        kui_dropdown_slot *slot = &G_dropdowns[i];
+        if (!slot->used)
+            continue;
+        kui_dropdown_sync_layout(slot);
+        kgfx_obj *panel = kgfx_obj_ref(slot->panel);
+        if (panel)
+        {
+            panel->fill = ui_rgb(theme.surface);
+            panel->outline = ui_rgb(theme.border);
+        }
+    }
+    for (uint32_t i = 0; i < KUI_MAX_RADIOS; ++i)
+        if (G_radios[i].used)
+        {
+            kgfx_obj *dot = kgfx_obj_ref(G_radios[i].item_inner[G_radios[i].selected]);
+            if (dot)
+                dot->fill = ui_rgb(theme.accent);
+        }
 
     kmouse_get_state(&mouse);
     left_now = (mouse.buttons & KUI_MOUSE_LEFT) ? 1u : 0u;

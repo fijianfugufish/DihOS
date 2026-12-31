@@ -1,7 +1,28 @@
 /* Deliberately opt-in; normal desktop startup never changes GIC state. */
 #include "asm/aa64_user_slice.h"
 #include "process/dihos_user_loader.h"
+#include "process/dihos_process_report.h"
 static void dihos_print_dec_value(uint64_t value);
+static void dihos_emit_process_line(const char *line, uint32_t length, void *context)
+{
+    char text[DIHOS_REPORT_LINE_BYTES];
+    if (length >= sizeof(text)) length = sizeof(text) - 1u;
+    for (uint32_t i = 0; i < length; ++i) text[i] = line[i];
+    text[length] = 0;
+    dihos_shell_output_print((dihos_shell_session *)context, text);
+}
+
+static int dihos_cmd_proc_list(dihos_shell_stage *stage)
+{
+    if (stage->positional_count || stage->named_count) {
+        terminal_error("usage: process list");
+        return -1;
+    }
+    dihos_report_row rows[DIHOS_REPORT_MAX_ROWS];
+    uint32_t count = dihos_report_snapshot(rows, DIHOS_REPORT_MAX_ROWS);
+    dihos_report_format(rows, count, dihos_emit_process_line, stage->session);
+    return 0;
+}
 static int dihos_cmd_proc_run(dihos_shell_stage *stage){
     if(stage->positional_count!=1){terminal_error("usage: process run <ARM64 ELF path>");return -1;}
     int rc=dihos_user_load_start(stage->positional[0]);

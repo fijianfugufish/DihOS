@@ -75,6 +75,11 @@ static inline void bot_note_bulk(uint32_t stage, uint32_t dir, uint32_t req, uin
 
 static uint8_t *g_bounce = 0;
 static uint32_t g_bounce_sz = 0;
+static uint64_t read_commands,read_sectors;
+void usbdisk_read_stats(uint64_t *commands,uint64_t *sectors)
+{
+    *commands=read_commands;*sectors=read_sectors;
+}
 
 // ====== tiny freestanding utils ======
 static void kmemset(void *dst, int v, uint32_t n)
@@ -117,15 +122,15 @@ static int ensure_bounce(uint32_t need)
     if (g_bounce && g_bounce_sz >= need)
         return 0;
 
-    // Allocate whole pages via DMA-safe allocator
-    uint32_t pages = (need + 4095u) >> 12;
-
-    void *p = alloc_dma(pages);
+    // Single normal TRBs must fit within a 64 KiB boundary. Reserve once
+    // with up to 15 extra 4 KiB pages for alignment, including short commands.
+    if(need>65536u)return -1;
+    void *p = alloc_dma(31);
     if (!p)
         return -1;
 
-    g_bounce = (uint8_t *)p;
-    g_bounce_sz = pages << 12;
+    g_bounce = (uint8_t *)(((uintptr_t)p+65535u)&~(uintptr_t)65535u);
+    g_bounce_sz = 65536u;
 
     // Clear so later DMA changes are obvious
     kmemset(g_bounce, 0, g_bounce_sz);
@@ -557,6 +562,8 @@ static int scsi_read_capacity_10(msc_ctx_t *m, uint32_t *blk_count, uint32_t *bl
 
 static int scsi_read10(msc_ctx_t *m, uint32_t lba, uint16_t cnt, void *buf)
 {
+    ++read_commands;
+    read_sectors+=cnt;
     usbh_dbg_dot(300, 0xFFFFFFu); // START scsi_read10 (white)
 
     uint8_t cdb[10] = {0};
@@ -784,7 +791,8 @@ static int msc_read_sectors(void *ctx, uint64_t lba, uint32_t cnt, void *buf)
 
     uint8_t *p = (uint8_t *)buf;
 
-    uint32_t chunk = 128; // 128*512 = 64KB per command (fast, still sane)
+    if(!m->blk_size || m->blk_size>65536u)return -1;
+    uint32_t chunk = 65536u/m->blk_size;
 
     while (cnt)
     {
@@ -844,7 +852,8 @@ static int msc_write_sectors(void *ctx, uint64_t lba, uint32_t cnt, const void *
 
     const uint8_t *p = (const uint8_t *)buf;
 
-    uint32_t chunk = 128;
+    if(!m->blk_size || m->blk_size>65536u)return -1;
+    uint32_t chunk = 65536u/m->blk_size;
 
     while (cnt)
     {
@@ -894,6 +903,13 @@ static int msc_write_sectors(void *ctx, uint64_t lba, uint32_t cnt, const void *
 }
 
 // ====== exported block device (FatFs binds to this via kfile_bind_blockdev) ======
+int usbdisk_power_flush(void)
+{
+    if(!g_msc.blk_size)return -1;
+    uint8_t cdb[10]={0x35}; // SYNCHRONIZE CACHE(10), entire LUN, wait for completion
+    return bot_exec(&g_msc,cdb,10,1,0,0);
+}
+
 blockdev_t g_usb_bd = {
     .ctx = &g_msc,
     .sector_size = 512, // corrected after READ CAPACITY
@@ -917,6 +933,8 @@ int usbdisk_make_blockdev_from_msc(usbh_dev_t *dev)
 
     kmemset(&g_msc, 0, sizeof(g_msc));
     g_msc.dev = *dev;
+    terminal_print("usb: storage bulk IN max packet (hex) ");
+    terminal_print_inline_hex32(dev->mps_bulk_in);
     g_msc.tag = 0xABCDEF01u;
     g_msc.lun = 0;
 
